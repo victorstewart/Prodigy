@@ -49273,6 +49273,71 @@ static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
   follower.iaas = &iaas;
   BrainView masterPeer = {};
   authorizeMasterPeerForTest(follower, masterPeer, 41, uint128_t(0xabc1), 701);
+  // The master sends the v12 authority transition and its separate phase
+  // on the same stream. No ordinary snapshot can run until the IDs apply.
+  {
+    FailedDeploymentRecord accepted = failedIt->second;
+    accepted.cancellationPhase = CancelDeploymentPhase::accepted;
+    accepted.cancellationCompletedAtMs = 0;
+    String payload, frame;
+    BitseryEngine::serialize(payload, accepted);
+    follower.brains.insert(&masterPeer);
+    masterPeer.pendingSend = true;
+    follower.holdRuntimePersistence = true;
+    follower.authorityCommitTimeoutMs = 5000;
+    auto receive = [&] {
+      follower.brainHandler(&masterPeer, buildBrainMessage(frame, BrainTopic::replicateDeploymentCancellation, payload));
+    };
+    auto hold = [&] {
+      follower.pendingReplicatedMasterAuthorityTransition = std::make_shared<Brain::PendingReplicatedMasterAuthorityTransition>();
+      follower.pendingReplicatedMasterAuthorityTransition->prepared.applicationIDs.cursor = applicationID;
+    };
+    auto release = [&] {
+      follower.masterAuthorityRuntimeState.generation = accepted.cancellationGeneration;
+      follower.pendingReplicatedMasterAuthorityTransition.reset();
+      follower.resumeQueuedReplicatedMasterAuthorityTransitions();
+    };
+    hold();
+    receive();
+    receive();
+    suite.expect(!follower.failedDeployments.contains(activeDeploymentID) && follower.pendingRuntimePersistence.empty() &&
+                     masterPeer.wBuffer.empty() && follower.queuedReplicatedMasterAuthorityBytes == payload.size(),
+                 "operator_cancellation_waits_once_behind_application_ids");
+    release();
+    suite.expect(follower.pendingRuntimePersistence.size() == 1 && masterPeer.wBuffer.empty() &&
+                     follower.queuedReplicatedMasterAuthorityBytes == 0,
+                 "operator_cancellation_replayed_after_authority_without_early_ack");
+    follower.finishRuntimePersistence(false);
+    suite.expect(!follower.failedDeployments.contains(activeDeploymentID) && masterPeer.wBuffer.empty(),
+                 "operator_cancellation_failed_phase_rolls_back_without_ack");
+    hold();
+    receive();
+    ++masterPeer.transportEpoch;
+    release();
+    suite.expect(follower.pendingRuntimePersistence.empty() && masterPeer.wBuffer.empty() &&
+                     !follower.failedDeployments.contains(activeDeploymentID),
+                 "operator_cancellation_does_not_replay_across_transport_change");
+    hold();
+    receive();
+    release();
+    follower.finishRuntimePersistence(true);
+    unsigned matching = 0;
+    forEachMessageInBuffer(masterPeer.wBuffer, [&](Message *reply) {
+      if (BrainTopic(reply->topic) != BrainTopic::acknowledgeDeploymentCancellation) return;
+      String bytes;
+      uint8_t *args = reply->args;
+      Message::extractToStringView(args, bytes);
+      DeploymentCancellationAcknowledgement ack = {};
+      if (BitseryEngine::deserializeSafe(bytes, ack) && ack.operationID.equals(accepted.operationID) &&
+          ack.durableGeneration == accepted.cancellationGeneration) ++matching;
+    });
+    suite.expect(matching == 1, "operator_cancellation_deferred_phase_ack_matches_operation_and_generation");
+    follower.brains.erase(&masterPeer);
+    follower.failedDeployments.erase(activeDeploymentID);
+    follower.holdRuntimePersistence = false;
+    follower.authorityCommitTimeoutMs = 0;
+    masterPeer.wBuffer.clear();
+  }
   FailedDeploymentRecord replicatedRecord = failedIt->second;
   String serializedRecord = {};
   BitseryEngine::serialize(serializedRecord, replicatedRecord);

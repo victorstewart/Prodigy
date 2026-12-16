@@ -16239,6 +16239,9 @@ public:
     int64_t peerBootTime = 0;
     uint64_t peerGeneration = 0;
     uint64_t authorityEpoch = 0;
+    int peerFileSlot = -1;
+    uint32_t transportEpoch = 0;
+    uint64_t cancellationGeneration = 0;
     String serialized;
   };
   std::deque<QueuedReplicatedMasterAuthorityTransition> queuedReplicatedMasterAuthorityTransitions;
@@ -16271,6 +16274,34 @@ public:
            peerCanReceiveMasterAuthoritySnapshot(currentPeer);
   }
 
+  void queueReplicatedAuthorityPayload(BrainView *peer, const String& serialized,
+                                       uint64_t cancellationGeneration = 0)
+  {
+    if (queuedReplicatedMasterAuthorityTransitions.size() >= ProdigyArtifactIO::maximumJobs ||
+        serialized.size() > ProdigyArtifactIO::maximumBytes ||
+        queuedReplicatedMasterAuthorityBytes > ProdigyArtifactIO::maximumBytes - serialized.size()) return;
+    QueuedReplicatedMasterAuthorityTransition queued;
+    queued.peerUUID = peer->uuid;
+    queued.peerBootTime = peer->boottimens;
+    queued.peerGeneration = peer->ioGeneration;
+    queued.authorityEpoch = masterAuthorityEpoch;
+    queued.peerFileSlot = peer->fslot;
+    queued.transportEpoch = peer->transportEpoch;
+    queued.cancellationGeneration = cancellationGeneration;
+    if (cancellationGeneration)
+    {
+      for (const auto& pending : queuedReplicatedMasterAuthorityTransitions)
+        if (pending.cancellationGeneration == cancellationGeneration && pending.authorityEpoch == masterAuthorityEpoch &&
+            pending.peerUUID == peer->uuid && pending.peerBootTime == peer->boottimens &&
+            pending.peerGeneration == peer->ioGeneration && pending.peerFileSlot == peer->fslot &&
+            pending.transportEpoch == peer->transportEpoch && pending.serialized.equals(serialized)) return;
+    }
+    queued.serialized.assign(serialized);
+    if (queued.serialized.size() != serialized.size()) return;
+    queuedReplicatedMasterAuthorityBytes += queued.serialized.size();
+    queuedReplicatedMasterAuthorityTransitions.push_back(std::move(queued));
+  }
+
   void resumeQueuedReplicatedMasterAuthorityTransitions()
   {
     while (!pendingReplicatedMasterAuthorityTransition && !queuedReplicatedMasterAuthorityTransitions.empty())
@@ -16282,6 +16313,16 @@ public:
       if (weAreMaster || masterAuthorityEpoch != queued.authorityEpoch || peer == nullptr ||
           peer->boottimens != queued.peerBootTime || peer->ioGeneration != queued.peerGeneration ||
           !peerCanReceiveMasterAuthoritySnapshot(peer)) continue;
+      if (queued.cancellationGeneration)
+      {
+        if (peer->fslot != queued.peerFileSlot || peer->transportEpoch != queued.transportEpoch ||
+            getExistingMasterUUID() != queued.peerUUID || !peerCanReplicateMasterAuthorityState(peer) ||
+            masterAuthorityRuntimeState.generation < queued.cancellationGeneration) continue;
+        String frame;
+        Message::construct(frame, BrainTopic::replicateDeploymentCancellation, queued.serialized);
+        brainHandler(peer, reinterpret_cast<Message *>(frame.data()));
+        continue;
+      }
       ProdigyMasterAuthorityStateTransition incoming;
       if (BitseryEngine::deserializeSafe(queued.serialized, incoming))
         (void)beginReplicatedMasterAuthorityTransition(peer, incoming, queued.serialized);
@@ -16370,17 +16411,7 @@ public:
       {
         return true;
       }
-      if (queuedReplicatedMasterAuthorityTransitions.size() >= ProdigyArtifactIO::maximumJobs ||
-          serialized.size() > ProdigyArtifactIO::maximumBytes ||
-          queuedReplicatedMasterAuthorityBytes > ProdigyArtifactIO::maximumBytes - serialized.size()) return true;
-      QueuedReplicatedMasterAuthorityTransition queued;
-      queued.peerUUID = peer->uuid;
-      queued.peerBootTime = peer->boottimens;
-      queued.peerGeneration = peer->ioGeneration;
-      queued.authorityEpoch = masterAuthorityEpoch;
-      queued.serialized.assign(serialized);
-      queuedReplicatedMasterAuthorityBytes += queued.serialized.size();
-      queuedReplicatedMasterAuthorityTransitions.push_back(std::move(queued));
+      queueReplicatedAuthorityPayload(peer, serialized);
       return true;
     }
     auto pending = std::make_shared<PendingReplicatedMasterAuthorityTransition>();
@@ -48975,6 +49006,16 @@ public:
             break;
           }
 
+          // A v12 transition fences ordinary snapshots until its application
+          // IDs are installed. Preserve wire order with later transitions and
+          // replay through this same validation, persistence and ACK path.
+          if (pendingReplicatedMasterAuthorityTransition &&
+              pendingReplicatedMasterAuthorityTransition->prepared.applicationIDs.cursor)
+          {
+            queueReplicatedAuthorityPayload(bv, serialized, incoming.cancellationGeneration);
+            break;
+          }
+
           auto existingIt = failedDeployments.find(incoming.deploymentID);
           if (existingIt != failedDeployments.end())
           {
@@ -49025,7 +49066,7 @@ public:
           const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
           persistLocalRuntimeStateAsync(
               [this, lifetime, authorityEpoch, peerUUID, peerBootTime, peerGeneration, peerFileSlot,
-               deploymentID, cancellationGeneration, operationID = std::move(operationID), hadExisting,
+               transportEpoch = bv->transportEpoch, deploymentID, cancellationGeneration, operationID = std::move(operationID), hadExisting,
                previous = std::move(previous)](bool durable) mutable {
                 if (lifetime.expired() || masterAuthorityEpoch != authorityEpoch || weAreMaster) return;
                 auto current = failedDeployments.find(deploymentID);
@@ -49045,7 +49086,8 @@ public:
                 if (candidateCurrent == false) return;
                 BrainView *peer = findBrainViewByUUID(peerUUID);
                 if (peer == nullptr || peer->boottimens != peerBootTime || peer->ioGeneration != peerGeneration ||
-                    peer->fslot != peerFileSlot || peerCanReplicateMasterAuthorityState(peer) == false) return;
+                    peer->fslot != peerFileSlot || peer->transportEpoch != transportEpoch ||
+                    peerCanReplicateMasterAuthorityState(peer) == false) return;
                 armFailedDeploymentCleaner();
                 DeploymentCancellationAcknowledgement acknowledgement = {};
                 acknowledgement.operationID = operationID;
