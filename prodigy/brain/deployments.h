@@ -8329,6 +8329,10 @@ private:
     {
       co_return; // if we're decommissoning we obviously aren't going to spin up more instances due to load
     }
+    // This timeout is one-shot. A temporary cohort or relocation hold
+    // must still wake up to evaluate fresh samples when it clears.
+    autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
+    Ring::queueTimeout(&autoscaleTimer);
     if (plan.isStateful)
     {
       // Samples from an unsteady cohort describe members that are gone or
@@ -8770,9 +8774,6 @@ private:
       return true;
     };
 
-    // reissue autoscaling evaluation timer
-    autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
-    Ring::queueTimeout(&autoscaleTimer);
     reportInertScalers();
     // The serving authority heartbeat owns a pending constructive move, and a
     // growing group owns the cohort until its sharding pairings are culled.
