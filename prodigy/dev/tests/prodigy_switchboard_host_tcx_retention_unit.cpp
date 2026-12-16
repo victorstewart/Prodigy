@@ -20,6 +20,8 @@
 #include <switchboard/host.tcx.retention.h>
 #include <switchboard/container.link.ingress.retention.h>
 
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -156,11 +158,11 @@ static bool exchangeVethFrame(const VethPair& pair, uint8_t marker, int counterF
 }
 
 // The test runs in a disposable network namespace. Bound-socket route rules
-// send locally addressed TCP across the veth instead of shortcutting over lo.
-class HandoffTCP {
+// send locally addressed traffic across the veth instead of shortcutting over lo.
+class HandoffFlow {
   int client = -1, listener = -1, accepted = -1;
 public:
-  ~HandoffTCP()
+  ~HandoffFlow()
   {
     if (accepted >= 0) ::close(accepted);
     if (client >= 0) ::close(client);
@@ -181,11 +183,11 @@ ip -6 rule add pref 5 table local
 ip -6 rule del pref 0)") == 0;
   }
 
-  bool open()
+  bool open(int type = SOCK_STREAM)
   {
-    auto bindEndpoint = [](int& sock, const char *device, const char *address, sockaddr_in6& endpoint) {
+    auto bindEndpoint = [type](int& sock, const char *device, const char *address, sockaddr_in6& endpoint) {
       endpoint.sin6_family = AF_INET6;
-      sock = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+      sock = ::socket(AF_INET6, type | SOCK_CLOEXEC, 0);
       timeval timeout = {.tv_sec = 2, .tv_usec = 0};
       return sock >= 0 && ::inet_pton(AF_INET6, address, &endpoint.sin6_addr) == 1 &&
           ::setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, device, std::strlen(device) + 1) == 0 &&
@@ -195,19 +197,30 @@ ip -6 rule del pref 0)") == 0;
     };
     sockaddr_in6 server = {}, peer = {};
     socklen_t length = sizeof(server);
-    return bindEndpoint(listener, "handoff0", "fd00:4321::1", server) && ::listen(listener, 1) == 0 &&
-        ::getsockname(listener, reinterpret_cast<sockaddr *>(&server), &length) == 0 &&
-        bindEndpoint(client, "handoff1", "fd00:4321::2", peer) &&
-        ::connect(client, reinterpret_cast<sockaddr *>(&server), sizeof(server)) == 0 &&
-        (accepted = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)) >= 0;
+    if (!bindEndpoint(listener, "handoff0", "fd00:4321::1", server) ||
+        (type == SOCK_STREAM && ::listen(listener, 1) != 0) ||
+        ::getsockname(listener, reinterpret_cast<sockaddr *>(&server), &length) != 0 ||
+        !bindEndpoint(client, "handoff1", "fd00:4321::2", peer) ||
+        ::connect(client, reinterpret_cast<sockaddr *>(&server), sizeof(server)) != 0) return false;
+    if (type == SOCK_STREAM)
+      return (accepted = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)) >= 0;
+
+    // Connect both directions of the same UDP tuple for the entire handoff.
+    accepted = listener;
+    listener = -1;
+    return ::getsockname(client, reinterpret_cast<sockaddr *>(&peer), &length) == 0 &&
+        ::connect(accepted, reinterpret_cast<sockaddr *>(&peer), sizeof(peer)) == 0;
   }
 
-  bool exchange(uint8_t marker)
+  bool exchange(uint32_t marker)
   {
-    uint8_t value = 0;
-    return ::send(client, &marker, 1, MSG_NOSIGNAL) == 1 && ::recv(accepted, &value, 1, 0) == 1 &&
-        value == marker && ::send(accepted, &value, 1, MSG_NOSIGNAL) == 1 &&
-        ::recv(client, &value, 1, 0) == 1 && value == marker;
+    uint32_t value = 0;
+    // MSG_TRUNC reports the actual datagram length, including oversized echoes.
+    const int flags = listener < 0 ? MSG_TRUNC : MSG_WAITALL;
+    return ::send(client, &marker, sizeof(marker), MSG_NOSIGNAL) == sizeof(marker) &&
+        ::recv(accepted, &value, sizeof(value), flags) == sizeof(value) && value == marker &&
+        ::send(accepted, &value, sizeof(value), MSG_NOSIGNAL) == sizeof(value) &&
+        ::recv(client, &value, sizeof(value), flags) == sizeof(value) && value == marker;
   }
 };
 
@@ -312,8 +325,8 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
   suite.expect(installed, "primary_handoff_private_interfaces_share_original_program");
   if (!installed) return false;
 
-  HandoffTCP established;
-  const bool connected = HandoffTCP::configurePrivateRoutes() && established.open() && established.exchange(1);
+  HandoffFlow established;
+  const bool connected = HandoffFlow::configurePrivateRoutes() && established.open() && established.exchange(1);
   suite.expect(connected, "primary_handoff_predecessor_serves_real_tcp");
   if (!connected) return false;
 
@@ -376,7 +389,7 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
 
   Switchboard recoveredOwner(primary);
   const bool liveSuccessor = childDied && recovered && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure);
-  HandoffTCP fresh;
+  HandoffFlow fresh;
   suite.expect(liveSuccessor && established.exchange(2) && fresh.open() && fresh.exchange(3),
                "primary_handoff_successor_readback_and_established_fresh_tcp_survive_process_loss");
   // Give the interface its ordinary XDP owner as well. Without the journal
@@ -387,7 +400,7 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
       journal.persist(path, failure) && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure);
   suite.expect(replayed, "primary_handoff_same_operation_replay_keeps_the_exact_successor");
   bool retainedThroughReset = false;
-  HandoffTCP freshAfterReset;
+  HandoffFlow freshAfterReset;
   if (replayed)
   {
     // Brain replay can reset every ordinary router consumer while this
@@ -420,7 +433,7 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
                  "primary_handoff_keeps_pins_for_wrong_source_or_current_operation");
     const bool committed = rejected &&
         journal.commitForNextAdmission(recoveredOwner, path, targetSHA, operationID + 1, failure);
-    HandoffTCP freshAfterCommit;
+    HandoffFlow freshAfterCommit;
     suite.expect(committed && pinsGone() && Journal::load(path, journal, failure) == Journal::LoadResult::absent &&
                  established.exchange(7) && freshAfterCommit.open() && freshAfterCommit.exchange(8),
                  "primary_handoff_next_admitted_source_retires_old_journal_with_tcp_intact");
@@ -436,7 +449,7 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
   const bool rolledBack = replayed &&
       recoveredOwner.reconcilePrimaryBalancerHandoff(journal.receipt, false, source, &failure) &&
       journal.persist(path, failure) && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, false, &failure);
-  HandoffTCP freshAfterRollback;
+  HandoffFlow freshAfterRollback;
   suite.expect(rolledBack && pinsMatch() && established.exchange(7) && fresh.exchange(8) &&
                freshAfterRollback.open() && freshAfterRollback.exchange(9),
                "primary_handoff_durable_rollback_restores_both_exact_predecessors_without_tcp_loss");
@@ -508,8 +521,8 @@ static bool testLiveTCXReplace(TestSuite& suite)
   }
   std::fprintf(stderr, "Live handoff ifindex=%u link=%u sourceProgram=%u targetProgram=%u\n",
                ingress.ifidx, original.linkID, before.id, after.id);
-  HandoffTCP tcp;
-  const bool connected = HandoffTCP::configurePrivateRoutes() && tcp.open();
+  HandoffFlow tcp;
+  const bool connected = HandoffFlow::configurePrivateRoutes() && tcp.open();
   if (!connected) std::perror("Opening established veth TCP connection");
   suite.expect(connected && tcp.exchange(1) && exchangeVethFrame(pair, 1, counterFD, 11), "host_tcx_handoff_source_executes_on_veth");
   auto currentXDP = [&](uint32_t expected) {
@@ -648,7 +661,7 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
     // parent sends SIGKILL. `_exit` then avoids its graceful pin release.
     CrashRetentionNeuron neuron = {};
     bool created = false;
-    if (createPrivateVeth(childPair, "hosttcx2", "hosttcx3") &&
+    if (createPrivateVeth(childPair, "handoff0", "handoff1") &&
         attachHostRouters(childPair.host, ingressObjectPath, egressObjectPath))
     {
       receipt.retained = neuron.retainPrimaryForCrashTest(childPair.host.name, created) && created;
@@ -671,6 +684,37 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
     if (child > 0) { (void)prodigyTestKill(child, SIGKILL); int status = 0; (void)waitForCrashRetentionChild(child, status); }
     return false;
   }
+  // Open only after the owner fork. The sockets outlive that process, and
+  // SO_BINDTODEVICE plus the private rules route both directions via its veth.
+  HandoffFlow tcp, udp;
+  const bool connected = ::if_nametoindex("handoff0") == receipt.ifindex &&
+      HandoffFlow::configurePrivateRoutes() && tcp.open() && udp.open(SOCK_DGRAM);
+  std::atomic<uint32_t> completed = 0;
+  std::atomic<bool> failed = !connected;
+  std::jthread traffic([&](std::stop_token stop) {
+    for (uint32_t sequence = 1; connected && !stop.stop_requested(); ++sequence)
+    {
+      if (!tcp.exchange(sequence) || !udp.exchange(sequence))
+      {
+        failed = true;
+        return;
+      }
+      completed = sequence;
+      ::usleep(1'000);
+    }
+  });
+  // Two completions ensure at least one whole round began in this phase,
+  // even if the first was already in flight when the phase changed.
+  const auto flowing = [&]() {
+    const uint32_t start = completed.load();
+    for (unsigned attempt = 0; attempt < 2000 && !failed; ++attempt)
+    {
+      if (completed.load() - start >= 2) return true;
+      ::usleep(1'000);
+    }
+    return false;
+  };
+  suite.expect(flowing(), "host_tcx_retention_held_tcp_and_udp_before_crash");
   suite.expect(prodigyTestKill(child, SIGKILL) == 0, "host_tcx_retention_crash_kills_retaining_process");
   int status = 0;
   const bool reaped = waitForCrashRetentionChild(child, status);
@@ -679,17 +723,22 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
   if (!reaped) return false;
 
   EthDevice adoptedDevice = {};
-  adoptedDevice.setDevice("hosttcx2"_ctv);
+  adoptedDevice.setDevice("handoff0"_ctv);
   suite.expect(adoptedDevice.ifidx == receipt.ifindex &&
                switchboardHostTCXVerifyRetainedPair(adoptedDevice, "/sys/fs/bpf"_ctv, receipt.pair),
                "host_tcx_retention_crash_pins_keep_exact_links_and_maps_alive");
 
+  suite.expect(flowing(), "host_tcx_retention_held_tcp_and_udp_without_owner");
   CrashRetentionNeuron successor = {};
   bool created = true;
   const bool adopted = adoptedDevice.ifidx == receipt.ifindex &&
       successor.retainPrimaryForCrashTest(adoptedDevice.name, created);
   suite.expect(adopted && created == false && sameRetentionPair(successor.retainedPrimaryForCrashTest(), receipt.pair),
                "host_tcx_retention_crash_new_neuron_adopts_without_new_link_ids");
+  const bool continued = flowing();
+  traffic.request_stop();
+  traffic.join();
+  suite.expect(continued && !failed, "host_tcx_retention_held_tcp_and_udp_after_adoption");
   successor.releasePrimaryForCrashTest();
   SwitchboardHostTCXRetentionPair afterRelease = {};
   bool present = true;

@@ -1608,9 +1608,14 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case NeuronTopic::configureSwitchboardRoutableSubnets:
-    case NeuronTopic::configureSwitchboardHostedIngressPrefixes:
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;
+      }
+    case NeuronTopic::configureSwitchboardHostedIngressPrefixes:
+      {
+        // One hosted-route vector, then optional dedicated address ownership.
+        return consumeVariable(cursor, terminal) &&
+               (cursor == terminal || (consumeVariable(cursor, terminal) && cursor == terminal));
       }
     case NeuronTopic::configureSwitchboardOverlayRoutes:
       {

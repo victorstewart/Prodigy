@@ -20,6 +20,9 @@
 #define F_RETIRED_PORTAL_FLAGS (1 << 1)
 
 #define MAX_OWNED_ROUTABLE_PREFIXES 256
+// Keep the original presence byte host-compatible across upgrades.
+#define SWITCHBOARD_OWNED_SHARED 1
+#define SWITCHBOARD_OWNED_WORMHOLE_ONLY 2
 #define MAX_WHITEHOLE_BINDINGS 8192
 // clang-format off
 #define WHITEHOLE_REPLY_LRU_SIZE 16384

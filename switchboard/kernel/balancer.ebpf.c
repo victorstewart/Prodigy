@@ -32,24 +32,26 @@ __attribute__((__always_inline__)) static inline bool containsContainerNetworkIP
   return bytes[0] == container_network_subnet6.value[0] && bytes[1] == container_network_subnet6.value[1] && bytes[2] == container_network_subnet6.value[2] && bytes[3] == container_network_subnet6.value[3] && bytes[4] == container_network_subnet6.value[4] && bytes[5] == container_network_subnet6.value[5] && bytes[6] == container_network_subnet6.value[6] && bytes[7] == container_network_subnet6.value[7] && bytes[8] == container_network_subnet6.value[8] && bytes[9] == container_network_subnet6.value[9] && bytes[10] == container_network_subnet6.value[10];
 }
 
-__attribute__((__always_inline__)) static inline bool ownedRoutablePrefixesContainIPv4(__be32 dest_ip)
+__attribute__((__always_inline__)) static inline __u8 ownedRoutablePolicyIPv4(__be32 dest_ip)
 {
   struct switchboard_owned_routable_prefix4_key key = {
       .prefixlen = 32,
       .addr = dest_ip,
   };
 
-  return bpf_map_lookup_elem(&owned_pfx4, &key) != NULL;
+  const __u8 *policy = bpf_map_lookup_elem(&owned_pfx4, &key);
+  return policy ? *policy : 0;
 }
 
-__attribute__((__always_inline__)) static inline bool ownedRoutablePrefixesContainIPv6(const __u32 dstv6[4])
+__attribute__((__always_inline__)) static inline __u8 ownedRoutablePolicyIPv6(const __u32 dstv6[4])
 {
   struct switchboard_owned_routable_prefix6_key key = {
       .prefixlen = 128,
   };
   bpf_memcpy(key.addr, dstv6, sizeof(key.addr));
 
-  return bpf_map_lookup_elem(&owned_pfx6, &key) != NULL;
+  const __u8 *policy = bpf_map_lookup_elem(&owned_pfx6, &key);
+  return policy ? *policy : 0;
 }
 
 __attribute__((__always_inline__)) static inline struct switchboard_overlay_machine_route *balancerLookupOverlayMachineRouteForContainer(const struct container_id *containerID,
@@ -145,6 +147,13 @@ __attribute__((__always_inline__)) static inline bool set_container_id_from_rout
 }
 #endif
 
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u64);
+} sb_nomap_drop SEC(".maps");
+
 #define XDP_CONTINUE 999
 
 __attribute__((__always_inline__)) static inline int process_l3_headers(struct packet_description *pckt, __u64 off, __u16 *packet_len, void *data, void *data_end, bool is_ipv6)
@@ -210,7 +219,7 @@ __attribute__((__always_inline__)) static inline int process_l3_headers(struct p
   return XDP_CONTINUE;
 }
 
-__attribute__((__always_inline__)) static inline int process_packet(struct xdp_md *xdp, __u64 off, bool is_ipv6)
+__attribute__((__always_inline__)) static inline int process_packet(struct xdp_md *xdp, __u64 off, bool is_ipv6, __u8 policy)
 {
   void *data = (void *)(long)xdp->data;
   void *data_end = (void *)(long)xdp->data_end;
@@ -281,16 +290,24 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     portal_meta = bpf_map_lookup_elem(&ext_portals, &portal); // check if this is an open portal
   }
 
+  // An exact dedicated address has no native TCP/UDP fallback. A shared
+  // address still belongs to the host on a miss, including management ports.
+  if (!portal_meta && !whitehole_bound && policy == SWITCHBOARD_OWNED_WORMHOLE_ONLY)
+  {
+    __u64 *drops = bpf_map_lookup_elem(&sb_nomap_drop, &zeroidx);
+    if (drops) *drops += 1;
+    return XDP_DROP;
+  }
+
 #if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
-  bool destination_is_owned_routable = is_ipv6 ? ownedRoutablePrefixesContainIPv6(pckt.flow.dstv6) : ownedRoutablePrefixesContainIPv4(pckt.flow.dst);
   struct local_container_subnet6 *localcontainersubnet6 = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   bool direct_fake_delivery = false;
 
-  if (!portal_meta && !is_ipv6 && localcontainersubnet6 && destination_is_owned_routable)
+  if (!portal_meta && !is_ipv6 && localcontainersubnet6 && policy)
   {
     direct_fake_delivery = set_container_id_from_routable_ipv4(&containerID, pckt.flow.dst, localcontainersubnet6);
   }
-  else if (!portal_meta && is_ipv6 && localcontainersubnet6 && destination_is_owned_routable)
+  else if (!portal_meta && is_ipv6 && localcontainersubnet6 && policy)
   {
     direct_fake_delivery = set_container_id_from_routable_ipv6(&containerID, pckt.flow.dstv6, localcontainersubnet6);
   }
@@ -455,9 +472,10 @@ int bal_ingress(struct xdp_md *xdp)
       return XDP_DROP;
     }
 
-    if (ownedRoutablePrefixesContainIPv4(iph->daddr))
+    const __u8 policy = ownedRoutablePolicyIPv4(iph->daddr);
+    if (policy)
     {
-      return process_packet(xdp, sizeof(struct ethhdr), false);
+      return process_packet(xdp, sizeof(struct ethhdr), false, policy);
     }
   }
   else if (eth_proto == BE_ETH_P_IPV6)
@@ -469,9 +487,11 @@ int bal_ingress(struct xdp_md *xdp)
       return XDP_DROP;
     }
 
-    if (containsContainerNetworkIPv6(ip6h->daddr.s6_addr32) || ownedRoutablePrefixesContainIPv6(ip6h->daddr.s6_addr32))
+    const bool container = containsContainerNetworkIPv6(ip6h->daddr.s6_addr32);
+    const __u8 policy = container ? 0 : ownedRoutablePolicyIPv6(ip6h->daddr.s6_addr32);
+    if (container || policy)
     {
-      return process_packet(xdp, sizeof(struct ethhdr), true);
+      return process_packet(xdp, sizeof(struct ethhdr), true, policy);
     }
   }
 

@@ -1914,6 +1914,7 @@ public:
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;
   void buildHostedSwitchboardIngressPrefixes(Machine *machine, Vector<IPPrefix>& prefixes) const;
+  void appendHostedSwitchboardIngressPrefixes(Machine *machine);
   bool whiteholeTargetsNeuronMachine(ContainerView *container, Machine *targetMachine, const Whitehole& whitehole) const;
   void collectWhiteholesForNeuronMachine(ContainerView *container, Machine *targetMachine, const Vector<Whitehole>& sourceWhiteholes, Vector<Whitehole>& whiteholes) const;
   // The Mothership management endpoint the master steers to itself: the

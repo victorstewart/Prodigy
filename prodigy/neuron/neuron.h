@@ -11143,11 +11143,14 @@ public:
         }
       case NeuronTopic::configureSwitchboardHostedIngressPrefixes:
         {
-          String serialized;
-          Message::extractToStringView(args, serialized);
-
-          Vector<IPPrefix> hostedPrefixes = {};
-          if (BitseryEngine::deserializeSafe(serialized, hostedPrefixes) == false)
+          auto readPrefixes = [&](Vector<IPPrefix>& prefixes) {
+            String serialized;
+            return ProdigyIngressValidation::extractVariableStringView(args, terminal, serialized) &&
+                   BitseryEngine::deserializeSafe(serialized, prefixes);
+          };
+          Vector<IPPrefix> hostedPrefixes = {}, dedicated = {};
+          // A legacy sender provides no dedicated ownership information.
+          if (!readPrefixes(hostedPrefixes) || (args != terminal && !readPrefixes(dedicated)) || args != terminal)
           {
             basics_log("neuron configureSwitchboardHostedIngressPrefixes deserialize failed\n");
             break;
@@ -11155,7 +11158,7 @@ public:
 
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
           basics_log("neuron configureSwitchboardHostedIngressPrefixes count=%u\n", unsigned(hostedPrefixes.size()));
-          ensureSwitchboard()->setHostedIngressPrefixes(hostedPrefixes);
+          ensureSwitchboard()->setHostedIngressPrefixes(hostedPrefixes, dedicated);
           break;
         }
       case NeuronTopic::configureSwitchboardOverlayRoutes:

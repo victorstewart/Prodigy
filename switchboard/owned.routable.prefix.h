@@ -5,7 +5,36 @@
 #include <cstring>
 
 #include <prodigy/types.h>
+#include <switchboard/common/constants.h>
 #include <switchboard/common/structs.h>
+
+// Only an exact, exclusively reserved address can refuse an unmatched
+// transport. A shared covering prefix takes precedence over an exact LPM hit.
+static inline uint8_t switchboardOwnedRoutablePrefixPolicy(const IPPrefix& prefix,
+                                                          const Vector<DistributableExternalSubnet>& routable,
+                                                          const Vector<IPPrefix>& hosted,
+                                                          const Vector<IPPrefix>& dedicatedHosted)
+{
+  if (prefix.network.isNull() || prefix.cidr != (prefix.network.is6 ? 128 : 32)) return SWITCHBOARD_OWNED_SHARED;
+  bool dedicated = false;
+  for (const auto& subnet : routable)
+  {
+    const auto& delivery = distributableExternalSubnetSwitchboardSubnet(subnet);
+    if (!delivery.containsAddress(prefix.network)) continue;
+    if (subnet.usage != ExternalSubnetUsage::wormholes || subnet.kind != RoutablePrefixKind::BGP ||
+        subnet.routing != ExternalSubnetRouting::switchboardBGP || subnet.ingressScope != RoutableIngressScope::switchboardFleet ||
+        !delivery.equals(prefix) || !subnet.subnet.equals(prefix)) return SWITCHBOARD_OWNED_SHARED;
+    dedicated = true;
+  }
+  for (const auto& candidate : hosted)
+  {
+    if (!candidate.containsAddress(prefix.network)) continue;
+    if (!candidate.equals(prefix) || std::none_of(dedicatedHosted.begin(), dedicatedHosted.end(),
+        [&](const IPPrefix& entry) { return entry.equals(prefix); })) return SWITCHBOARD_OWNED_SHARED;
+    dedicated = true;
+  }
+  return dedicated ? SWITCHBOARD_OWNED_WORMHOLE_ONLY : SWITCHBOARD_OWNED_SHARED;
+}
 
 static inline bool switchboardOwnedRoutablePrefix4Equals(const switchboard_owned_routable_prefix4_key& lhs, const switchboard_owned_routable_prefix4_key& rhs)
 {
@@ -22,7 +51,8 @@ static inline bool switchboardReconcileOwnedRoutablePrefixKeys(const Vector<Key>
                                                                const Vector<Key>& desiredKeys,
                                                                Less&& less,
                                                                Update&& update,
-                                                               Remove&& remove)
+                                                               Remove&& remove,
+                                                               bool refreshExisting = false)
 {
   Vector<Key> installedSorted = installedKeys;
   Vector<Key> desiredSorted = desiredKeys;
@@ -62,6 +92,8 @@ static inline bool switchboardReconcileOwnedRoutablePrefixKeys(const Vector<Key>
       continue;
     }
 
+    // The same LPM key can change ownership without being withdrawn.
+    if (refreshExisting) reconciled = update(*desiredIt) && reconciled;
     ++installedIt;
     ++desiredIt;
   }

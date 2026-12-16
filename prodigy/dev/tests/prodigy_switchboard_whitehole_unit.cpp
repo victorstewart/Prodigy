@@ -13,6 +13,7 @@
 #include <switchboard/common/structs.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/overlay.route.h>
+#include <switchboard/owned.routable.prefix.h>
 #include <switchboard/whitehole.route.h>
 #include <prodigy/quic.cid.generator.h>
 
@@ -2908,6 +2909,47 @@ struct FixtureTargetPin
   }
 };
 
+// The caller owns empty, isolated fixture pins and releases them immediately
+// afterwards. Keep insertion and refill outside each production collector tick.
+static bool measureFullWormholeFlowGC(BPFProgram& host, uint32_t ifindex,
+                                      switchboard_wormhole_flow_key key, switchboard_wormhole_flow owner)
+{
+  SwitchboardWormholeFlowGCPinnedMaps maps(ifindex);
+  SwitchboardWormholeFlowGCCursor cursor = {};
+  bool complete = false;
+  host.openMap("wh_flows"_ctv, [&](int fd) {
+    if (!switchboardWormholeEstablishedFlowMapCompatibleFD(fd)) return;
+    owner.expiresAtNs = WORMHOLE_FLOW_RECLAIM_GRACE_NS + 1;
+    key.owner_generation = 0;
+    uint32_t refill = WORMHOLE_FLOW_MAX_ENTRIES;
+    for (bool expired : {false, true})
+    {
+      const uint64_t now = expired ? owner.expiresAtNs + WORMHOLE_FLOW_RECLAIM_GRACE_NS : owner.expiresAtNs - 1;
+      cursor = {};
+      for (unsigned sample = 1; sample <= 10; ++sample)
+      {
+        for (uint32_t index = 0; index < refill; ++index)
+        {
+          owner.binding.owner_generation = ++key.owner_generation;
+          if (bpf_map_update_elem(fd, &key, &owner, BPF_NOEXIST) != 0) return;
+        }
+        uint32_t deleted = 0;
+        const auto start = std::chrono::steady_clock::now();
+        if (!switchboardCleanupExpiredWormholeFlows(&maps, now, cursor, &deleted)) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "wh_flows capacity=%u batch=%u interval_ms=%u rows=%s sample=%u deleted=%u tick_ns=%lld\n",
+                     WORMHOLE_FLOW_MAX_ENTRIES, WORMHOLE_FLOW_GC_BATCH_SIZE, WORMHOLE_FLOW_GC_INTERVAL_MS,
+                     expired ? "expired" : "live", sample, deleted, static_cast<long long>(elapsed));
+        if (!cursor.established.active || (expired ? deleted == 0 : deleted != 0)) return;
+        refill = deleted;
+      }
+    }
+    complete = true;
+  });
+  return complete;
+}
+
 static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
 {
   const char *label = "switchboard_wormhole_shared_flow_ownership";
@@ -4487,6 +4529,7 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   }
 
   clearWormholeFlows();
+  expectNamed(measureFullWormholeFlowGC(host, testIfindex, ownerKey, expired), "gc_full_established_map_ticks");
   (void)unlink(establishedPinPath.c_str());
   (void)unlink(pendingPinPath.c_str());
   host.close();
@@ -4513,6 +4556,7 @@ static uint64_t linkTxDropped(const char *name);
 
 struct NetkitSegmentCapture
 {
+  bool captureComplete = false;
   bool sent = false;
   uint32_t frames = 0;
   uint32_t matched = 0;
@@ -4599,14 +4643,17 @@ static NetkitSegmentCapture sendUDPSegmentsThroughContainerNetkit(BPFProgram& pr
   while (captured.sent)
   {
     struct pollfd readable = {.fd = capture, .events = POLLIN, .revents = 0};
-    if (poll(&readable, 1, 300) <= 0)
+    const int result = poll(&readable, 1, 300);
+    if (result <= 0 || (readable.revents & POLLIN) == 0)
     {
+      captured.captureComplete = result == 0;
       break;
     }
     struct sockaddr_ll from = {};
     socklen_t fromLength = sizeof(from);
     ssize_t received = recvfrom(capture, buffer.data(), buffer.size(), 0, reinterpret_cast<struct sockaddr *>(&from), &fromLength);
-    if (received <= 0 || from.sll_pkttype == PACKET_OUTGOING)
+    if (received <= 0) break;
+    if (from.sll_pkttype == PACKET_OUTGOING)
     {
       continue;
     }
@@ -4650,7 +4697,8 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
                                                    const uint8_t routable[16],
                                                    const uint8_t clientUnderlay[16],
                                                    const uint8_t serverUnderlay[16],
-                                                   uint16_t clientPort)
+                                                   uint16_t clientPort,
+                                                   const switchboard_overlay_machine_route_key& serverRoute)
 {
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4864,6 +4912,15 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
   const NetkitSegmentCapture over = jumboRequest(9000u - 11u, uint16_t(clientPort + 21));
   expectNamed(over.sent && over.frames == 0 && perCPUCounterAt(clientEgress, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1,
               "jumbo_request_beyond_the_underlay_is_refused_and_counted");
+
+  // Replay the successful request with its portal and endpoints intact. The
+  // host side must see neither the plain request nor an alternate envelope.
+  expectNamed(deleteProgramMapElement(clientEgress, "ovl_mach_full"_ctv, serverRoute),
+              "withdraws_serving_machine_route");
+  const NetkitSegmentCapture unmapped = jumboRequest(9000u - 12u, uint16_t(clientPort + 20));
+  expectNamed(unmapped.sent && unmapped.captureComplete && unmapped.frames == 0 &&
+                  perCPUCounterAt(clientEgress, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1,
+              "missing_machine_route_emits_no_host_side_frame");
 }
 
 // declaredBehindPrefixOwner reproduces the live victor16h shape: a
@@ -5401,7 +5458,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
   {
     exerciseRemoteWormholeUDPSegmentTrains(suite, label, clientEgress, serverEgress, meta, server,
                                            clientAddress, serverAddress, routable, clientUnderlay, serverUnderlay,
-                                           clientPort);
+                                           clientPort, switchboardMakeOverlayMachineRouteKey(machineIdentity(server)));
   }
 
   closeAll();
@@ -7007,7 +7064,7 @@ static void exerciseBalancerOwnedRoutableMissPassesToKernel(TestSuite& suite)
   expectNamed(updateProgramMapElement(balancerProgram, "owned_pfx4"_ctv, ownedKey, present),
               "sets_owned_external_prefix");
 
-  auto runPassCase = [&](const char *suffix, const std::vector<uint8_t>& frame) -> void {
+  auto runCase = [&](const char *suffix, const std::vector<uint8_t>& frame, uint32_t expected = XDP_PASS) -> void {
     std::vector<uint8_t> output(frame.size() + 64u);
     LIBBPF_OPTS(bpf_test_run_opts, opts,
                 .data_in = frame.data(),
@@ -7019,12 +7076,38 @@ static void exerciseBalancerOwnedRoutableMissPassesToKernel(TestSuite& suite)
     int runResult = bpf_prog_test_run_opts(balancerProgram.prog_fd, &opts);
     expectNamed(runResult == 0, suffix);
     char passName[128] = {};
-    std::snprintf(passName, sizeof(passName), "%s_returns_xdp_pass", suffix);
-    expectNamed(opts.retval == XDP_PASS, passName);
+    std::snprintf(passName, sizeof(passName), "%s_returns_%s", suffix, expected == XDP_PASS ? "xdp_pass" : "xdp_drop");
+    expectNamed(opts.retval == expected, passName);
   };
 
-  runPassCase("tcp_no_portal", makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'152, 22));
-  runPassCase("icmp", makeIPv4ICMPEthernetFrame(client4, external4));
+  runCase("tcp_no_portal", makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'152, 22));
+  runCase("icmp", makeIPv4ICMPEthernetFrame(client4, external4));
+
+  const auto udp = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_UDP, 49'152, 42401);
+  const auto tcp = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'152, 42401);
+  runCase("shared_udp_no_portal", udp);
+  const auto address = makePrefix("198.18.0.1/32");
+  Vector<IPPrefix> hosted = {address};
+  Vector<IPPrefix> dedicated = {address};
+  const auto policy = switchboardOwnedRoutablePrefixPolicy(address, {}, hosted, dedicated);
+  expectNamed(policy == SWITCHBOARD_OWNED_WORMHOLE_ONLY &&
+              switchboardOwnedRoutablePrefixPolicy(address, {}, hosted, {}) == SWITCHBOARD_OWNED_SHARED,
+              "only_explicit_wormhole_ownership_enables_drop");
+  hosted.push_back(makePrefix("198.18.0.0/24"));
+  expectNamed(switchboardOwnedRoutablePrefixPolicy(address, {}, hosted, dedicated) == SWITCHBOARD_OWNED_SHARED,
+              "shared_range_blocks_dedicated_classification");
+  expectNamed(updateProgramMapElement(balancerProgram, "owned_pfx4"_ctv, ownedKey, policy),
+              "dedicates_exact_address");
+  runCase("dedicated_UDP_42401_before_portal", udp, XDP_DROP);
+  runCase("dedicated_TCP_42401_before_portal", tcp, XDP_DROP);
+  runCase("dedicated_icmp", makeIPv4ICMPEthernetFrame(client4, external4));
+  expectNamed(perCPUCounterAt(balancerProgram, "sb_nomap_drop"_ctv, 0) == 2,
+              "counts_only_dedicated_unmatched_transport");
+  expectNamed(updateProgramMapElement(balancerProgram, "owned_pfx4"_ctv, ownedKey, present),
+              "restores_shared_address");
+  runCase("reclassified_udp_no_portal", udp);
+  expectNamed(perCPUCounterAt(balancerProgram, "sb_nomap_drop"_ctv, 0) == 2,
+              "shared_traffic_does_not_count_as_missing_portal");
 
   balancerProgram.close();
 }
@@ -7068,6 +7151,16 @@ static void exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(TestSuit
   expectNamed(updateProgramMapElement(balancerProgram, "owned_pfx6"_ctv, ownedKey, present),
               "sets_owned_external_prefix");
 
+  ownedKey.prefixlen = 128;
+  present = SWITCHBOARD_OWNED_WORMHOLE_ONLY;
+  expectNamed(updateProgramMapElement(balancerProgram, "owned_pfx6"_ctv, ownedKey, present),
+              "dedicated_exact_address");
+  auto missing = makeIPv6L4EthernetFrame(client6, external6, IPPROTO_TCP, 49'152, 443);
+  LIBBPF_OPTS(bpf_test_run_opts, before,
+              .data_in = missing.data(), .data_size_in = static_cast<__u32>(missing.size()), .repeat = 1, );
+  expectNamed(bpf_prog_test_run_opts(balancerProgram.prog_fd, &before) == 0 && before.retval == XDP_DROP &&
+              perCPUCounterAt(balancerProgram, "sb_nomap_drop"_ctv, 0) == 1, "counts_dedicated_miss_before_install");
+
   portal_definition portal = {};
   std::memcpy(portal.addr6, external6, sizeof(portal.addr6));
   portal.port = htons(443);
@@ -7107,6 +7200,7 @@ static void exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(TestSuit
   expectNamed(opts.data_size_out == frame.size() && std::memcmp(output.data(), frame.data(), frame.size()) == 0,
               "preserves_frame_bytes_for_host_ingress");
 
+  expectNamed(perCPUCounterAt(balancerProgram, "sb_nomap_drop"_ctv, 0) == 1, "installed_portal_does_not_count_as_miss");
   balancerProgram.close();
 }
 

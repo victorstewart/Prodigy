@@ -2235,6 +2235,16 @@ int main(void)
       String payload = {};
       uint8_t *args = message->args;
       Message::extractToStringView(args, payload);
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+                   ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, args) &&
+                   !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal() - 1),
+                   "hosted_ingress_accepts_legacy_and_extended_control_messages_but_rejects_truncation");
+      String owners = {};
+      Vector<IPPrefix> dedicated;
+      if (args < message->terminal()) Message::extractToStringView(args, owners);
+      suite.expect(!owners.empty() && BitseryEngine::deserializeSafe(owners, dedicated) &&
+                   dedicated.size() == 1 && dedicated[0].equals(hosted.subnet),
+                   "only_registered_machine_gets_dedicated_wormhole_ownership");
       Vector<IPPrefix> decoded = {};
       if (BitseryEngine::deserializeSafe(payload, decoded) && decoded.size() == 2)
       {

@@ -682,6 +682,7 @@ private:
   Vector<IPPrefix> announcingPrefixes;
   Vector<DistributableExternalSubnet> routableSubnets;
   Vector<IPPrefix> hostedIngressPrefixes;
+  Vector<IPPrefix> dedicatedHostedAddresses;
   Vector<switchboard_owned_routable_prefix4_key> installedOwnedRoutablePrefixes4;
   Vector<switchboard_owned_routable_prefix6_key> installedOwnedRoutablePrefixes6;
   Vector<portal_definition> installedWhiteholeBindingKeys;
@@ -2337,13 +2338,17 @@ private:
                        unsigned(desiredKeys.size()),
                        unsigned(installedKeys.size()));
 
-      __u8 present = 1;
       reconciled = switchboardReconcileOwnedRoutablePrefixKeys(
           installedKeys,
           desiredKeys,
           less,
           [&](const Key& key) -> bool {
-            if (bpf_map_update_elem(map_fd, &key, &present, BPF_ANY) == 0)
+            IPPrefix prefix = {};
+            prefix.cidr = key.prefixlen;
+            prefix.network.is6 = sizeof(key.addr) == 16;
+            std::memcpy(prefix.network.v6, &key.addr, sizeof(key.addr));
+            const __u8 policy = switchboardOwnedRoutablePrefixPolicy(prefix, routableSubnets, hostedIngressPrefixes, dedicatedHostedAddresses);
+            if (bpf_map_update_elem(map_fd, &key, &policy, BPF_ANY) == 0)
             {
               return true;
             }
@@ -2373,7 +2378,8 @@ private:
                              mapName.c_str(),
                              errno);
             return false;
-          });
+          },
+          /*refreshExisting=*/true);
     });
 
     if (reconciled)
@@ -4466,6 +4472,7 @@ public:
     {
       Vector<DistributableExternalSubnet> noSubnets;
       hostedIngressPrefixes.clear();
+      dedicatedHostedAddresses.clear();
       replaceTrackedRoutableSubnets(noSubnets);
       maybeDetachBoundaryRouter();
     }
@@ -4514,9 +4521,10 @@ public:
     }
   }
 
-  void setHostedIngressPrefixes(const Vector<IPPrefix>& desiredPrefixes)
+  void setHostedIngressPrefixes(const Vector<IPPrefix>& desiredPrefixes, const Vector<IPPrefix>& dedicatedAddresses = {})
   {
     hostedIngressPrefixes = desiredPrefixes;
+    dedicatedHostedAddresses = dedicatedAddresses;
     appendAttachLogf("Switchboard setHostedIngressPrefixes ifidx=%u count=%u",
                      eth.ifidx,
                      unsigned(hostedIngressPrefixes.size()));

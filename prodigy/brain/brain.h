@@ -329,6 +329,42 @@ inline void BrainBase::collectWhiteholesForNeuronMachine(ContainerView *containe
   }
 }
 
+inline void BrainBase::appendHostedSwitchboardIngressPrefixes(Machine *machine)
+{
+  Vector<IPPrefix> prefixes = {}, dedicated = {};
+  buildHostedSwitchboardIngressPrefixes(machine, prefixes);
+  // Other machines need the same hosted routes for forwarding. Only the
+  // registered owner may drop an unmatched packet, and only on an address
+  // whose entire registration is dedicated to incoming wormholes.
+  for (const IPPrefix& prefix : prefixes)
+  {
+    if (prefix.cidr != (prefix.network.is6 ? 128 : 32)) continue;
+    bool owned = false;
+    for (const auto& subnet : brainConfig.distributableExternalSubnets)
+    {
+      const auto& delivery = distributableExternalSubnetSwitchboardSubnet(subnet);
+      if (delivery.network.isNull() || !ipPrefixesOverlap(delivery, prefix)) continue;
+      if (subnet.ingressScope != RoutableIngressScope::singleMachine || subnet.machineUUID != machine->uuid ||
+          subnet.usage != ExternalSubnetUsage::wormholes || !subnet.subnet.equals(prefix) || !delivery.equals(prefix))
+      {
+        owned = false;
+        break;
+      }
+      owned = true;
+    }
+    if (owned) dedicated.push_back(prefix);
+  }
+  String routes, owners;
+  if (!BitseryEngine::serialize(routes, prefixes)) return;
+  if (dedicated.empty())
+  {
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardHostedIngressPrefixes, routes);
+    return;
+  }
+  if (!BitseryEngine::serialize(owners, dedicated)) return;
+  Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardHostedIngressPrefixes, routes, owners);
+}
+
 inline void BrainBase::sendNeuronSwitchboardHostedIngressPrefixes(Machine *machine)
 {
   if (neuronControlStreamActive(machine) == false)
@@ -336,12 +372,7 @@ inline void BrainBase::sendNeuronSwitchboardHostedIngressPrefixes(Machine *machi
     return;
   }
 
-  Vector<IPPrefix> prefixes = {};
-  buildHostedSwitchboardIngressPrefixes(machine, prefixes);
-
-  String serializedPrefixes = {};
-  BitseryEngine::serialize(serializedPrefixes, prefixes);
-  Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardHostedIngressPrefixes, serializedPrefixes);
+  appendHostedSwitchboardIngressPrefixes(machine);
   Ring::queueSend(&machine->neuron);
 }
 
@@ -1043,11 +1074,7 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
   BitseryEngine::serialize(serializedSubnets, subnets);
   Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardRoutableSubnets, serializedSubnets);
 
-  Vector<IPPrefix> hostedPrefixes = {};
-  buildHostedSwitchboardIngressPrefixes(machine, hostedPrefixes);
-  String serializedHostedPrefixes = {};
-  BitseryEngine::serialize(serializedHostedPrefixes, hostedPrefixes);
-  Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardHostedIngressPrefixes, serializedHostedPrefixes);
+  appendHostedSwitchboardIngressPrefixes(machine);
 
   SwitchboardOverlayRoutingConfig overlayConfig = {};
   if (switchboardOverlayPublicationReady(machine) && buildSwitchboardOverlayRoutingConfig(machine, overlayConfig))
