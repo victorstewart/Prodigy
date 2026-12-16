@@ -715,7 +715,7 @@ static ProdigyPersistentBrainSnapshot persistentInlineTestSnapshot(uint64_t gene
     state ^= state << 17;
     byte = char(state);
   }
-  snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.append(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+  snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.assign(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
   return snapshot;
 }
 

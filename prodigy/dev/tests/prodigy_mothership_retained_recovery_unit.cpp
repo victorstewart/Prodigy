@@ -1005,7 +1005,12 @@ int main()
       {[](auto& v) { v.pendingDesignatedMasterPeerKey = 1; }},
       {[](auto& v) { v.useStagedBundleOnly = true; }},
       {[](auto& v) { v.bundleBlob.clear(); }},
-      {[](auto& v) { v.bundleBlob.append('!'); }},
+      {[](auto& v) {
+        String changed = {};
+        changed.assign(v.bundleBlob.data(), v.bundleBlob.size());
+        changed.append('!');
+        assert(changed.size() == v.bundleBlob.size() + 1 && v.bundleBlob.take(std::move(changed)));
+      }},
       {[](auto& v) { v.workerExpectedBundleSHA256.clear(); }},
       {[](auto& v) { v.workerFailure.clear(); }},
       {[](auto& v) { v.bundleEchoPeerKeys.push_back(1); }},

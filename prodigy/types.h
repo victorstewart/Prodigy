@@ -10636,6 +10636,71 @@ static inline bool prodigyBoundWorkerSwitchboardResetValid(const ProdigyBoundWor
   return true;
 }
 
+class ProdigyPersistentUpdateSelfState;
+template <typename S>
+static void serialize(S&&, ProdigyPersistentUpdateSelfState&);
+
+// Only the codec and the two Brain frame builders need a Basics String.
+// Its const data() is writable, so do not expose it from a shared capture.
+class ProdigyUpdateBundle {
+  friend class Brain;
+  template <typename S> friend void serialize(S&&, ProdigyPersistentUpdateSelfState&);
+  std::shared_ptr<const String> sealed;
+
+  const String& get() const
+  {
+    static const String emptyValue = {};
+    return sealed ? *sealed : emptyValue;
+  }
+
+public:
+  const uint8_t *data() const & { return get().data(); }
+  const uint8_t *data() const && = delete;
+  uint64_t size() const { return get().size(); }
+  uint64_t capacity() const { return get().tentativeCapacity(); }
+  bool empty() const { return !sealed; }
+  bool owned() const { return !sealed || sealed->ownsMemory(); }
+  bool equals(const String& other) const { return get().equals(other); }
+  bool equals(const ProdigyUpdateBundle& other) const { return sealed == other.sealed || equals(other.get()); }
+  void clear() { sealed.reset(); }
+  void reset() { clear(); }
+
+  // Publish only after allocating and detaching every borrowed byte.
+  bool take(String&& next)
+  {
+    if (next.empty()) { clear(); return true; }
+    if (next.size() > UINT32_MAX || !next.data()) return false;
+    try
+    {
+      ProdigyOwningSchemaVisitor owner;
+      owner.text1b(next, UINT32_MAX);
+      if (!owner.ok()) return false;
+      sealed = std::make_shared<const String>(std::move(next));
+      return true;
+    }
+    catch (const std::bad_alloc&) { return false; }
+  }
+
+  bool assign(const uint8_t *bytes, uint64_t count)
+  {
+    if (count && (!bytes || count > UINT32_MAX)) return false;
+    String view = {};
+    if (count) view.setInvariant(reinterpret_cast<const char *>(bytes), count);
+    return take(std::move(view));
+  }
+  bool assign(const String& value) { return assign(value.data(), value.size()); }
+  ProdigyUpdateBundle& operator=(const String& value)
+  {
+    if (!assign(value)) throw std::bad_alloc();
+    return *this;
+  }
+};
+
+static inline bool prodigyComputeSHA256Hex(const ProdigyUpdateBundle& bundle, String& digest, String *failure = nullptr)
+{
+  return prodigyComputeSHA256Hex(bundle.data(), bundle.size(), digest, failure);
+}
+
 class ProdigyPersistentUpdateSelfState {
 public:
 
@@ -10653,7 +10718,7 @@ public:
   uint128_t plannedMasterPeerKey = 0;
   uint128_t pendingDesignatedMasterPeerKey = 0;
   bool useStagedBundleOnly = false;
-  String bundleBlob;
+  ProdigyUpdateBundle bundleBlob;
   Vector<uint128_t> bundleEchoPeerKeys;
   Vector<uint128_t> relinquishEchoPeerKeys;
   Vector<ProdigyPersistentUpdateSelfFollowerBoot> followerBootNsByPeerKey;
@@ -10753,7 +10818,31 @@ static void serialize(S&& serializer, ProdigyPersistentUpdateSelfState& state)
   serializer.value16b(state.plannedMasterPeerKey);
   serializer.value16b(state.pendingDesignatedMasterPeerKey);
   serializer.value1b(state.useStagedBundleOnly);
-  serializer.text1b(state.bundleBlob, UINT32_MAX);
+  ProdigyUpdateBundle decodedBundle;
+  if constexpr (requires { serializer.frozenUpdateBundle(state.bundleBlob); })
+    serializer.frozenUpdateBundle(state.bundleBlob);
+  else if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    serializer.text1b(state.bundleBlob.get(), UINT32_MAX);
+  else
+  {
+    // The String adapter ignores a false reserve result. Stop the read
+    // before Bitsery writes through a failed allocation.
+    struct CheckedBytes final : String {
+      bool reserve(uint64_t capacity, uint64_t keep = 0) override
+      {
+        if (!String::reserve(capacity, keep)) throw std::bad_alloc();
+        return true;
+      }
+    } decoded;
+    try { serializer.text1b(static_cast<String&>(decoded), UINT32_MAX); }
+    catch (const std::bad_alloc&) { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
+    if (serializer.adapter().error() != bitsery::ReaderError::NoError) return;
+    if (!decodedBundle.take(std::move(decoded)))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  }
   serializer.object(state.bundleEchoPeerKeys);
   serializer.object(state.relinquishEchoPeerKeys);
   serializer.object(state.followerBootNsByPeerKey);
@@ -10768,6 +10857,8 @@ static void serialize(S&& serializer, ProdigyPersistentUpdateSelfState& state)
   serializer.value16b(state.localMachineUUID);
   serializer.value1b(state.localBundleRegistered);
   serializer.object(state.localContainerBootstraps);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (serializer.adapter().error() == bitsery::ReaderError::NoError) state.bundleBlob = std::move(decodedBundle);
   // All-machine recovery witnesses are framed by the enclosing master-authority
   // record version. They cannot be conditionally read here: updateSelf is a
   // nested object and old outer records contain subsequent fields.

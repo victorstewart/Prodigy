@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
@@ -180,7 +182,22 @@ static void testPersistentWriterRetainsOwnedStorage(TestSuite& suite)
     String bundle(4096, memory);
     bundle.assign("already-owned-runtime-bundle"_ctv);
     const uint8_t *ownedAddress = bundle.data();
-    snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob = std::move(bundle);
+    static_assert(std::is_same_v<decltype(std::declval<ProdigyUpdateBundle&>().data()), const uint8_t *>);
+    static_assert(!std::is_convertible_v<const ProdigyUpdateBundle&, const String&>);
+    ProdigyPersistentBrainSnapshot duplicate = {};
+    String expectedDigest = {}, actualDigest = {};
+    {
+      ProdigyUpdateBundle live;
+      suite.expect(prodigyComputeSHA256Hex(bundle, expectedDigest) && live.take(std::move(bundle)),
+                   "async_persistence_bundle_seals_owned_storage");
+      snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob = live;
+      duplicate.masterAuthority.runtimeState.updateSelf.bundleBlob = live;
+      suite.expect(live.assign("replacement"_ctv), "async_persistence_bundle_replaces_live_owner");
+      live.clear();
+    }
+    const auto& captured = duplicate.masterAuthority.runtimeState.updateSelf.bundleBlob;
+    suite.expect(captured.data() == ownedAddress && prodigyComputeSHA256Hex(captured, actualDigest) &&
+                     actualDigest == expectedDigest, "async_persistence_bundle_capture_survives_live_replacement");
     const uint64_t before = ProdigyPersistentStateWriter::retainedBytesFor(snapshot);
     suite.expect(ProdigyPersistentStateWriter::detach(snapshot) &&
                      snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.data() == ownedAddress &&
@@ -189,17 +206,52 @@ static void testPersistentWriterRetainsOwnedStorage(TestSuite& suite)
                  memory == MemoryType::heap ? "async_persistence_detach_keeps_owned_heap_bundle_without_recopy" :
                                              "async_persistence_detach_keeps_owned_mmap_bundle_without_recopy");
   }
+  {
+    ProdigyPersistentBrainSnapshot small = {}, large = {};
+    String spare(1 << 20, MemoryType::heap);
+    spare.assign("x"_ctv);
+    auto& payload = large.masterAuthority.runtimeState.updateSelf.bundleBlob;
+    suite.expect(small.masterAuthority.runtimeState.updateSelf.bundleBlob.assign("x"_ctv) &&
+                     payload.take(std::move(spare)), "async_persistence_capacity_fixture");
+    auto duplicate = large;
+    const auto largeBytes = ProdigyPersistentStateWriter::retainedBytesFor(large);
+    const auto smallBytes = ProdigyPersistentStateWriter::retainedBytesFor(small);
+    suite.expect(smallBytes && largeBytes >= smallBytes + (1 << 19) &&
+                     ProdigyPersistentStateWriter::retainedBytesFor(duplicate) == largeBytes,
+                 "async_persistence_shared_bundle_charges_spare_capacity_per_request");
+    suite.expect(!payload.assign(payload.data(), uint64_t(UINT32_MAX) + 1) && payload.equals("x"_ctv),
+                 "async_persistence_failed_bundle_capture_preserves_prior_owner");
+    ProdigyPersistentUpdateSelfState candidate = {}, previous = {};
+    constexpr uint8_t input[] = {65, 0, 66};
+    String bytes = {};
+    candidate.workerFailure.assign("tail"_ctv);
+    suite.expect(candidate.bundleBlob.assign(input, sizeof(input)) && previous.bundleBlob.assign("prior"_ctv) &&
+                     BitseryEngine::serialize(bytes, candidate), "async_persistence_bundle_codec_fixture");
+    if (bytes.size() > 1)
+    {
+      suite.expect(!BitseryEngine::deserializeSafe(bytes.data(), bytes.data() + bytes.size() - 1, previous) &&
+                       previous.bundleBlob.equals("prior"_ctv), "async_persistence_truncated_tail_keeps_prior_bundle");
+      suite.expect(BitseryEngine::deserializeSafe(bytes, previous) && previous == candidate,
+                   "async_persistence_embedded_nul_bundle_and_tail_roundtrip");
+    }
+  }
   for (bool readOnly : {false, true})
   {
     char backing[] = "borrowed-runtime-bundle";
     ProdigyPersistentBrainSnapshot snapshot = {};
-    auto& bundle = snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob;
-    if (readOnly) bundle.setInvariant(static_cast<const char *>(backing), sizeof(backing) - 1);
-    else bundle.setInvariant(backing, sizeof(backing) - 1);
-    const uint8_t *borrowedAddress = bundle.data();
+    auto& state = snapshot.masterAuthority.runtimeState.updateSelf;
+    auto& bundle = state.bundleBlob;
+    // Keep a raw view on the normal writer detach path as well.
+    if (readOnly) state.workerFailure.setInvariant(static_cast<const char *>(backing), sizeof(backing) - 1);
+    else state.workerFailure.setInvariant(backing, sizeof(backing) - 1);
+    const uint8_t *borrowedAddress = state.workerFailure.data();
+    String view = state.workerFailure;
+    suite.expect(bundle.take(std::move(view)), "async_persistence_bundle_captures_borrowed_input");
     const bool detached = ProdigyPersistentStateWriter::detach(snapshot);
     std::memset(backing, '!', sizeof(backing) - 1);
-    suite.expect(detached && bundle.data() != borrowedAddress && bundle.ownsMemory() &&
+    suite.expect(detached && state.workerFailure.data() != borrowedAddress && state.workerFailure.ownsMemory() &&
+                     state.workerFailure.equals("borrowed-runtime-bundle"_ctv) &&
+                     bundle.data() != borrowedAddress && bundle.owned() &&
                      bundle.equals("borrowed-runtime-bundle"_ctv),
                  readOnly ? "async_persistence_detach_copies_readonly_bundle_before_backing_changes" :
                             "async_persistence_detach_copies_view_bundle_before_backing_changes");
@@ -237,8 +289,10 @@ static void runUpdateBundleWriterMeasurement(TestSuite& suite, const char *bundl
   std::vector<uint64_t> timerUs = {};
   uint32_t completed = 0;
   bool durable = true;
+  ProdigyUpdateBundle liveBundle;
   // Budget the detached payload, public-state copy, and serialized buffers.
-  const uint64_t retainedBytes = 4 * uint64_t(bundle.size()) + snapshotRequestBytes;
+  const uint64_t retainedBytes = 4 * uint64_t(bundle.size()) + snapshotRequestBytes +
+      (bundle.tentativeCapacity() - bundle.size());
   std::chrono::steady_clock::time_point previousTick = std::chrono::steady_clock::now();
   std::function<void()> submitNext = {};
   submitNext = [&] {
@@ -246,7 +300,16 @@ static void runUpdateBundleWriterMeasurement(TestSuite& suite, const char *bundl
     ProdigyPersistentBrainSnapshot snapshot = {};
     snapshot.brainConfig.clusterUUID = 0xA51CULL;
     snapshot.masterAuthority.runtimeState.generation = uint64_t(completed + 1);
-    snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob = bundle;
+    // Seal the input inside the first timed sample. The coordinator retains
+    // the same payload across all ten captures, including the first receipt.
+    if (completed == 0 && !liveBundle.take(std::move(bundle)))
+    {
+      suite.expect(false, "async_persistence_bundle_capture_failed");
+      durable = false;
+      Ring::exit = true;
+      return;
+    }
+    snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob = liveBundle;
     snapshot.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256 = expectedDigest;
     const bool admitted = writer.submitSnapshot(std::move(snapshot), bootState("bundle-measurement"), retainedBytes,
         [&, started](auto&& result) {
@@ -277,7 +340,7 @@ static void runUpdateBundleWriterMeasurement(TestSuite& suite, const char *bundl
   uint64_t maxTimerUs = 0;
   for (uint64_t sample : submissionUs) maxSubmissionUs = std::max(maxSubmissionUs, sample);
   for (uint64_t sample : timerUs) maxTimerUs = std::max(maxTimerUs, sample);
-  dprintf(STDERR_FILENO, "async_persistence_bundle bytes=%llu submission_us=", (unsigned long long)bundle.size());
+  dprintf(STDERR_FILENO, "async_persistence_bundle bytes=%llu submission_us=", (unsigned long long)liveBundle.size());
   for (uint64_t sample : submissionUs) dprintf(STDERR_FILENO, "%llu,", (unsigned long long)sample);
   dprintf(STDERR_FILENO, " completion_us=");
   for (uint64_t sample : completionUs) dprintf(STDERR_FILENO, "%llu,", (unsigned long long)sample);

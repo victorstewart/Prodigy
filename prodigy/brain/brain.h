@@ -2139,7 +2139,7 @@ public:
   bool updateSelfTransitionAfterMothershipAck = false;
   TimeoutPacket bundleExecRetryTick;
   bool bundleExecRetryTickQueued = false;
-  String updateSelfBundleBlob;
+  ProdigyUpdateBundle updateSelfBundleBlob;
   bytell_hash_set<uint128_t> updateSelfBundleIssuedPeerKeys;
   bytell_hash_set<uint128_t> updateSelfBundleEchoPeerKeys;
   bytell_hash_set<uint128_t> updateSelfRelinquishEchoPeerKeys;
@@ -2718,6 +2718,28 @@ public:
     int64_t admissionRenewalDeadlineMs = 0;
     bool admissionRenewalDispatchQueued = false;
     Phase phase = Phase::preparing;
+    ProdigyUpdateBundle retryBundle;
+    bool stagedOnly = false;
+
+    // The immutable retry payload is at most one frame. Both use the same
+    // exact-copy allocator. Reserve both through the fsync continuation.
+    uint64_t retainedBytes() const
+    {
+      return 2 * requestFrame.tentativeCapacity() + sizeof(String) + 64;
+    }
+
+    bool publish(const uint8_t *bytes, uint64_t count, bool sharedStage, bool hasWorkers)
+    {
+      // A rejected capture must leave the existing staged pair untouched.
+      if (!count || count != prepared.bytes || count > requestFrame.size() ||
+          ((!sharedStage || hasWorkers) ? !retryBundle.assign(bytes, count) : !bytes))
+      {
+        failure.assign("cannot retain the update bundle"_ctv);
+        return false;
+      }
+      stagedOnly = sharedStage;
+      return prodigyPublishPreparedBundleArtifact(prepared, &failure);
+    }
   };
 
   std::shared_ptr<PendingMothershipUpdateArtifact> pendingMothershipUpdateArtifact = nullptr;
@@ -40524,6 +40546,12 @@ public:
       failUnresumableUpgradeRollout("its workers had not all uploaded their target state");
       return;
     }
+    ProdigyUpdateBundle captured;
+    if (!captured.take(std::move(bundle)))
+    {
+      failUnresumableUpgradeRollout("cannot retain the update bundle");
+      return;
+    }
     clearUpgradeRolloutResume();
     updateSelfResumedFromCoordinatorUUID = record.coordinatorUUID;
     updateSelfResumedFromCoordinatorBootNs = record.coordinatorBootNs;
@@ -40534,7 +40562,7 @@ public:
     updateSelfRolloutSourceBundleSHA256 = record.sourceBundleSHA256;
     updateSelfRolloutReceiptsCarryWorkers = false;
     updateSelfUseStagedBundleOnly = false;
-    updateSelfBundleBlob = std::move(bundle);
+    updateSelfBundleBlob = std::move(captured);
     updateSelfWorkerExpectedBundleSHA256 = record.targetBundleSHA256;
     updateSelfWorkerBundleTransition = binding;
     updateSelfBootstrapCheckpointSHA256.clear();
@@ -40653,6 +40681,12 @@ public:
     const ProdigyUpgradeRolloutCoordinatorRecord record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
     const uint32_t peers = activeBrainPeerBundleEchoCount();
     if (peers == 0) return;
+    ProdigyUpdateBundle captured;
+    if (!captured.take(std::move(bundle)))
+    {
+      failUnresumableUpgradeRollout("cannot retain the update bundle");
+      return;
+    }
     clearUpgradeRolloutResume();
     updateSelfResumedFromCoordinatorUUID = record.coordinatorUUID;
     updateSelfResumedFromCoordinatorBootNs = record.coordinatorBootNs;
@@ -40667,7 +40701,7 @@ public:
     updateSelfFollowerConcurrency = 0;
     updateSelfRolloutReceiptsCarryWorkers = false;
     updateSelfTransitionAfterMothershipAck = false;
-    updateSelfBundleBlob = std::move(bundle);
+    updateSelfBundleBlob = std::move(captured);
     String from = {}, operation = {};
     from.assignItoh(record.coordinatorUUID);
     operation.assignItoh(record.operationID);
@@ -41124,6 +41158,12 @@ public:
       if (failure) failure->assign("bootstrap could not bind the protected worker transition"_ctv);
       return false;
     }
+    ProdigyUpdateBundle replacement;
+    if (!replacement.take(std::move(installedBundle)))
+    {
+      if (failure) failure->assign("bootstrap could not retain the installed bundle"_ctv);
+      return false;
+    }
     const bool previousTransitionAfterAck = updateSelfTransitionAfterMothershipAck;
     const uint32_t previousLocalFragment = updateSelfLocalMachineFragment;
     // The receipt replaces the interrupted coordinator as well as its worker
@@ -41135,7 +41175,7 @@ public:
     updateSelfLocalBundleRegistered = false;
     updateSelfLocalContainerBootstraps = std::move(bootstraps);
     updateSelfMachineRecoveryWitnesses.clear();
-    updateSelfBundleBlob = installedBundle;
+    updateSelfBundleBlob = std::move(replacement);
     updateSelfWorkerExpectedBundleSHA256 = receipt.successorBundleSHA256;
     updateSelfWorkerBundleTransition = std::move(successorBinding);
     updateSelfBootstrapCheckpointSHA256 = std::move(checkpointDigest);
@@ -41462,7 +41502,7 @@ public:
     {
       queueBrainPeerLargePayloadKeepalive(bv);
       String frame, failure;
-      Message::construct(frame, BrainTopic::updateBundle, updateSelfBundleBlob);
+      Message::construct(frame, BrainTopic::updateBundle, updateSelfBundleBlob.get());
       if (!bv->queueArtifactMessage(std::move(frame), &failure))
       {
         std::fprintf(stderr, "peer bundle queue rejected: %s\n", failure.c_str());
@@ -46529,7 +46569,7 @@ public:
         expectedDigest != binding.targetBundleSHA256 ||
         !workerBundleControlCurrent(neuron->machine, binding.sourceBundleSHA256))) return false;
     String frame, failure;
-    Message::construct(frame, NeuronTopic::updateBundle, updateSelfBundleBlob, expectedDigest);
+    Message::construct(frame, NeuronTopic::updateBundle, updateSelfBundleBlob.get(), expectedDigest);
     if (!neuron->queueArtifactMessage(std::move(frame), &failure))
     {
       std::fprintf(stderr, "neuron bundle queue rejected: %s\n", failure.c_str());
@@ -52632,6 +52672,7 @@ public:
   {
     if (pending != nullptr)
     {
+      pending->retryBundle.clear();
       pending->admissionObservationRenewalPending = false;
       pending->admissionRenewalReceiptVersion = 0;
       pending->admissionRenewalNonce = 0;
@@ -53880,7 +53921,7 @@ public:
     // next heartbeat, still bounded by the renewal deadline.
     if (!ensureArtifactIO()) { rejectPendingMothershipUpdateArtifact(pending, "admitted update renewal dispatch is unavailable"_ctv); return; }
     pending->admittedRequest = std::move(renewed);
-    pending->admissionRenewalDispatchQueued = artifactIO->submit(0, [] {},
+    pending->admissionRenewalDispatchQueued = artifactIO->submit(pending->retainedBytes(), [] {},
         [this, pending] {
           if (pendingMothershipUpdateArtifact != pending || pendingMothershipUpdateArtifactIsCurrent(pending) == false)
           {
@@ -55528,6 +55569,11 @@ public:
             pending->authorityEpoch = masterAuthorityEpoch;
             pending->requestFrame = String(
                 reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
+            if (pending->requestFrame.size() != message->size)
+            {
+              sendFailure("cannot retain the bundle request frame"_ctv);
+              break;
+            }
             pending->stagedBundlePath = mothershipStagedBundlePath();
             pending->admitted = admittedUpdateDispatch;
             pending->requiredContainerRetirementJournalVersion = requiredContainerRetirementJournalReaderVersion();
@@ -55550,7 +55596,7 @@ public:
             }
             if (ensureArtifactIO() == false ||
                 artifactIO->submit(
-                    pending->requestFrame.size(),
+                    pending->retainedBytes(),
                     [pending, bundleOffset, bundleBytes]() mutable {
                       String ownedBundle = pending->requestFrame.substr(bundleOffset, bundleBytes, Copy::no);
                       String digestFailure = {};
@@ -55866,7 +55912,8 @@ public:
           }
           if (response.failure.empty() && pending->phase == PendingMothershipUpdateArtifact::Phase::prepared)
           {
-            if (prodigyPublishPreparedBundleArtifact(pending->prepared, &pending->failure) == false)
+            if (!pending->publish(newBundle.data(), newBundle.size(), devSharedStagedBundleEnabled(),
+                                  !requestedWorkers.empty()))
             {
               String failure = {};
               failure.snprintf<"bundle artifact publication failed: {}"_ctv>(
@@ -55919,6 +55966,14 @@ public:
             break;
           }
 
+          // No allocation on re-entry after publication or observation renewal.
+          const bool retainBundle = !pending->stagedOnly || !requestedWorkers.empty();
+          if (response.failure.empty() && retainBundle && pending->retryBundle.empty())
+          {
+            rejectPendingMothershipUpdateArtifact(pending, "published update lacks retry bytes"_ctv);
+            break;
+          }
+
           if (response.failure.empty() && pending->admitted && thisNeuron)
           {
             uint128_t nextOperationID = 0;
@@ -55963,15 +56018,9 @@ public:
             // Persist payload for retries in distributed mode by default.
             // The staged fast path is only safe when every brain shares one writable
             // /root staging area, so it is opt-in via PRODIGY_DEV_SHARED_STAGE_BUNDLE=1.
-            updateSelfUseStagedBundleOnly = devSharedStagedBundleEnabled();
-            if (updateSelfUseStagedBundleOnly)
-            {
-              updateSelfBundleBlob.clear();
-            }
-            else
-            {
-              updateSelfBundleBlob.assign(newBundle);
-            }
+            updateSelfUseStagedBundleOnly = pending->stagedOnly;
+            if (!retainBundle) pending->retryBundle.clear();
+            updateSelfBundleBlob = std::move(pending->retryBundle);
 
             expectedPeerEchos = activeBrainPeerBundleEchoCount();
             waitingForWorkers = requestedWorkers.empty() == false;
@@ -55995,7 +56044,6 @@ public:
                 updateSelfRolloutReceipts.reset();
                 updateSelfRolloutReceiptsCarryWorkers = true;
               }
-              updateSelfBundleBlob.assign(newBundle);
               // Authenticated admission of the same operation explicitly retries
               // a pre-quiescence refusal. Its worker must stage and prove again.
               if (workerBundlePreparationRefused()) updateSelfWorkerFailure.clear();

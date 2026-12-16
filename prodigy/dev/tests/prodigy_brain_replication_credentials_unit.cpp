@@ -16485,6 +16485,34 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   String stagedBundlePath = {};
   stagedBundlePath.assign(stageDirectory);
   stagedBundlePath.append("/renewal.bundle.tar.zst"_ctv);
+  if (staged)
+  {
+    // A same-digest retry can have an existing pair. Force the checked
+    // acquisition to refuse its input before it can replace either inode.
+    ProdigyPreparedBundleArtifact previous = {};
+    Brain::PendingMothershipUpdateArtifact refused = {};
+    refused.requestFrame = pending->requestFrame;
+    const auto& digest = brain.updateSelfWorkerExpectedBundleSHA256;
+    if (suite.require(prodigyPrepareBundleArtifact(previous, stagedBundlePath, bundle, digest, &failure) &&
+                          prodigyPublishPreparedBundleArtifact(previous, &failure) &&
+                          prodigyFsyncPublishedBundleArtifact(previous, &failure) &&
+                          prodigyPrepareBundleArtifact(refused.prepared, stagedBundlePath, bundle, digest, &failure),
+                      "admitted_renewal_has_previous_pair_and_private_stage"))
+    {
+      suite.expect(!refused.publish(nullptr, bundle.size(), false, false) &&
+                       refused.failure.equals("cannot retain the update bundle"_ctv) &&
+                       refused.retryBundle.empty() && !refused.prepared.bundlePublished &&
+                       !refused.prepared.sha256Published,
+                   "admitted_renewal_capture_failure_precedes_both_renames");
+      prodigyDiscardPreparedBundleArtifact(refused.prepared);
+      String approved = {};
+      suite.expect(prodigyBundleArtifactFDMatchesPath(previous.stageBundleFD, previous.bundlePath) &&
+                       prodigyBundleArtifactFDMatchesPath(previous.stageSHA256FD, previous.sha256Path) &&
+                       prodigyApproveBundleArtifact(stagedBundlePath, approved, &failure) && approved == digest,
+                   "admitted_renewal_capture_failure_preserves_predecessor_inodes_and_digest");
+    }
+    prodigyDiscardPreparedBundleArtifact(previous);
+  }
   suite.require(staged && prodigyPrepareBundleArtifact(pending->prepared, stagedBundlePath, bundle,
                                                        brain.updateSelfWorkerExpectedBundleSHA256, &failure),
                 "admitted_renewal_prepares_staged_artifact");
@@ -44645,7 +44673,7 @@ static void testOrdinaryUpdateBundleFitsPersistentSnapshotBudget(TestSuite& suit
   std::string bundle(runtimeBundleBytes, 'u');
   ProdigyPersistentBrainSnapshot snapshot = {};
   snapshot.masterAuthority.runtimeState.generation = 360;
-  snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.assign(bundle.data(), bundle.size());
+  snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.assign(reinterpret_cast<const uint8_t *>(bundle.data()), bundle.size());
   snapshot.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256 =
       "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"_ctv;
   ProdigyPersistentBootState bootState = {};

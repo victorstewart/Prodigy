@@ -60,6 +60,7 @@ public:
   // Frozen captures already own all fields before the worker can see them.
   template <typename Samples, typename Capture> void frozenMetricSamples(Samples&, const Capture&) {}
   template <typename States> void frozenServingStates(const States&) {}
+  template <typename Bundle> void frozenUpdateBundle(const Bundle& bytes) { valid &= bytes.owned(); }
   template <typename T> void detachPersistentValue(T& value) { visit(value); }
   template <typename Map> void detachPersistentMap(Map& values)
   {

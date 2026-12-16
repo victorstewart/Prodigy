@@ -88,6 +88,16 @@ public:
     template <typename T> void text2b(T& value, uint64_t) { visit(value); }
     template <typename T> void text4b(T& value, uint64_t) { visit(value); }
     template <typename T> void object(T& value) { add(sizeof(value)); visit(value); }
+    void frozenUpdateBundle(const ProdigyUpdateBundle& bytes)
+    {
+      // Never discount the allocation because another request also retains it.
+      add(sizeof(String) + allocationOverhead);
+      if (!bytes.empty())
+      {
+        add(allocationOverhead);
+        add(bytes.capacity());
+      }
+    }
     void frozenServingStates(const ProdigyServingRuntimeStates& states)
     {
       add(sizeof(states.get()) + uint64_t(states.size()) * allocationOverhead);
