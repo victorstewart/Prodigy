@@ -3597,6 +3597,8 @@ if (PROJECT_ENABLE_TESTS)
    )
    set_tests_properties(prodigy_test_selector_contract PROPERTIES TIMEOUT 60)
    foreach(prodigy_selector_unit IN ITEMS
+         prodigy_async_persistence_unit
+         prodigy_brain_async_authority_unit
          prodigy_brain_master_uuid_unit
          prodigy_brain_replication_credentials_unit
          prodigy_container_overlay_sync_unit

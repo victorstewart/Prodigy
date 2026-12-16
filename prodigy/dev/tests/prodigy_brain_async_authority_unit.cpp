@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_selector.h>
 #include <cstdint>
 #include <time.h>
 
@@ -1641,6 +1642,7 @@ static int runBoundedAuthorityEffects()
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"bounded-authority-effects"}) == false) return 2;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "bounded-authority-effects") == 0)
     return runBoundedAuthorityEffects();
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;

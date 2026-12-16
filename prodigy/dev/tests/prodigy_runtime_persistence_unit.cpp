@@ -1217,8 +1217,11 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
 // A writer that never frees capacity must still surface as a failed commit.
 static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
 {
-  for (const bool stall : {false, true})
+  enum class Path { resumed, capacityTimeout, admittedStall };
+  for (const auto path : {Path::resumed, Path::capacityTimeout, Path::admittedStall})
   {
+    const bool capacityTimeout = path == Path::capacityTimeout;
+    const bool admittedStall = path == Path::admittedStall;
     PersistenceRing ring;
     ScopedPersistentRoot root;
     ProdigyPersistentStateStore store(root.path);
@@ -1228,14 +1231,18 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
 
     std::atomic<bool> releaseFillers = false;
     std::atomic<uint32_t> snapshotWrites = 0;
+    std::atomic<bool> releaseWrite = !admittedStall;
+    std::atomic<bool> saved = false;
     auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
         [&](auto& backing, auto& request) {
           if (!request.writeSnapshot) return;
           ++snapshotWrites;
+          while (!releaseWrite.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
           request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
           request.result.durable = request.result.snapshotDurable;
           if (request.result.snapshotDurable)
             request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+          saved = request.result.snapshotDurable && request.result.bootStateDurable;
         });
     persistentLocalBrainState = {};
     persistentBootState = {};
@@ -1269,12 +1276,12 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
       const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
       suite.expect(receipts == 0 && snapshotWrites == 0 && brain.masterAuthorityPersistencePending == 1 &&
                        brain.backpressuredMasterAuthorityCommits.size() == 1 && !brain.masterAuthorityRuntimeStateDurable,
-                   stall ? "runtime_authority_commit_stall_waits_before_its_bound"
+                   capacityTimeout ? "runtime_authority_commit_stall_waits_before_its_bound"
                          : "runtime_authority_commit_backpressure_waits_instead_of_failing");
       suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 500) && brain.weAreMaster,
                    "runtime_authority_commit_capacity_refusal_is_not_an_admitted_stalled_write");
 
-      if (stall)
+      if (capacityTimeout)
       {
         // The writer frees nothing. Age the wait past its bound; the heartbeat
         // owner must then report the commit failed.
@@ -1290,9 +1297,30 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
                          !brain.masterAuthorityRuntimeStateDurable,
                      "runtime_authority_commit_stalled_writer_reports_failure_at_its_bound");
       }
+      const uint64_t epoch = brain.masterAuthorityEpoch;
+      uint32_t replies = 0;
+      if (admittedStall)
+      {
+        brain.awaitAuthorityCommit(epoch, generation, 5'000, [&](Brain::AuthorityCommitOutcome outcome, const String&) {
+          ++replies;
+          suite.expect(outcome == Brain::AuthorityCommitOutcome::indeterminate && brain.authorityWriterFenced(),
+                       "runtime_admitted_stall_reply_is_indeterminate_at_demotion");
+        });
+      }
       releaseFillers = true;
       ring.tickAction = [&] {
-        if (fillersCompleted == ProdigyArtifactIO::maximumJobs && (stall || receipts == 1))
+        // After the capacity retry reaches the worker, withhold its receipt
+        // for the fixture's real deadline. Only the Ring advances the Brain.
+        if (!releaseWrite && snapshotWrites &&
+            Time::msSinceBoot() - brain.authorityWriterProgressMs >= brain.authorityWriterStallLimitMs)
+        {
+          brain.runBrainPeerHeartbeatTick();
+          suite.expect(!brain.weAreMaster && brain.masterAuthorityEpoch != epoch && brain.authorityWriterFenced() &&
+                           brain.masterAuthorityPersistencePending == 1 && !receipts && replies == 1,
+                       "runtime_admitted_stall_heartbeat_demotes_before_receipt");
+          releaseWrite = true;
+        }
+        if (fillersCompleted == ProdigyArtifactIO::maximumJobs && (capacityTimeout || receipts == 1))
         {
           Ring::exit = true;
           return;
@@ -1302,8 +1330,17 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
       ring.armTick(1);
       ring.armDeadline(3000);
       Ring::start();
+      releaseWrite = true; // Also unblock the worker if the Ring deadline fired.
 
-      if (stall)
+      if (admittedStall)
+      {
+        suite.expect(!ring.timedOut && saved && replies == 1 && receipts == 1 && !durable && snapshotWrites == 1 &&
+                         !brain.weAreMaster && !brain.authorityWriterFenced() && !brain.masterAuthorityPersistencePending &&
+                         !brain.masterAuthorityRuntimeStateDurable && !brain.committedAuthorityGeneration &&
+                         brain.durableMasterAuthorityRuntimeStateGeneration != generation,
+                     "runtime_admitted_stall_late_durable_write_drains_without_publishing");
+      }
+      else if (capacityTimeout)
       {
         suite.expect(!ring.timedOut && receipts == 1 && !durable && snapshotWrites == 0,
                      "runtime_authority_commit_late_capacity_edge_does_not_revive_a_failed_commit");

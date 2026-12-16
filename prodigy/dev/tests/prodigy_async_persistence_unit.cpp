@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <prodigy/dev/tests/persistence_fixture.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 static ProdigyPersistentBootState bootState(const char *user)
 {
@@ -629,9 +630,80 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
   }
 }
 
+// Keep a single private store across successive writer and Ring lifetimes.
+// The normal FIFO fixture injects a commit. Here every receipt goes through
+// the real worker and the next owner reads the last acknowledged boot state.
+static bool testSerialBootReopen()
+{
+  using Writer = ProdigyPersistentStateWriter;
+  constexpr uint64_t depth = Writer::maximumPendingRequests;
+  constexpr uint64_t batches = 64, rounds = 16;
+  if (std::getenv("PRODIGY_STATE_DB") || std::getenv("PRODIGY_STATE_SECRETS_DB")) return false;
+  ScopedPersistentRoot root;
+  if (root.path.empty()) return false;
+  const auto owner = std::this_thread::get_id();
+  auto record = [](uint64_t tag) {
+    ProdigyPersistentBootState state = {};
+    state.bootstrapConfig.controlSocketPath.assign(("record-" + std::to_string(tag)).c_str());
+    return state;
+  };
+  uint64_t receipts = 0;
+  for (uint64_t round = 0; round <= rounds; ++round)
+  {
+    ProdigyPersistentStateStore store(root.path);
+    ProdigyPersistentBootState loaded = {};
+    if (round && (!store.loadBootState(loaded) || !(loaded == record(receipts)))) return false;
+    if (round == rounds) break;
+    PersistenceRing ring;
+    auto io = ProdigyArtifactIO::startOwned();
+    if (!io) return false;
+    Writer writer(store, *io);
+    bool valid = true;
+    ring.armDeadline(30'000);
+    for (uint64_t batch = 0; batch < batches && valid; ++batch)
+    {
+      const uint64_t first = receipts + 1;
+      for (uint64_t i = 0; i < depth; ++i)
+      {
+        auto state = record(first + i);
+        const auto bytes = Writer::retainedBytesFor(state);
+        const bool admitted = bytes && writer.submitBootState(std::move(state), bytes,
+            [&, first, batch, i](auto&& result) {
+              ++receipts;
+              valid &= result.durable && result.bootStateDurable && result.failure.empty() &&
+                       receipts == first + i && result.sequence == batch * depth + i + 1 &&
+                       owner == std::this_thread::get_id() && writer.hasPending() &&
+                       io->admissionState(0).retainedJobs == depth - i;
+              if (i + 1 == depth) Ring::exit = true;
+            });
+        if (!admitted) { valid = false; break; }
+      }
+      if (!valid) break;
+      Ring::exit = false;
+      Ring::start();
+      const auto empty = io->admissionState(0);
+      valid &= !ring.timedOut && !writer.hasPending() && !empty.retainedJobs && !empty.retainedBytes &&
+               receipts == first + depth - 1 && store.loadBootState(loaded) && loaded == record(receipts);
+    }
+    const bool drained = writer.drainForExec();
+    io->stop();
+    ring.drainStoppedIO();
+    if (!valid || !drained) return false;
+  }
+  std::printf("serial receipts=%llu batches=%llu reopens=%llu\n", static_cast<unsigned long long>(receipts),
+              static_cast<unsigned long long>(rounds * batches), static_cast<unsigned long long>(rounds));
+  return receipts == rounds * batches * depth;
+}
+
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"serial-boot-reopen"}) == false) return 2;
   TestSuite suite;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "serial-boot-reopen") == 0)
+  {
+    suite.expect(testSerialBootReopen(), "async_persistence_serial_boot_reopen");
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
 
   testPersistentWriterOwnsVersionedAuthorityState(suite);
   testPersistentWriterRetainsOwnedStorage(suite);

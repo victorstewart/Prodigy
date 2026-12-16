@@ -223,6 +223,20 @@ int main()
   expect(aDemandPct >= 95 && bDemandPct >= 95, "counting the waiting, both starved slices read saturated");
   stop(aPids);
 
+  // Reopen the retained slice through its populated leaf, as on adoption.
+  // Change both controls and restore the grant before measuring enforcement.
+  const int retained = open((b + "/leaf/..").c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+  struct stat original = {}, reopened = {};
+  expect(retained >= 0 && fstat(bFD, &original) == 0 && fstat(retained, &reopened) == 0 &&
+             original.st_dev == reopened.st_dev && original.st_ino == reopened.st_ino &&
+             !readFile(b + "/leaf/cgroup.procs").empty() &&
+             prodigyApplySharedCPUQuotaAt(retained, 500) == nullptr &&
+             readFile(b + "/cpu.max") == "50000 100000\n" && readFile(b + "/cpu.weight") == "50\n" &&
+             prodigyApplySharedCPUQuotaAt(retained, 1'000) == nullptr &&
+             readFile(b + "/cpu.max") == "100000 100000\n" && readFile(b + "/cpu.weight") == "100\n",
+         "a reopened populated slice accepts both a reduced and a restored grant");
+  if (retained >= 0) close(retained);
+
   // Alone: the 1000-millicore slice reaches its ceiling and stops there.
   const uint64_t throttled0 = statField(b, "nr_throttled");
   std::this_thread::sleep_for(std::chrono::seconds(1));

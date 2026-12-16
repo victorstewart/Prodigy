@@ -19218,7 +19218,7 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
   ProdigyPendingAddMachinesOperation operation = {};
   operation.operationID = 17;
   operation.request.clusterUUID = brain.brainConfig.clusterUUID;
-  operation.request.architecture = MachineCpuArchitecture::x86_64;
+  operation.request.architecture = prodigyCurrentBuildMachineArchitecture();
   operation.request.bootstrapSshUser = "root"_ctv;
   operation.request.bootstrapSshPrivateKeyPath = "/tmp/test-key"_ctv;
   operation.request.controlSocketPath = "/run/prodigy/control.sock"_ctv;
@@ -46908,12 +46908,15 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   thisBrain = previousBrain;
 }
 
+enum class EmptyGroupSource { notEmpty, ready, held };
+
 // A dead member's replacement may wait on its missing host for that host to
 // return. If the host is retired instead, the replacement must not stay
 // scheduled on a machine that no longer exists.
 static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spareAtRetirement, bool masterChangesWhilePending = false,
-                                                    bool emptyAtTakeover = false)
+                                                    EmptyGroupSource source = EmptyGroupSource::notEmpty)
 {
+  const bool emptyAtTakeover = source != EmptyGroupSource::notEmpty;
   std::string suffix = spareAtRetirement ? "_with_a_spare" : (masterChangesWhilePending ? "_across_a_master_change" : "_without_a_spare");
   auto name = [&](const char *base) -> std::string { return std::string(base) + suffix; };
   ScopedRing ring = {};
@@ -47024,6 +47027,13 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     // The member on the lost host has not served yet, so its loss is not
     // held through the outage: it is replaced.
     if (index == 0) continue;
+    if (source == EmptyGroupSource::held)
+    {
+      ProdigyRecoveryProgress hold = {};
+      hold.phase = RecoveryPhase::held;
+      hold.reason.assign("awaiting operator restore"_ctv);
+      deployment.noteRecoveryProgress(member, hold, Time::now<TimeResolution::ms>());
+    }
     deployment.containerIsHealthy(member);
     if (emptyAtTakeover)
       suite.expect(deployment.containers.size() == 1, "empty_group_healthy_source_also_needs_runtime_readiness");
@@ -47039,7 +47049,25 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
             member->initialEmptyStoreAuthorized || member->machine == &machines[1])) return false;
       return true;
     };
-    suite.expect(recovered(), "empty_group_returning_source_seeds_exactly_the_two_missing_members");
+    if (source == EmptyGroupSource::held)
+    {
+      ContainerView *member = originals.front();
+      const auto& pending = deployment.pendingReplacementGroups;
+      suite.expect(member->recoveryHeld && member->state == ContainerState::healthy && member->runtimeReady &&
+                       !deployment.statefulSeedSourceAvailable(0) && deployment.containers.size() == 1 &&
+                       deployment.toSchedule.empty() && pending.size() == 2 && pending[0] == 0 && pending[1] == 0,
+                   "empty_group_ready_but_held_source_keeps_both_missing_slots_pending");
+      // Capacity, health and runtime readiness have already arrived. The
+      // progress frame must suffice without replaying any of those events.
+      ProdigyRecoveryProgress progress = {};
+      progress.phase = RecoveryPhase::seeding;
+      progress.value = 1;
+      deployment.noteRecoveryProgress(member, progress, Time::now<TimeResolution::ms>());
+      suite.expect(!member->recoveryHeld && deployment.statefulSeedSourceAvailable(0) && recovered(),
+                   "empty_group_hold_release_alone_places_both_missing_members");
+    }
+    else
+      suite.expect(recovered(), "empty_group_returning_source_seeds_exactly_the_two_missing_members");
     brain.placePendingReplacements();
     suite.expect(recovered(), "empty_group_repeated_capacity_does_not_duplicate_replacements");
   }
@@ -54545,7 +54573,8 @@ int main(void)
       testRetiredHostReplacementIsRescheduled(suite, true);
       testRetiredHostReplacementIsRescheduled(suite, false);
       testRetiredHostReplacementIsRescheduled(suite, false, true);
-      testRetiredHostReplacementIsRescheduled(suite, false, true, true);
+      testRetiredHostReplacementIsRescheduled(suite, false, true, EmptyGroupSource::ready);
+      testRetiredHostReplacementIsRescheduled(suite, false, true, EmptyGroupSource::held);
     }
     dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
@@ -56039,7 +56068,8 @@ int main(void)
   testRetiredHostReplacementIsRescheduled(suite, true);
   testRetiredHostReplacementIsRescheduled(suite, false);
   testRetiredHostReplacementIsRescheduled(suite, false, true);
-  testRetiredHostReplacementIsRescheduled(suite, false, true, true);
+  testRetiredHostReplacementIsRescheduled(suite, false, true, EmptyGroupSource::ready);
+  testRetiredHostReplacementIsRescheduled(suite, false, true, EmptyGroupSource::held);
   testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
   testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);

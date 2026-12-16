@@ -284,6 +284,20 @@ int main()
   expect(prodigyBackgroundChildAdmitsMemorySample(childPopulated, 1'000'000'000ULL, since, reported, report) == false,
          "a sample taken while the child is populated stays out of the scaler window");
 
+  // Simulate losing the child's descriptor during growth while both
+  // processes are resident. The parent write succeeds before the child
+  // rejects the update. Its rollback must restore all three controls.
+  const char *rejected = prodigyApplyContainerMemoryWithBackgroundChildAt(sliceFD, -1, 1'024, 25, 512);
+  expect(rejected && std::strcmp(rejected, "the background child cgroup is unavailable") == 0 &&
+             readFile(slice + "/memory.max") == std::to_string(512 * MiB) &&
+             readFile(slice + "/memory.high") == std::to_string(512 * MiB) &&
+             readFile(slice + "/memory.low") == std::to_string(512 * MiB) &&
+             readFile(background + "/memory.max") == std::to_string(128 * MiB) &&
+             readFile(background + "/memory.high") == std::to_string(112 * MiB) &&
+             prodigyCgroupPopulatedAt(adoptedFD, childPopulated) && childPopulated &&
+             prodigyCgroupPopulatedAt(leafDirFD, leafPopulated) && leafPopulated,
+         "a missing child descriptor rolls back live parent growth and preserves both processes");
+
   // 5. Crash-backoff reuse: the main process dies, the background child and
   // an isolated child live on. The leaf alone reads empty; the slice does
   // not. The handoff kills the slice and proceeds only once it is empty.
