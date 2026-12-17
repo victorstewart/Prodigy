@@ -26265,7 +26265,7 @@ public:
       ++it;
       driveRestoredReplacement(live->second);
     }
-    expireRestoredRunningRouteWaits(Time::msSinceBoot());
+    expireWormholeRouteWaits(Time::msSinceBoot());
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
     redriveOwedDeploymentRecovery();
@@ -37261,6 +37261,18 @@ public:
     machine->osUpdateCommandWatchdog = timeout;
   }
 
+  static uint8_t& wormholeRetryAttemptsOnStream(ContainerView *container, Machine *machine)
+  {
+    uint8_t& attempt = container->wormholeRuntimeRetryAttempts[machine->fragment];
+    uint64_t& countedOn = container->wormholeRuntimeRetryIOGenerations[machine->fragment];
+    if (countedOn != machine->neuron.ioGeneration)
+    {
+      attempt = 0;
+      countedOn = machine->neuron.ioGeneration;
+    }
+    return attempt;
+  }
+
   void armWormholeRuntimeAckDeadline(ContainerView *container) override
   {
     if (weAreMaster == false || container == nullptr)
@@ -37268,6 +37280,10 @@ public:
       return;
     }
     bool awaitingAcknowledgement = container->wormholeRuntimePendingMachines.empty() == false;
+    if (!awaitingAcknowledgement && container->wormholeRuntimeFailedMachines.empty())
+      container->wormholeRuntimeAwaitingSinceMs = -1;
+    else if (container->wormholeRuntimeAwaitingSinceMs < 0)
+      container->wormholeRuntimeAwaitingSinceMs = Time::msSinceBoot();
     bool retryingFailedDelivery = false;
     uint8_t retryAttempt = 0;
     if (awaitingAcknowledgement == false &&
@@ -37275,7 +37291,6 @@ public:
     {
       for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
       {
-        auto attempt = container->wormholeRuntimeRetryAttempts.find(fragment);
         Machine *machine = nullptr;
         for (Machine *candidate : machines)
         {
@@ -37285,12 +37300,14 @@ public:
             break;
           }
         }
-        if (attempt != container->wormholeRuntimeRetryAttempts.end() &&
-            attempt->second < prodigyWormholeRuntimeMaximumRetryAttempts &&
-            prodigyWormholeRuntimeTargetMachine(machine) && neuronControlStreamActive(machine))
+        if (!prodigyWormholeRuntimeTargetMachine(machine) || !neuronControlStreamActive(machine)) continue;
+        // A replay can itself be rejected. Count on the current stream
+        // before deciding whether the retry timer can even be armed.
+        uint8_t attempt = wormholeRetryAttemptsOnStream(container, machine);
+        if (attempt < prodigyWormholeRuntimeMaximumRetryAttempts)
         {
           retryingFailedDelivery = true;
-          retryAttempt = std::max(retryAttempt, attempt->second);
+          retryAttempt = std::max(retryAttempt, attempt);
         }
       }
     }
@@ -37464,15 +37481,7 @@ public:
       {
         continue;
       }
-      uint8_t& attempt = container->wormholeRuntimeRetryAttempts[machine->fragment];
-      uint64_t& countedOn = container->wormholeRuntimeRetryIOGenerations[machine->fragment];
-      if (countedOn != machine->neuron.ioGeneration)
-      {
-        // Attempts spent on an earlier stream proved nothing about this
-        // one: a flapping Neuron must not exhaust the budget across streams.
-        attempt = 0;
-        countedOn = machine->neuron.ioGeneration;
-      }
+      uint8_t& attempt = wormholeRetryAttemptsOnStream(container, machine);
       if (attempt >= prodigyWormholeRuntimeMaximumRetryAttempts)
       {
         continue;
@@ -39958,6 +39967,8 @@ public:
       return false;
     }
     container->switchboardAdmissionWithheld = true;
+    container->wormholeRuntimeAwaitingSinceMs = -1;
+    container->wormholeRuntimeFailureSuppressedReady = false;
     // The closed endpoints have no publication in flight: a late failure or
     // timeout must not retry the open, and the re-admission starts a fresh one.
     prodigyCancelWormholeRuntimeAckDeadline(container);
@@ -59742,16 +59753,25 @@ public:
   constexpr static int64_t restoredRunningRouteWaitLimitMs =
       int64_t(prodigyWormholeRuntimeMaximumRetryAttempts + 1) * int64_t(wormholeRuntimeAckTimeoutMs);
 
-  void expireRestoredRunningRouteWaits(int64_t nowMs)
+  // Give a rollout a complete retry window plus another for backoff and
+  // reconnect replay. A permanently refusing live router may never retire.
+  constexpr static int64_t rolloutRouteWaitLimitMs = 2 * restoredRunningRouteWaitLimitMs;
+
+  void expireWormholeRouteWaits(int64_t nowMs)
   {
     if (!isActiveMaster()) return;
     // Ending one wait can roll a deployment forward; look each up again.
     Vector<uint64_t> held = {};
     for (const auto& [deploymentID, deployment] : deployments)
-      if (deployment != nullptr && deployment->restoredRunningAwaitsWormholeRoutes) held.push_back(deploymentID);
+      if (deployment != nullptr && (deployment->restoredRunningAwaitsWormholeRoutes ||
+          deployment->state == DeploymentState::deploying || deployment->state == DeploymentState::canaries))
+        held.push_back(deploymentID);
     for (uint64_t deploymentID : held)
       if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr)
-        (void)it->second->expireRestoredRunningRouteWait(nowMs, restoredRunningRouteWaitLimitMs);
+      {
+        if (!it->second->expireRestoredRunningRouteWait(nowMs, restoredRunningRouteWaitLimitMs))
+          it->second->expireRolloutRouteWait(nowMs, rolloutRouteWaitLimitMs);
+      }
   }
 
   // Close a router's control stream so its Neuron reconnects on a fresh one.

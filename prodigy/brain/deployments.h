@@ -4482,6 +4482,7 @@ private:
   bool containerWormholeRoutesApplied(const ContainerView *container) const
   {
     if (container == nullptr) return false;
+    if (container->switchboardAdmissionWithheld) return false;
     if (plan.wormholes.empty() && container->wormholes.empty()) return true;
     return container->wormholeRuntimeRevision.size() == 64 &&
         container->wormholeRuntimePendingMachines.empty() &&
@@ -4539,20 +4540,8 @@ private:
     if (isDecommissioning()) rollForward();
   }
 
-  // A restore held on route receipts is bounded. Past limitMs the remaining
-  // wait is a router that cannot answer (its control stream is down; such a
-  // router is neither retried nor failed). Report every member and router
-  // still unconfirmed as an error and restore running: the deployment served
-  // before, and killing a healthy member cannot help, since its replacement
-  // would wait on the same router. Those routes stay pending and are replayed
-  // when the router's stream returns; a router that is retired clears them.
-  bool expireRestoredRunningRouteWait(int64_t nowMs, int64_t limitMs)
+  void appendUnconfirmedWormholeRoutes(String& message) const
   {
-    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
-        nowMs - restoredRunningAwaitingSinceMs < limitMs) return false;
-    String message = {};
-    message.snprintf<"restored running after {itoa} ms without confirmed wormhole routes"_ctv>(
-        uint64_t(nowMs - restoredRunningAwaitingSinceMs));
     for (ContainerView *container : containers)
     {
       if (container == nullptr || container->state != ContainerState::healthy ||
@@ -4573,6 +4562,46 @@ private:
       }
       message.append(member);
     }
+  }
+
+  // A new rollout cannot claim success without every route. End the
+  // rollout, leaving the healthy member alive and its routes owed. A
+  // reconnect may reset the router's retries but never this deadline.
+  void expireRolloutRouteWait(int64_t nowMs, int64_t limitMs)
+  {
+    if ((state != DeploymentState::deploying && state != DeploymentState::canaries) ||
+        operatorCancellationOwnsTransition || (previous == nullptr &&
+        thisBrain->deploymentMayHaveServed(plan.config.deploymentID()))) return;
+    for (ContainerView *container : containers)
+    {
+      if (!awaitsContainerWormholeRoutes(container) || container->wormholeRuntimeAwaitingSinceMs < 0 ||
+          nowMs - container->wormholeRuntimeAwaitingSinceMs < limitMs) continue;
+      String message = {};
+      message.snprintf<"rollout failed after {itoa} ms without confirmed wormhole routes"_ctv>(
+          uint64_t(nowMs - container->wormholeRuntimeAwaitingSinceMs));
+      appendUnconfirmedWormholeRoutes(message);
+      state = DeploymentState::failed;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+      std::fprintf(stderr, "brain deployment %llu: %.*s\n", (unsigned long long)plan.config.deploymentID(),
+                   int(message.size()), reinterpret_cast<const char *>(message.data()));
+      // The member still owns its endpoints. Retain the leases until its
+      // lifecycle owner retires it, even if the missing router reconnects.
+      thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(), message,
+                                  generateReport(), true);
+      return;
+    }
+  }
+
+  // A restored deployment has already served. Report any unconfirmed
+  // routers and restore running while the missing routes remain owed.
+  bool expireRestoredRunningRouteWait(int64_t nowMs, int64_t limitMs)
+  {
+    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
+        nowMs - restoredRunningAwaitingSinceMs < limitMs) return false;
+    String message = {};
+    message.snprintf<"restored running after {itoa} ms without confirmed wormhole routes"_ctv>(
+        uint64_t(nowMs - restoredRunningAwaitingSinceMs));
+    appendUnconfirmedWormholeRoutes(message);
     // Always compiled: an operator-visible failure, not a diagnostic.
     std::fprintf(stderr, "brain deployment wormhole route wait expired deploymentID=%llu: %.*s\n",
                  (unsigned long long)plan.config.deploymentID(), int(message.size()),
@@ -13348,7 +13377,6 @@ public:
                  unsigned(nHealthyCanary),
                  unsigned(nHealthySurge));
 #endif
-      clearEquivalentHealthyWaiters(container);
       // Duplicate healthy notifications can occur across reconnect races.
       // Keep existing pairings warm without replaying state transitions/counters.
       container->replayActivePairingsToSelf();
@@ -13361,8 +13389,11 @@ public:
         if (plan.isStateful == false || !plan.wormholes.empty())
         {
           thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
+          containerWormholeRoutesSettled(container);
         }
+        return;
       }
+      clearEquivalentHealthyWaiters(container);
       return;
     }
 

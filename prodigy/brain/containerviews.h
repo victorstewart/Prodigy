@@ -164,6 +164,8 @@ public:
   bytell_hash_map<uint32_t, uint64_t> wormholeRuntimeRetryIOGenerations;
   String wormholeRuntimeRetryRevision;
   String wormholeRuntimeFailure;
+  // Unlike a stream's retry budget, the rollout wait survives reconnects.
+  int64_t wormholeRuntimeAwaitingSinceMs = -1;
   TimeoutPacket *wormholeRuntimeAckDeadline = nullptr;
   bool wormholeRuntimeAckDeadlineIsRetry = false;
   bool wormholeRuntimeFailureSuppressedReady = false;
