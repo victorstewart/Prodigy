@@ -46592,10 +46592,14 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   const StatefulMeshRoles newest = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1);
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x621b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -46655,7 +46659,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
     {
       if (candidate == nullptr || candidate->uuid == lostUUID) continue;
       bool original = false;
-      for (ContainerView *member : originals) original = original || candidate == member;
+      for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
       if (!original) return candidate;
     }
     return nullptr;
@@ -46692,7 +46696,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   for (ContainerView *candidate : deployment.containers)
   {
     bool original = false;
-    for (ContainerView *member : originals) original = original || candidate == member;
+    for (uint128_t uuid : originalUUIDs) original = original || (candidate != nullptr && candidate->uuid == uuid);
     if (candidate != nullptr && !original) replacements += 1;
   }
   const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
@@ -46871,12 +46875,16 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
   }
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   for (uint32_t index = 0; index < 3; ++index)
   {
     if (emptyAtTakeover && index != 1) continue;
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x622b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -46954,7 +46962,7 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
       {
         if (candidate == nullptr || candidate->uuid == lostUUID) continue;
         bool original = false;
-        for (ContainerView *member : originals) original = original || candidate == member;
+        for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
         if (!original) return candidate;
       }
       return nullptr;
