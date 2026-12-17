@@ -163,6 +163,13 @@ public:
   TimeoutPacket *wormholeRuntimeAckDeadline = nullptr;
   bool wormholeRuntimeAckDeadlineIsRetry = false;
   bool wormholeRuntimeFailureSuppressedReady = false;
+  // Master-local. Set when this stateless replica's machine was lost or its
+  // Neuron process was replaced, or a fresh inventory no longer reports it
+  // healthy: its endpoints were closed on every other Switchboard exactly as
+  // at destroy, and no publication may re-open them until containerIsHealthy
+  // accepts a current process. Not replicated: a successor master derives the
+  // same verdict from its own machine-loss and inventory observations.
+  bool switchboardAdmissionWithheld = false;
   bool statefulTopologyCutoverReady = false;
   uint32_t statefulTopologyCutoverSourceEpoch = 0;
   uint32_t statefulTopologyCutoverTargetEpoch = 0;

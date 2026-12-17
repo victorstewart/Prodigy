@@ -54848,6 +54848,253 @@ static void testBrainMachineExecSealsBoundCarrier(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// New-flow ring admission of another machine's stateless replica follows its
+// health, including while a promoted master recovers persisted inventory.
+struct NewFlowRingFixture
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  BrainBase *previousBrain = nullptr;
+  Rack rack = {};
+  Machine lost = {};
+  Machine router = {};
+  ApplicationDeployment deployment = {};
+  ContainerView replica = {};
+  ContainerView sibling = {};
+
+  static void activate(Machine& machine, uint128_t uuid, uint32_t fragment, int slot, Rack& rack)
+  {
+    machine.uuid = uuid;
+    machine.private4 = uint32_t(0x0A000000u | fragment);
+    machine.fragment = fragment;
+    machine.rack = &rack;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = slot;
+    machine.neuron.pendingSend = true;
+  }
+
+  static void place(ContainerView& container, uint128_t uuid, uint8_t fragment, ContainerState state,
+                    ApplicationDeployment& deployment, Machine& machine, TestBrain& brain)
+  {
+    container.uuid = uuid;
+    container.deploymentID = deployment.plan.config.deploymentID();
+    container.applicationID = deployment.plan.config.applicationID;
+    container.machine = &machine;
+    container.fragment = fragment;
+    container.lifetime = ApplicationLifetime::base;
+    container.state = state;
+    container.runtimeReady = state == ContainerState::healthy;
+    deployment.containers.insert(&container);
+    brain.containers.insert_or_assign(container.uuid, &container);
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+  }
+
+  NewFlowRingFixture()
+  {
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.datacenterFragment = 1;
+    previousBrain = thisBrain;
+    thisBrain = &brain;
+    rack.uuid = 71'001;
+    activate(lost, uint128_t(0x71A1), 0x711u, 71, rack);
+    activate(router, uint128_t(0x71A2), 0x712u, 72, rack);
+    for (Machine *machine : {&lost, &router})
+    {
+      brain.machines.insert(machine);
+      brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+      brain.neurons.insert(&machine->neuron);
+    }
+    deployment.plan = makeDeploymentPlan(7'101, 710'010'001ULL);
+    deployment.plan.stateless.nBase = 2;
+    deployment.state = DeploymentState::running;
+    deployment.nTargetBase = 2;
+    deployment.nDeployedBase = 2;
+    deployment.nHealthyBase = 2;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+    place(replica, uint128_t(0x71C1), 5, ContainerState::healthy, deployment, lost, brain);
+    place(sibling, uint128_t(0x71C2), 6, ContainerState::healthy, deployment, router, brain);
+  }
+
+  ~NewFlowRingFixture()
+  {
+    brain.cancelMachineSoftWatchdog(&lost);
+    brain.cancelMachineHardRebootWatchdog(&lost);
+    for (ContainerView *container : {&replica, &sibling})
+    {
+      prodigyCancelWormholeRuntimeAckDeadline(container);
+      if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+    }
+    deployment.containers.clear();
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+    for (Machine *machine : {&lost, &router})
+    {
+      brain.neurons.erase(&machine->neuron);
+      brain.machinesByUUID.erase(machine->uuid);
+      brain.machines.erase(machine);
+    }
+    thisBrain = previousBrain;
+  }
+
+  void clearBuffers(void)
+  {
+    lost.neuron.wBuffer.clear();
+    router.neuron.wBuffer.clear();
+  }
+
+  // Ordered close/open events for one container on one router's stream.
+  static String routeEvents(Machine& machine, const ContainerView& container)
+  {
+    String events = {};
+    const uint32_t containerID = const_cast<ContainerView&>(container).generateContainerID();
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      const NeuronTopic topic = NeuronTopic(queued->topic);
+      if (topic == NeuronTopic::closeSwitchboardWormholesToContainer)
+      {
+        uint8_t *args = queued->args;
+        uint32_t id = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, id);
+        if (id == containerID) events.append("C"_ctv);
+      }
+      else if (topic == NeuronTopic::openSwitchboardWormholes)
+      {
+        SwitchboardWormholeOperation operation = {};
+        Vector<Wormhole> decoded = {};
+        if (decodeSwitchboardWormholeOperation(queued, operation, decoded) && operation.containerID == containerID)
+          events.append("O"_ctv);
+      }
+    });
+    return events;
+  }
+};
+
+static void testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.brain.recoveringPersistedNeuronInventory = true;
+  // Skip SSH: the remediation budget is already spent.
+  f.lost.sshRestartAttempts = 2;
+
+  f.brain.handleMachineStateChange(&f.lost, MachineState::missing);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("C"_ctv),
+               "new_flow_ring_missing_during_recovery_closes_lost_replica_on_other_routers");
+  suite.expect(f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_missing_during_recovery_withholds_lost_replica");
+  suite.expect(f.brain.containers.contains(f.replica.uuid) && f.replica.state == ContainerState::healthy &&
+                   f.deployment.containers.contains(&f.replica),
+               "new_flow_ring_missing_during_recovery_keeps_the_unproven_owner");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.sibling).size() == 0 && !f.sibling.switchboardAdmissionWithheld,
+               "new_flow_ring_missing_during_recovery_leaves_other_machines_replicas");
+
+  // No publication path may re-admit it before health.
+  f.clearBuffers();
+  Vector<Wormhole> empty = {};
+  f.brain.sendNeuronOpenSwitchboardWormholes(&f.replica, empty);
+  f.brain.sendNeuronSwitchboardStateSync(&f.router);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0,
+               "new_flow_ring_withdrawn_replica_is_not_republished_before_health");
+}
+
+static void testNewFlowRingWithdrawsReplicaOnNeuronBootChange(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.lost.neuronBootTimeMs = 1'700'000'000'000;
+  auto registerNeuron = [&](int64_t bootTimeMs) {
+    String buffer = {};
+    Message *message = buildNeuronMessage(buffer, NeuronTopic::registration, bootTimeMs,
+                                          "linux-7.0.0"_ctv, "fedora"_ctv, "44"_ctv, true);
+    f.brain.neuronHandler(&f.lost.neuron, message);
+  };
+
+  // A control reconnect of the same Neuron process proves nothing was lost.
+  registerNeuron(1'700'000'000'000);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 && !f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_same_neuron_boot_keeps_replica_admitted");
+
+  // A planned in-place exec keeps its containers; its inventory decides.
+  f.clearBuffers();
+  f.lost.inBinaryUpdate = true;
+  registerNeuron(1'700'000'000'200);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 && !f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_planned_exec_boot_change_defers_to_inventory");
+  f.lost.inBinaryUpdate = false;
+
+  // A replaced Neuron process: its replicas may be gone.
+  f.clearBuffers();
+  registerNeuron(1'700'000'000'500);
+  suite.expect(f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_neuron_boot_change_withholds_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("C"_ctv),
+               "new_flow_ring_neuron_boot_change_closes_replica_on_other_routers");
+  suite.expect(f.brain.containers.contains(f.replica.uuid) && f.replica.state != ContainerState::destroyed,
+               "new_flow_ring_neuron_boot_change_does_not_destroy_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.lost, f.replica).size() == 0,
+               "new_flow_ring_neuron_boot_change_keeps_host_local_endpoints");
+}
+
+static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  // The recovered inventory says scheduled: launched, health not yet proven.
+  f.replica.state = ContainerState::scheduled;
+  f.replica.runtimeReady = false;
+  f.deployment.nHealthyBase = 1;
+  f.deployment.recoverAfterReboot();
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 &&
+                   NewFlowRingFixture::routeEvents(f.lost, f.replica).size() == 0,
+               "new_flow_ring_recovery_does_not_publish_scheduled_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.sibling).equals("O"_ctv),
+               "new_flow_ring_recovery_republishes_healthy_replica");
+}
+
+static void testNewFlowRingReadmitsWithdrawnReplicaOnHealth(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  suite.require(f.brain.withdrawReplicaFromNewFlowRings(&f.replica, "unit"),
+                "new_flow_ring_readmit_fixture_withdraws");
+  f.clearBuffers();
+
+  // The replica's own state is still healthy (it was never destroyed); a
+  // current health receipt is the one re-admission.
+  f.deployment.containerIsHealthy(&f.replica);
+  suite.expect(!f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_health_clears_withdrawal");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("O"_ctv),
+               "new_flow_ring_health_republishes_withdrawn_replica");
+
+  // A withdrawn replica relaunched as scheduled re-enters on its first health.
+  suite.require(f.brain.withdrawReplicaFromNewFlowRings(&f.sibling, "unit"),
+                "new_flow_ring_readmit_fixture_withdraws_sibling");
+  f.sibling.state = ContainerState::scheduled;
+  f.deployment.nHealthyBase -= 1;
+  f.clearBuffers();
+  f.deployment.containerIsHealthy(&f.sibling);
+  suite.expect(!f.sibling.switchboardAdmissionWithheld && f.sibling.state == ContainerState::healthy &&
+                   NewFlowRingFixture::routeEvents(f.lost, f.sibling).equals("O"_ctv),
+               "new_flow_ring_health_readmits_relaunched_replica");
+}
+
+static void runNewFlowRingWithdrawalTests(TestSuite& suite)
+{
+  testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(suite);
+  testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
+  testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
+  testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
+}
+
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -54868,6 +55115,7 @@ int main(void)
         "authority-majority",
         "authority-replies",
         "async-recovery",
+        "new-flow-ring-withdrawal",
         "deployment-replication-bound",
         "owed-recovery-redrive",
         "recovered-indexed-successor",
@@ -55576,6 +55824,12 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "recovered-indexed-successor") == 0)
   {
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "new-flow-ring-withdrawal") == 0)
+  {
+    runNewFlowRingWithdrawalTests(suite);
+    std::printf("NEW_FLOW_RING_WITHDRAWAL_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
@@ -56656,6 +56910,7 @@ int main(void)
   testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
+  runNewFlowRingWithdrawalTests(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
   testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
   testDeferredDeploymentResumeArmsRecoveryRecheck(suite);

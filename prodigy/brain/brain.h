@@ -1116,6 +1116,9 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     {
       continue;
     }
+    // A withdrawn replica re-enters new-flow rings only through
+    // containerIsHealthy, never through a reconnecting router's replay.
+    if (container->switchboardAdmissionWithheld) continue;
 
     // Preserve the applied endpoint set across replay. A retained legacy raw
     // desired state is re-encoded canonically, but mutable container
@@ -1187,6 +1190,10 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
   {
     return;
   }
+
+  // Withdrawn from new-flow rings after a machine loss or Neuron process
+  // replacement: only containerIsHealthy clears this and re-admits it.
+  if (container->switchboardAdmissionWithheld) return;
 
   bool refreshHostedIngressPrefixes = false;
   for (const Wormhole& wormhole : wormholes)
@@ -37381,7 +37388,7 @@ public:
 
   void retryFailedWormholeRuntimeAcknowledgements(ContainerView *container)
   {
-    if (weAreMaster == false || container == nullptr ||
+    if (weAreMaster == false || container == nullptr || container->switchboardAdmissionWithheld ||
         container->wormholeRuntimeFailedMachines.empty() ||
         container->wormholeRuntimeRetryRevision.equals(container->wormholeRuntimeRevision) == false)
     {
@@ -39864,6 +39871,97 @@ public:
     return true;
   }
 
+  // Other machines' Switchboards admit a remote replica into their new-flow
+  // rings only from this Brain's publication. Once its process may be gone,
+  // close its endpoints on every other Switchboard with destroy's message, so
+  // established-flow handling is identical, but keep the container: whether
+  // it is destroyed stays with the inventory and machine-failure owners. Only
+  // containerIsHealthy re-admits it.
+  bool withdrawReplicaFromNewFlowRings(ContainerView *container, const char *reason)
+  {
+    if (weAreMaster == false || container == nullptr || container->switchboardAdmissionWithheld ||
+        container->machine == nullptr)
+    {
+      return false;
+    }
+    if (container->state != ContainerState::scheduled && container->state != ContainerState::healthy &&
+        container->state != ContainerState::crashedRestarting)
+    {
+      return false;
+    }
+    auto deployment = deployments.find(container->deploymentID);
+    if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.isStateful)
+    {
+      return false;
+    }
+    // A draining replacement source is already out of every router's new-flow
+    // admission; its drain owner retires it and its router acknowledgements.
+    if (container->replacementTCPDrain != 0)
+    {
+      return false;
+    }
+    container->switchboardAdmissionWithheld = true;
+    // The closed endpoints have no publication in flight: a late failure or
+    // timeout must not retry the open, and the re-admission starts a fresh one.
+    prodigyCancelWormholeRuntimeAckDeadline(container);
+    container->wormholeRuntimePendingMachines.clear();
+    container->wormholeRuntimeFailedMachines.clear();
+    container->wormholeRuntimePendingIOGenerations.clear();
+    container->wormholeRuntimeRetryAttempts.clear();
+    container->wormholeRuntimeFailure.clear();
+#if PRODIGY_DEBUG
+    basics_log("brain new-flow ring withdrawal uuid=%llu deploymentID=%llu machine=%llu state=%u reason=%s\n",
+               (unsigned long long)container->uuid,
+               (unsigned long long)container->deploymentID,
+               (unsigned long long)container->machine->uuid,
+               unsigned(container->state),
+               reason);
+#else
+    (void)reason;
+#endif
+    // The host's own Switchboard already withholds a local container that has
+    // not proven its current process healthy, and keeps the endpoints that
+    // carry its egress bindings, so only the other machines are told.
+    const uint32_t containerID = container->generateContainerID();
+    for (Machine *machine : machines)
+    {
+      if (machine == container->machine || neuronControlStreamActive(machine) == false) continue;
+      Message::construct(machine->neuron.wBuffer, NeuronTopic::closeSwitchboardWormholesToContainer, containerID);
+      Ring::queueSend(&machine->neuron);
+    }
+    return true;
+  }
+
+  uint32_t withdrawMachineReplicasFromNewFlowRings(Machine *machine, const char *reason)
+  {
+    if (weAreMaster == false || machine == nullptr) return 0;
+    Vector<ContainerView *> hosted = {};
+    for (const auto& [deploymentID, machineContainers] : machine->containersByDeploymentID)
+    {
+      (void)deploymentID;
+      for (ContainerView *container : machineContainers)
+      {
+        if (container != nullptr && container->machine == machine) hosted.push_back(container);
+      }
+    }
+    uint32_t withdrawn = 0;
+    for (ContainerView *container : hosted)
+    {
+      if (withdrawReplicaFromNewFlowRings(container, reason)) ++withdrawn;
+    }
+    return withdrawn;
+  }
+
+  // A Neuron process replaced by a planned in-place transition keeps its
+  // containers, so its changed boot identity alone does not prove them gone.
+  // Its fresh inventory decides instead.
+  bool machineInPlannedInPlaceTransition(const Machine *machine) const
+  {
+    return machine != nullptr &&
+           (machine->inBinaryUpdate || workerBundleUpgradeTransitionPending(machine) ||
+            updateSelfFollowerTransitionPending(machine) || inheritedBundleExecPending(machine));
+  }
+
   void handleMachineStateChange(Machine *machine, MachineState newState)
   {
     if (machine == nullptr)
@@ -40404,6 +40502,10 @@ public:
             machine->stateUploadPendingRequestSequence = 0;
             machine->stateUploadAcceptedRequestSequence = 0;
             requestNeuronPersistedInventory(machine);
+            // Keeping the owners is not admitting them: until the machine's
+            // Neuron proves a replica healthy again, other machines must stop
+            // sending it new flows.
+            withdrawMachineReplicasFromNewFlowRings(machine, "machine-missing-during-recovery");
           }
           else
           {
@@ -45516,6 +45618,13 @@ public:
       if (found == containers.end() || !found->second ||
           (local && !inventory->second.present.contains(state.plan.uuid))) return false;
       auto *container = found->second;
+      // A withdrawn remote replica is not retained on this router; it is
+      // re-published only once containerIsHealthy accepts its process.
+      if (container->switchboardAdmissionWithheld)
+      {
+        if (local) return false;
+        continue;
+      }
       if (!container->machine || container->machine->uuid != state.machineUUID ||
           !container->fragment || container->fragment != state.plan.fragment ||
           container->deploymentID != state.plan.config.deploymentID() ||
@@ -48785,6 +48894,15 @@ public:
                   (unsigned long long)bv->uuid, (long long)previousPeerBootNs,
                   (long long)bv->boottimens, int(wasActive));
               PRODIGY_DEBUG_FLUSH();
+              // The co-resident Neuron was replaced too. Unless a planned
+              // in-place exec owns this machine (its containers survive and
+              // the fresh inventory decides), its replicas may be gone: stop
+              // other machines' rings from sending them new flows now, before
+              // the replacement Neuron re-registers.
+              if (!machineInPlannedInPlaceTransition(bv->machine))
+              {
+                withdrawMachineReplicasFromNewFlowRings(bv->machine, "brain-boot-changed");
+              }
               // A current authenticated Brain registration proves that this
               // exact host process returned. Any earlier SSH/soft/hard
               // remediation therefore belongs to its prior boot and must not
@@ -60038,6 +60156,7 @@ public:
 
           Machine *machine = neuron->machine;
           bool needsStateRefresh = machineNeedsNeuronStateRefresh(machine);
+          const int64_t previousNeuronBootTimeMs = machine->neuronBootTimeMs;
 
           Message::extractArg<ArgumentNature::fixed>(args, machine->lastUpdatedOSMs);
           // The Neuron stamps this from its own wall clock at start.
@@ -60051,6 +60170,17 @@ public:
                      machine->osID.c_str(),
                      machine->osVersionID.c_str(),
                      (long long)machine->lastUpdatedOSMs);
+
+          // A changed boot identity means this Neuron process was replaced.
+          // Outside a planned in-place exec its replicas may be gone, and the
+          // machine can return well before the connect budget would declare
+          // it missing: stop new flows to them now. containerIsHealthy
+          // re-admits each one its fresh inventory proves healthy.
+          if (previousNeuronBootTimeMs > 0 && machine->neuronBootTimeMs != previousNeuronBootTimeMs &&
+              !machineInPlannedInPlaceTransition(machine))
+          {
+            withdrawMachineReplicasFromNewFlowRings(machine, "neuron-boot-changed");
+          }
 
           bool haveData;
           Message::extractArg<ArgumentNature::fixed>(args, haveData);
@@ -60762,8 +60892,20 @@ public:
               mesh->stopAllAdvertisments(container);
             }
 
-            if (uploadedState == ContainerState::healthy && previousState != ContainerState::healthy)
+            if (previousState == ContainerState::healthy && uploadedState != ContainerState::healthy)
             {
+              // The Neuron's current process inventory no longer reports this
+              // replica healthy (for example a relaunch after a machine
+              // crash). Other machines must stop sending it new flows until
+              // containerIsHealthy accepts the new process.
+              withdrawReplicaFromNewFlowRings(container, "inventory-not-healthy");
+            }
+
+            if (uploadedState == ContainerState::healthy &&
+                (previousState != ContainerState::healthy || container->switchboardAdmissionWithheld))
+            {
+              // A withdrawn replica the fresh inventory proves healthy is
+              // re-admitted through the one health owner.
               container->state = previousState;
               deployment->containerIsHealthy(container);
             }
@@ -60895,6 +61037,9 @@ public:
             else if (recoveringPersistedNeuronInventory)
             {
               stale->runtimeReady = false;
+              // Its routes leave the new-flow rings with its mesh state; the
+              // recovery barrier still owns the view until replacement.
+              withdrawReplicaFromNewFlowRings(stale, "inventory-absent-during-recovery");
               persistedInventoryConfirmedAbsentContainers.insert(stale->uuid);
               continue;
             }

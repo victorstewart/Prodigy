@@ -1658,6 +1658,9 @@ public:
   {
     // Removing the whole deployment leaves no member to drain behind.
     if (owner.state == DeploymentState::decommissioning && owner.next == nullptr) return false;
+    // A replica withdrawn from the new-flow rings was already closed on every
+    // other router as at destroy, and no publication can reopen it to drain.
+    if (container.switchboardAdmissionWithheld) return false;
     return owner.plan.config.type == ApplicationType::stateless &&
            std::any_of(container.wormholes.begin(), container.wormholes.end(),
                [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP || w.layer4 == IPPROTO_UDP; });
@@ -10285,8 +10288,12 @@ public:
 
         // A restored inventory may retain its healthy container report without
         // retaining the per-Neuron switchboard map. Requeue the existing
-        // revisioned operation so routing readiness remains ACK-gated.
-        if (plan.isStateful == false || !plan.wormholes.empty())
+        // revisioned operation so routing readiness remains ACK-gated. A
+        // merely scheduled replica has not proven health: publishing it would
+        // admit it to other machines' new-flow rings, which only
+        // containerIsHealthy may do.
+        if (container->state == ContainerState::healthy &&
+            (plan.isStateful == false || !plan.wormholes.empty()))
         {
           thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
         }
@@ -13072,12 +13079,25 @@ public:
       // Duplicate healthy notifications can occur across reconnect races.
       // Keep existing pairings warm without replaying state transitions/counters.
       container->replayActivePairingsToSelf();
+      if (container->switchboardAdmissionWithheld)
+      {
+        // A current process proved healthy after its replica was withdrawn
+        // from the new-flow rings (machine loss or Neuron replacement):
+        // this is the one place it is re-admitted.
+        container->switchboardAdmissionWithheld = false;
+        if (plan.isStateful == false || !plan.wormholes.empty())
+        {
+          thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
+        }
+      }
       return;
     }
 
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    // Health is the only re-admission into other machines' new-flow rings.
+    container->switchboardAdmissionWithheld = false;
     // From its first healthy report on, every launch of this member must
     // recover rather than start empty.
     container->initialEmptyStoreAuthorized = false;
