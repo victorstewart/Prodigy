@@ -14751,6 +14751,13 @@ public:
 //          retained-source profile with one writer and one egress whitehole;
 //   truth: a one-group single writer with no egress, which owns its own
 //          global writer election.
+// The kind follows from shape alone, so any application's stateful plan gets
+// one. A kv store may take the retained-runtime rollover, the stateful
+// preparation and all-masters seed bootstrap cohorts, member reseeds and
+// source cuts; a graph store may take source cuts, and a canonical graph
+// plan recovers a retained member only as one settled group-zero cohort.
+// Prodigy itself acts on truth only by reporting it. Each protocol runs only
+// when the store or an operator asks for it.
 static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind(const DeploymentPlan& plan)
 {
   if (!plan.isStateful) return DeploymentIdentityStoreKind::unknown;
