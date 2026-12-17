@@ -158,6 +158,10 @@ public:
   // remains the revision plus desired bytes above; a recovered Brain may make
   // a fresh bounded delivery attempt for an unresolved machine.
   bytell_hash_map<uint32_t, uint8_t> wormholeRuntimeRetryAttempts;
+  // The Neuron control stream incarnation each machine's attempts were
+  // counted on. A new stream starts a fresh bounded budget: its replay is a
+  // new delivery, and a stream that dies mid-budget never exhausts it.
+  bytell_hash_map<uint32_t, uint64_t> wormholeRuntimeRetryIOGenerations;
   String wormholeRuntimeRetryRevision;
   String wormholeRuntimeFailure;
   TimeoutPacket *wormholeRuntimeAckDeadline = nullptr;

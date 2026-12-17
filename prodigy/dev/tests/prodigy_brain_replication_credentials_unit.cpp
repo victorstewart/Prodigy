@@ -14515,6 +14515,189 @@ static void testRestoredRunningWaitsForReplayedWormholeRoutes(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// Routes another machine has not applied are owed to that machine, not a
+// fault of the member: a router that is down, flaps, or refuses through its
+// retries never fails a member hosted elsewhere. The owed routes end when the
+// router's next stream applies them or the machine-failure owner retires the
+// router. Only the member's own host, refusing through every retry on one
+// live stream, still fails it.
+static void testRemoteRouterRouteFailureIsOwedNotFatal(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'083;
+  auto setup = [&](Machine& machine, uint128_t uuid, uint32_t fragment, int fslot) {
+    machine.uuid = uuid;
+    machine.fragment = fragment;
+    machine.state = MachineState::healthy;
+    machine.rack = &rack;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = fslot;
+    machine.neuron.pendingSend = true;
+    machine.neuron.ioGeneration = 4;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  };
+  Machine host = {};
+  Machine router = {};
+  setup(host, uint128_t(0x5830), 0x583u, 12);
+  setup(router, uint128_t(0x5840), 0x584u, 13);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'083, 1);
+  deployment.plan.canaryCount = 0;
+  deployment.plan.stateless.nBase = 4;
+  deployment.plan.wormholes.emplace_back();
+  deployment.state = DeploymentState::deploying;
+  deployment.nTargetBase = 4;
+  deployment.nDeployedBase = 4;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  auto member = [&](uint128_t uuid, uint32_t fragment) -> ContainerView * {
+    ContainerView *container = new ContainerView();
+    container->uuid = uuid;
+    container->fragment = fragment;
+    container->deploymentID = deploymentID;
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &host;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    deployment.containers.insert(container);
+    deployment.countPerMachine[&host] += 1;
+    deployment.countPerRack[&rack] += 1;
+    deployment.waitingOnContainers.insert_or_assign(container, ContainerState::healthy);
+    brain.containers.insert_or_assign(container->uuid, container);
+    host.upsertContainerIndexEntry(deploymentID, container);
+    return container;
+  };
+  Vector<Wormhole> empty = {};
+  String inbound = {};
+  auto acknowledge = [&](Machine& machine, ContainerView *container, SwitchboardWormholeOperationStatus status) {
+    brain.neuronHandler(&machine.neuron,
+                        buildNeuronSwitchboardWormholeAcknowledgement(inbound,
+                                                                      container->generateContainerID(),
+                                                                      container->wormholeRuntimeRevision,
+                                                                      status,
+                                                                      pendingWormholeRequestGeneration(*container, machine.fragment)));
+  };
+  auto killed = [&](uint128_t uuid) {
+    bool found = false;
+    forEachMessageInBuffer(host.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::killContainer) return;
+      uint8_t *args = queued->args;
+      uint128_t target = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, target);
+      if (target == uuid) found = true;
+    });
+    return found;
+  };
+  auto refuseThroughEveryRetry = [&](Machine& machine, ContainerView *container) {
+    const uint128_t uuid = container->uuid;
+    acknowledge(machine, container, SwitchboardWormholeOperationStatus::rejected);
+    for (uint8_t attempt = 0; attempt < prodigyWormholeRuntimeMaximumRetryAttempts &&
+                              brain.containers.contains(uuid); ++attempt)
+    {
+      brain.retryFailedWormholeRuntimeAcknowledgements(container);
+      if (brain.containers.contains(uuid)) acknowledge(machine, container, SwitchboardWormholeOperationStatus::rejected);
+    }
+    if (brain.containers.contains(uuid)) brain.failMemberWithExhaustedWormholeRoutes(container);
+  };
+
+  // A live router refuses through every retry: the member on its own healthy
+  // host stays alive and is owed the router's routes.
+  ContainerView *owed = member(uint128_t(0x5831), 31);
+  const uint128_t owedUUID = owed->uuid;
+  brain.sendNeuronOpenSwitchboardWormholes(owed, empty);
+  acknowledge(host, owed, SwitchboardWormholeOperationStatus::applied);
+  refuseThroughEveryRetry(router, owed);
+  suite.expect(brain.containers.contains(owedUUID) && killed(owedUUID) == false &&
+                   deployment.state == DeploymentState::deploying &&
+                   owed->wormholeRuntimeFailedMachines.contains(router.fragment) &&
+                   deployment.containerWormholeRoutesApplied(owed) == false,
+               "wormhole_routes_remote_router_exhaustion_keeps_member_alive");
+
+  // The router reconnects: its new stream gets a fresh budget, and applying
+  // the owed routes there releases the member.
+  router.neuron.ioGeneration += 1;
+  const bool owedAlive = brain.containers.contains(owedUUID);
+  if (owedAlive) brain.retryFailedWormholeRuntimeAcknowledgements(owed);
+  suite.expect(owedAlive && owed->wormholeRuntimePendingMachines.contains(router.fragment) &&
+                   owed->wormholeRuntimeRetryAttempts[router.fragment] == 1,
+               "wormhole_routes_new_router_stream_gets_fresh_retry_budget");
+  if (owedAlive) acknowledge(router, owed, SwitchboardWormholeOperationStatus::applied);
+  suite.expect(owedAlive && deployment.containerWormholeRoutesApplied(owed) && killed(owedUUID) == false,
+               "wormhole_routes_owed_router_applies_after_reconnect");
+
+  // A router that is declared lost has its owed routes retired with it.
+  ContainerView *retired = member(uint128_t(0x5832), 32);
+  const uint128_t retiredUUID = retired->uuid;
+  brain.sendNeuronOpenSwitchboardWormholes(retired, empty);
+  acknowledge(host, retired, SwitchboardWormholeOperationStatus::applied);
+  refuseThroughEveryRetry(router, retired);
+  suite.expect(brain.containers.contains(retiredUUID) && killed(retiredUUID) == false,
+               "wormhole_routes_refusing_router_keeps_second_member_alive");
+  brain.retireWormholeRuntimeMachine(&router);
+  const bool retiredAlive = brain.containers.contains(retiredUUID);
+  suite.expect(retiredAlive && retired->wormholeRuntimeFailedMachines.empty() &&
+                   retired->wormholeRuntimePendingMachines.empty() && deployment.containerWormholeRoutesApplied(retired),
+               "wormhole_routes_retired_router_releases_owed_member");
+  brain.machines.erase(&router);
+  brain.machinesByUUID.erase(router.uuid);
+
+  // The member's own host flaps: attempts on a dead stream do not carry to
+  // the next one.
+  ContainerView *flapping = member(uint128_t(0x5833), 33);
+  const uint128_t flappingUUID = flapping->uuid;
+  // A failed member is freed: stop driving it once it is gone.
+  auto refuseOnce = [&](bool retry) {
+    if (!brain.containers.contains(flappingUUID)) return;
+    if (retry) brain.retryFailedWormholeRuntimeAcknowledgements(flapping);
+    if (!brain.containers.contains(flappingUUID)) return;
+    acknowledge(host, flapping, SwitchboardWormholeOperationStatus::rejected);
+  };
+  brain.sendNeuronOpenSwitchboardWormholes(flapping, empty);
+  refuseOnce(false);
+  for (uint8_t attempt = 1; attempt < prodigyWormholeRuntimeMaximumRetryAttempts; ++attempt) refuseOnce(true);
+  host.neuron.ioGeneration += 1;
+  refuseOnce(true);
+  if (brain.containers.contains(flappingUUID)) brain.failMemberWithExhaustedWormholeRoutes(flapping);
+  suite.expect(brain.containers.contains(flappingUUID) && killed(flappingUUID) == false &&
+                   flapping->wormholeRuntimeRetryAttempts[host.fragment] == 1,
+               "wormhole_routes_flapping_host_stream_does_not_exhaust_budget");
+
+  // Refusal through every retry on one live stream of the member's own host
+  // still fails it: it cannot be served.
+  for (uint8_t attempt = 1; attempt < prodigyWormholeRuntimeMaximumRetryAttempts; ++attempt) refuseOnce(true);
+  if (brain.containers.contains(flappingUUID)) brain.failMemberWithExhaustedWormholeRoutes(flapping);
+  suite.expect(brain.containers.contains(flappingUUID) == false && killed(flappingUUID),
+               "wormhole_routes_own_host_exhaustion_still_fails_member");
+
+  brain.deployments.erase(deploymentID);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  // Members the Brain failed were freed by it; free only the survivors.
+  for (const auto& [uuid, container] : {std::pair{owedUUID, owed}, std::pair{retiredUUID, retired}})
+  {
+    if (!brain.containers.contains(uuid)) continue;
+    brain.containers.erase(uuid);
+    deployment.containers.erase(container);
+    delete container;
+  }
+  brain.containers.clear();
+  deployment.containers.clear();
+  thisBrain = previousBrain;
+}
+
 static void testSwitchboardWormholeFleetAcknowledgementTransaction(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -56313,6 +56496,7 @@ int main(void)
     testWormholeRoutesGateRolloutAndEndBounded(suite);
   testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
     testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
+    testRemoteRouterRouteFailureIsOwedNotFatal(suite);
     std::printf("WORMHOLE_RUNTIME_ACK_RETRY_RESULT failed_assertions=%d\n", suite.failed);
     if (createdRing)
     {
@@ -56666,6 +56850,7 @@ int main(void)
   testRegisteredRoutablePrefixWormholesRefreshHostedIngressBeforeOpen(suite);
   testSwitchboardWormholeFleetAcknowledgementTransaction(suite);
   testWormholeRoutesGateRolloutAndEndBounded(suite);
+  testRemoteRouterRouteFailureIsOwedNotFatal(suite);
   testRecoveredStatelessWormholesReplayAndAwaitAcknowledgement(suite);
   testRetainedStatelessHealthRestoresRunning(suite);
   testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(suite);

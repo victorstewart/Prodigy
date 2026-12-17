@@ -924,6 +924,7 @@ static inline void prodigyResetWormholeRuntimeRetries(ContainerView *container,
   if (container->wormholeRuntimeRetryRevision.equals(revision) == false)
   {
     container->wormholeRuntimeRetryAttempts.clear();
+    container->wormholeRuntimeRetryIOGenerations.clear();
     container->wormholeRuntimeRetryRevision.assign(revision);
   }
 }
@@ -1229,6 +1230,7 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
   container->wormholeRuntimeDesired = operation.desired;
   prodigyCancelWormholeRuntimeAckDeadline(container);
   container->wormholeRuntimeRetryAttempts.clear();
+  container->wormholeRuntimeRetryIOGenerations.clear();
   container->wormholeRuntimeRetryRevision.assign(operation.revision);
   container->wormholeRuntimePendingMachines.clear();
   container->wormholeRuntimeFailedMachines.clear();
@@ -37305,14 +37307,17 @@ public:
   }
 
   // A rollout step or deployment completion held on a member's routes must
-  // end. Once a target machine has refused or timed out the current revision
-  // through every bounded retry, the member is failed through the ordinary
-  // member-failure owner with that machine named: its process is killed and
-  // it is judged like a launch that never became healthy (a first rollout
-  // fails by name, an update stops with its predecessor still serving and
-  // still routed, a deployment that has served replaces it). A machine whose
-  // control stream is down is not retried and not failed here: it either
-  // returns and replays the revision, or is retired, which clears it.
+  // end. Once the member's own host, over a live control stream, has refused
+  // or timed out the current revision through every bounded retry, the
+  // member cannot be served: it is failed through the ordinary member-failure
+  // owner with that machine named. Its process is killed and it is judged
+  // like a launch that never became healthy (a first rollout fails by name,
+  // an update stops with its predecessor still serving and still routed, a
+  // deployment that has served replaces it).
+  // Another machine's routes are owed to that machine, not a fault of this
+  // member: a router whose stream is down, or that exhausted its retries, is
+  // re-delivered the whole revision by its reconnect replay, and is cleared
+  // when the machine-failure owner retires it (retireWormholeRuntimeMachine).
   void failMemberWithExhaustedWormholeRoutes(ContainerView *container)
   {
     if (weAreMaster == false || container == nullptr || container->wormholeRuntimeFailedMachines.empty() ||
@@ -37321,20 +37326,19 @@ public:
     {
       return;
     }
-    bool exhausted = false;
-    uint32_t machineFragment = 0;
-    for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
+    Machine *host = container->machine;
+    if (host == nullptr || host->fragment == 0 || neuronControlStreamActive(host) == false ||
+        container->wormholeRuntimeFailedMachines.contains(host->fragment) == false)
     {
-      auto attempt = container->wormholeRuntimeRetryAttempts.find(fragment);
-      if (attempt != container->wormholeRuntimeRetryAttempts.end() &&
-          attempt->second >= prodigyWormholeRuntimeMaximumRetryAttempts)
-      {
-        exhausted = true;
-        machineFragment = fragment;
-        break;
-      }
+      return;
     }
-    if (exhausted == false)
+    const uint32_t machineFragment = host->fragment;
+    auto attempt = container->wormholeRuntimeRetryAttempts.find(machineFragment);
+    auto countedOn = container->wormholeRuntimeRetryIOGenerations.find(machineFragment);
+    if (attempt == container->wormholeRuntimeRetryAttempts.end() ||
+        attempt->second < prodigyWormholeRuntimeMaximumRetryAttempts ||
+        countedOn == container->wormholeRuntimeRetryIOGenerations.end() ||
+        countedOn->second != host->neuron.ioGeneration)
     {
       return;
     }
@@ -37417,6 +37421,14 @@ public:
         continue;
       }
       uint8_t& attempt = container->wormholeRuntimeRetryAttempts[machine->fragment];
+      uint64_t& countedOn = container->wormholeRuntimeRetryIOGenerations[machine->fragment];
+      if (countedOn != machine->neuron.ioGeneration)
+      {
+        // Attempts spent on an earlier stream proved nothing about this
+        // one: a flapping Neuron must not exhaust the budget across streams.
+        attempt = 0;
+        countedOn = machine->neuron.ioGeneration;
+      }
       if (attempt >= prodigyWormholeRuntimeMaximumRetryAttempts)
       {
         continue;
@@ -37474,6 +37486,7 @@ public:
       changed = container->wormholeRuntimeFailedMachines.erase(machine->fragment) > 0 || changed;
       container->wormholeRuntimePendingIOGenerations.erase(machine->fragment);
       container->wormholeRuntimeRetryAttempts.erase(machine->fragment);
+      container->wormholeRuntimeRetryIOGenerations.erase(machine->fragment);
       if (changed == false)
       {
         continue;
@@ -39908,6 +39921,7 @@ public:
     container->wormholeRuntimeFailedMachines.clear();
     container->wormholeRuntimePendingIOGenerations.clear();
     container->wormholeRuntimeRetryAttempts.clear();
+    container->wormholeRuntimeRetryIOGenerations.clear();
     container->wormholeRuntimeFailure.clear();
 #if PRODIGY_DEBUG
     basics_log("brain new-flow ring withdrawal uuid=%llu deploymentID=%llu machine=%llu state=%u reason=%s\n",
@@ -61371,6 +61385,7 @@ public:
               container->wormholeRuntimeFailedMachines.erase(machineFragment);
               container->wormholeRuntimePendingIOGenerations.erase(machineFragment);
               container->wormholeRuntimeRetryAttempts.erase(machineFragment);
+              container->wormholeRuntimeRetryIOGenerations.erase(machineFragment);
             }
             else
             {
