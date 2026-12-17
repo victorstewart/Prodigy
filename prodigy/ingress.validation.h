@@ -1206,9 +1206,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
 
         CredentialApplyAck credentialAck;
-        TlsResumptionApplyAck resumptionAck;
-        return ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck) ||
-               ProdigyWire::deserializeTlsResumptionApplyAck(serializedAck, resumptionAck);
+        return ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck);
       }
     case NeuronTopic::spotTerminationImminent:
     case NeuronTopic::ping:
@@ -1803,9 +1801,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         }
 
         CredentialApplyAck credentialAck;
-        TlsResumptionApplyAck resumptionAck;
-        return ProdigyWire::deserializeCredentialApplyAckFramePayload(args, uint64_t(terminal - args), credentialAck) ||
-               ProdigyWire::deserializeTlsResumptionApplyAckFramePayload(args, uint64_t(terminal - args), resumptionAck);
+        return ProdigyWire::deserializeCredentialApplyAckFramePayload(args, uint64_t(terminal - args), credentialAck);
       }
     default:
       {

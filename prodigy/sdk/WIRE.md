@@ -158,16 +158,6 @@ Field order:
 
 The delivered snapshot is keyed by `wormhole_name` and only carries the key epochs for that declared wormhole. Application IDs, deployment IDs, ports, SNI/ALPN declarations, and policy metadata are not part of the SDK delivery contract. Key material is secret and must not be logged.
 
-### `TlsResumptionApplyAck`
-
-Magic: `PRDACK01`
-
-Legacy container-to-neuron credential-refresh ACKs may carry this payload when only resumption snapshots or deltas were applied.
-
-Field order:
-
-1. `results: array<TlsResumptionApplyResult>`
-
 ### `TlsResumptionApplyResult`
 
 Field order:
@@ -452,7 +442,7 @@ Payload length must be a multiple of 16 bytes.
 
 #### `credentialsRefresh`
 
-Payload: empty, raw `CredentialApplyAck` encoded with `PRDCAC01`, or raw legacy `TlsResumptionApplyAck` encoded with `PRDACK01`
+Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)
 
 Empty payload is accepted only as a success ACK for a non-resumption credential refresh. `CredentialApplyAck` reports TLS identity apply success or rejection. A typed resumption result is required when acknowledging TLS resumption snapshots or deltas, because resumption readiness depends on `wormhole_name`, generation, and success/failure.
 
@@ -498,7 +488,7 @@ These checks should be enforced even in high-performance implementations.
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob
-  - from container to neuron: empty success ACK, `PRDCAC01` credential apply ACK, or legacy `PRDACK01` resumption apply ACK
+  - from container to neuron: empty success ACK or `PRDCAC01` credential apply ACK
 
 ## Performance Notes
 

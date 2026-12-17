@@ -3419,38 +3419,39 @@ int main(int argc, char **argv)
   }
 
   {
-    TlsResumptionApplyAck expected = makeTlsResumptionApplyAck();
+    // A resumption-only acknowledgement is a CredentialApplyAck with no TLS
+    // identity results; the Neuron forwards it and the Brain settles by it.
+    CredentialApplyAck expected = {};
+    expected.resumptionResults = makeTlsResumptionApplyAck().results;
     String encoded;
-    suite.expect(ProdigyWire::serializeTlsResumptionApplyAck(encoded, expected), "tls_resumption_apply_ack_encode_wire");
-
-    TlsResumptionApplyAck decoded;
-    suite.expect(ProdigyWire::deserializeTlsResumptionApplyAck(encoded, decoded), "tls_resumption_apply_ack_decode_wire");
-    suite.expect(
-        decoded.results.size() == 1 &&
-            equalTlsResumptionApplyResult(expected.results[0], decoded.results[0]),
-        "tls_resumption_apply_ack_roundtrip_wire");
+    suite.expect(ProdigyWire::serializeCredentialApplyAck(encoded, expected), "resumption_only_credential_ack_encode_wire");
 
     String frame;
-    suite.expect(
-        ProdigyWire::constructPackedFrame(frame, ContainerTopic::credentialsRefresh, encoded),
-        "tls_resumption_apply_ack_frame_encode_wire");
+    suite.expect(ProdigyWire::constructPackedFrame(frame, ContainerTopic::credentialsRefresh, encoded),
+                 "resumption_only_credential_ack_frame_encode_wire");
     Message *message = reinterpret_cast<Message *>(frame.data());
-
     suite.expect(
         ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()),
-        "tls_resumption_apply_ack_ack_valid_for_neuron");
-    suite.expect(
-        ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()) == false,
-        "tls_resumption_apply_ack_ack_not_valid_as_hub_delta");
+        "resumption_only_credential_ack_valid_for_neuron");
 
-    TlsResumptionApplyAck decodedFromFrame;
+    CredentialApplyAck decoded;
     suite.expect(
-        ProdigyWire::deserializeTlsResumptionApplyAckFramePayload(message->args, uint64_t(message->terminal() - message->args), decodedFromFrame),
-        "tls_resumption_apply_ack_frame_decode_wire");
+        ProdigyWire::deserializeCredentialApplyAckFramePayload(message->args, uint64_t(message->terminal() - message->args), decoded) &&
+            decoded.tlsResults.empty() && decoded.resumptionResults.size() == 1 &&
+            equalTlsResumptionApplyResult(expected.resumptionResults[0], decoded.resumptionResults[0]),
+        "resumption_only_credential_ack_frame_roundtrip_wire");
+
+    // Any other acknowledgement tag is malformed.
+    String retagged = {};
+    retagged.assign(encoded);
+    std::memcpy(retagged.data(), "PRDACK01", 8);
+    String retaggedFrame = {};
+    suite.expect(ProdigyWire::constructPackedFrame(retaggedFrame, ContainerTopic::credentialsRefresh, retagged),
+                 "retagged_credential_ack_frame_encode_wire");
+    message = reinterpret_cast<Message *>(retaggedFrame.data());
     suite.expect(
-        decodedFromFrame.results.size() == 1 &&
-            equalTlsResumptionApplyResult(expected.results[0], decodedFromFrame.results[0]),
-        "tls_resumption_apply_ack_frame_roundtrip_wire");
+        ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) == false,
+        "retagged_credential_ack_rejected_by_neuron");
   }
 
   {

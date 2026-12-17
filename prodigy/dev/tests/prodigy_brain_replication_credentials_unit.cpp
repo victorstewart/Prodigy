@@ -8114,6 +8114,15 @@ static Wormhole makeTlsResumptionTestWormhole(void)
   return wormhole;
 }
 
+// A container's resumption-only acknowledgement: a CredentialApplyAck that
+// carries no TLS identity results.
+static bool serializeResumptionOnlyAck(String& output, const TlsResumptionApplyAck& ack)
+{
+  CredentialApplyAck credentialAck = {};
+  credentialAck.resumptionResults = ack.results;
+  return ProdigyWire::serializeCredentialApplyAck(output, credentialAck);
+}
+
 static TlsResumptionApplyAck makeTlsResumptionAck(const String& wormholeName, uint64_t generation)
 {
   TlsResumptionApplyAck ack = {};
@@ -28837,7 +28846,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
 
       String ackPayload = {};
       suite.expect(
-          ProdigyWire::serializeTlsResumptionApplyAck(ackPayload, ack),
+          serializeResumptionOnlyAck(ackPayload, ack),
           "neuron_recv_credential_typed_ack_serializes_result");
 
       String inbound = {};
@@ -30274,7 +30283,7 @@ static void testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutB
 
   TlsResumptionApplyAck ack = makeTlsResumptionAck(plan.wormholes[0].name, generation);
   String serializedAck = {};
-  suite.require(ProdigyWire::serializeTlsResumptionApplyAck(serializedAck, ack),
+  suite.require(serializeResumptionOnlyAck(serializedAck, ack),
                 "neuron_local_resumption_ack_serializes_typed_receipt");
   String frame = {};
   suite.require(ProdigyWire::constructPackedFrame(frame, ContainerTopic::credentialsRefresh, serializedAck),

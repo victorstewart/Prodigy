@@ -663,8 +663,10 @@ public:
 
   void acknowledgeCredentialsRefresh(const TlsResumptionApplyAck& result)
   {
+    CredentialApplyAck ack;
+    ack.resumptionResults = result.results;
     String payload;
-    if (ProdigyWire::serializeTlsResumptionApplyAck(payload, result))
+    if (ProdigyWire::serializeCredentialApplyAck(payload, ack))
     {
       (void)queuePackedFrame(ContainerTopic::credentialsRefresh, payload);
     }

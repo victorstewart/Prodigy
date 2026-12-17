@@ -7442,9 +7442,9 @@ public:
         }
       case ContainerTopic::credentialsRefresh:
         {
-          TlsResumptionApplyAck result;
+          CredentialApplyAck result;
           const bool hasTypedAck = args < terminal &&
-                                   ProdigyWire::deserializeTlsResumptionApplyAckFramePayload(args, uint64_t(terminal - args), result);
+                                   ProdigyWire::deserializeCredentialApplyAckFramePayload(args, uint64_t(terminal - args), result);
           if (args < terminal && hasTypedAck == false)
           {
             break;
@@ -7455,7 +7455,7 @@ public:
           {
             // The local master owns this receipt. Keep the one-shot container
             // ACK independent from the replaceable loopback control stream.
-            thisBrain->noteLocalContainerTlsResumptionApplyAck(container->plan.uuid, result);
+            thisBrain->noteLocalContainerCredentialApplyAck(container->plan.uuid, result);
             break;
           }
 

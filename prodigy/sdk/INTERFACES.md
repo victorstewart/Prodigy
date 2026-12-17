@@ -155,17 +155,9 @@ Field order:
 
 `TlsResumptionSnapshot` is the minimal delivery contract for TLS session resumption key rings: `generation`, `wormhole_name`, and `key_ring`. SDKs deliver those wormhole-marked key epochs to the application; application code owns TLS/QUIC stack integration, storage, and ticket behavior.
 
-### `TlsResumptionApplyAck`
-
-Magic: `PRDACK01`
-
-Field order:
-
-1. `results: array<TlsResumptionApplyResult>`
-
 ### `ContainerParameters`
 
-Magic: `PRDPAR03`. Readers reject all other tags, including `PRDPAR01` and `PRDPAR02`.
+Magic: `PRDPAR03`. Readers reject all other tags.
 
 Bootstrap acquisition precedence:
 
@@ -355,7 +347,7 @@ Inbound semantics for the shared frame handler:
     - apps using `updatedTls` must install the new cert/key/chain source for future handshakes before ACKing; existing connections keep their current TLS context
   - ack behavior: if the SDK offers auto-ack policy, it may queue an empty outbound `credentialsRefresh` frame after a successful non-resumption callback; Prodigy uses this ACK to mark non-resumption TLS identity generations fresh for that container
   - typed ack behavior: `CredentialApplyAck` reports `TlsIdentity` generation success or rejection and may also include per-wormhole resumption results
-  - resumption ack behavior: legacy resumption-only ACKs may still carry `TlsResumptionApplyAck` with only per-wormhole resumption results
+  - resumption ack behavior: a resumption-only ACK is a `CredentialApplyAck` with no TLS identity results
 - `statefulMemberRetired`
   - inbound payload: packed retirement notice (77 bytes, version `2`); any notice failing the [`WIRE.md`](./WIRE.md#validation-requirements) rules is a protocol error and never reaches the application
   - meaning: another member of this container's stateful application is permanently retired; its identity never returns. Restarts, in-place updates and transient disconnects never produce one. A non-zero replacement names the member that took its place; its pairings were delivered first
@@ -507,8 +499,7 @@ Payload length must be a multiple of 16 bytes.
 
 - neuron -> container: raw `CredentialDelta` blob including `PRDDEL01`
 - container -> neuron: empty payload means non-resumption success ACK
-- container -> neuron for TLS identity success/failure: raw `CredentialApplyAck` blob including `PRDCAC01`
-- container -> neuron for resumption-only legacy ACKs: raw `TlsResumptionApplyAck` blob including `PRDACK01`
+- container -> neuron for TLS identity or resumption success/failure: raw `CredentialApplyAck` blob including `PRDCAC01`
 
 ### `message`
 
@@ -697,7 +688,7 @@ An SDK implementation is conformant when it can:
 - decode pairing bodies and startup pairing tails strictly into one record with `peer_application_name`, `role` and both shard groups
 - decode `singleHolder` strictly, keep the latest state per `(role, shard_group)`, and expose the event and getter described under Single-Holder Advertisements
 - signal pairing readiness with an empty `runtimeReady` frame and serving readiness with a four-byte `healthy` declaration
-- publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
+- publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, and typed `CredentialApplyAck` frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract
 - if it implements Aegis support, match the pairing-hash, TFO, frame, and encrypt/decrypt rules above

@@ -31924,15 +31924,32 @@ public:
     }
   }
 
-  void noteLocalContainerTlsResumptionApplyAck(uint128_t containerUUID, const TlsResumptionApplyAck& ack) override
+  // One container credential acknowledgement, from the local Neuron or a
+  // remote one: TLS identity results, then resumption results. An ack with
+  // only resumption results settles the pending bundle by those results.
+  void applyContainerCredentialApplyAck(uint128_t containerUUID, CredentialApplyAck ack)
+  {
+    TlsResumptionApplyAck resumptionAck = {};
+    resumptionAck.results = std::move(ack.resumptionResults);
+    if (ack.tlsResults.empty() && resumptionAck.results.empty() == false)
+    {
+      (void)noteContainerTlsResumptionApplyAck(containerUUID, resumptionAck);
+    }
+    else
+    {
+      (void)noteContainerCredentialApplyAck(containerUUID, ack);
+    }
+    recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
+  }
+
+  void noteLocalContainerCredentialApplyAck(uint128_t containerUUID, const CredentialApplyAck& ack) override
   {
     if (weAreMaster == false)
     {
       return;
     }
 
-    (void)noteContainerTlsResumptionApplyAck(containerUUID, ack);
-    recordTlsResumptionApplyAckAndAdvance(containerUUID, ack);
+    applyContainerCredentialApplyAck(containerUUID, ack);
   }
 
   void noteLocalContainerRuntimeReady(uint128_t containerUUID) override
@@ -60723,9 +60740,7 @@ public:
             String serializedAck = {};
             Message::extractToStringView(args, serializedAck);
             CredentialApplyAck credentialAck = {};
-            TlsResumptionApplyAck resumptionAck = {};
-            bool genericAck = ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck);
-            if (genericAck == false && ProdigyWire::deserializeTlsResumptionApplyAck(serializedAck, resumptionAck) == false)
+            if (ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck) == false)
             {
               basics_log("brain refreshContainerCredentialsAckInvalid uuid=%llu bytes=%llu\n",
                          (unsigned long long)containerUUID,
@@ -60734,30 +60749,16 @@ public:
               break;
             }
 
-            if (genericAck)
+            for (const TlsIdentityApplyResult& tlsResult : credentialAck.tlsResults)
             {
-              (void)noteContainerCredentialApplyAck(containerUUID, credentialAck);
-              resumptionAck.results = std::move(credentialAck.resumptionResults);
-              recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
+              basics_log("brain refreshContainerCredentialsTlsAck uuid=%llu identity=%.*s generation=%llu success=%u\n",
+                         (unsigned long long)containerUUID,
+                         int(tlsResult.identityName.size()),
+                         reinterpret_cast<const char *>(tlsResult.identityName.data()),
+                         (unsigned long long)tlsResult.generation,
+                         unsigned(tlsResult.success));
             }
-            else
-            {
-              (void)noteContainerTlsResumptionApplyAck(containerUUID, resumptionAck);
-              recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
-            }
-            if (genericAck)
-            {
-              for (const TlsIdentityApplyResult& tlsResult : credentialAck.tlsResults)
-              {
-                basics_log("brain refreshContainerCredentialsTlsAck uuid=%llu identity=%.*s generation=%llu success=%u\n",
-                           (unsigned long long)containerUUID,
-                           int(tlsResult.identityName.size()),
-                           reinterpret_cast<const char *>(tlsResult.identityName.data()),
-                           (unsigned long long)tlsResult.generation,
-                           unsigned(tlsResult.success));
-              }
-            }
-            for (const TlsResumptionApplyResult& resumptionResult : resumptionAck.results)
+            for (const TlsResumptionApplyResult& resumptionResult : credentialAck.resumptionResults)
             {
               basics_log("brain refreshContainerCredentialsAck uuid=%llu wormhole=%.*s generation=%llu success=%u\n",
                          (unsigned long long)containerUUID,
@@ -60766,7 +60767,7 @@ public:
                          (unsigned long long)resumptionResult.generation,
                          unsigned(resumptionResult.success));
             }
-
+            applyContainerCredentialApplyAck(containerUUID, std::move(credentialAck));
           }
           else
           {

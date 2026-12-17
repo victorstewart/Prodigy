@@ -2220,7 +2220,9 @@ int main(void)
       "unexpected embedded fixture resumption snapshot count");
   prodigy_container_parameters_free(&decoded);
 
-  append_magic(&resumption_ack_payload, "PRDACK01");
+  /* A resumption-only credential apply ack: no TLS identity results. */
+  append_magic(&resumption_ack_payload, "PRDCAC01");
+  append_u32(&resumption_ack_payload, 0);
   append_u32(&resumption_ack_payload, 1);
   append_string(&resumption_ack_payload, "public-api-quic");
   append_u64(&resumption_ack_payload, 203u);
