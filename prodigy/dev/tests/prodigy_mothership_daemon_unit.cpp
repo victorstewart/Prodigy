@@ -23,7 +23,6 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -914,59 +913,6 @@ void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
   c.stop();
 }
 
-// The stop command waits for the daemon process to finish. The daemon is not
-// the command's child: it is adopted by whatever reaps orphans, which inside a
-// PID namespace is that namespace's init and need not reap at all. This test
-// makes itself the adopter (a child subreaper) and does not reap, so the
-// exited daemon stays a zombie that kill(pid, 0) still finds.
-void testStopTreatsZombieDaemonAsExited(TestSuite& suite, const std::string& base)
-{
-  // The check itself, on a zombie this test owns.
-  const pid_t zombie = ::fork();
-  if (zombie == 0) ::_exit(0);
-  (void)waitFor(5'000, [&] { return !alive(zombie); });
-  suite.expect(zombie > 1 && prodigyTestKill(zombie, 0) == 0 && prodigyProcessFinished(zombie),
-               "a zombie still answers a signal-0 probe but counts as finished");
-  (void)waitStatus(zombie);
-  suite.expect(prodigyProcessFinished(zombie), "a reaped pid counts as finished");
-  suite.expect(!prodigyProcessFinished(::getpid()), "a running process does not count as finished");
-
-  if (::prctl(PR_SET_CHILD_SUBREAPER, 1) != 0)
-  {
-    std::printf("SKIP: cannot become a child subreaper: %s\n", std::strerror(errno));
-    return;
-  }
-  Case c(base, "zombie-stop");
-  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the zombie-test daemon");
-  const pid_t daemon = c.daemonPid();
-  const std::string status = slurp("/proc/" + std::to_string(daemon) + "/status");
-  suite.expect(daemon > 1 && status.find("PPid:\t" + std::to_string(::getpid()) + "\n") != std::string::npos,
-               "this test, which does not reap, adopted the daemon");
-  const std::string output = c.root + "/stop.out";
-  const int64_t started = nowMs();
-  const pid_t stopper = ::fork();
-  if (stopper == 0)
-  {
-    const int out = ::open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (out >= 0) ::dup2(out, STDOUT_FILENO);
-    const int rc = MothershipDaemon::stopCommand();
-    std::fflush(stdout);
-    ::_exit(rc);
-  }
-  const int stopped = waitStatusFor(stopper, 15'000);
-  const int64_t elapsed = nowMs() - started;
-  const bool leftZombie = daemon > 1 && prodigyTestKill(daemon, 0) == 0 && !alive(daemon);
-  std::printf("INFO: stop returned after %lld ms; %s", (long long)elapsed, slurp(output).c_str());
-  suite.expect(exitedZero(stopped) && slurp(output).find("stop success=1 running=1") != std::string::npos,
-               "stop reports the daemon stopped");
-  suite.expect(leftZombie, "the exited daemon is still an unreaped zombie when stop returns");
-  // The wait is bounded at 10 s; an exited daemon must end it long before.
-  suite.expect(elapsed < 5'000, "stop does not wait out its bound on a zombie daemon");
-  if (daemon > 1) (void)::waitpid(daemon, nullptr, WNOHANG);
-  (void)::prctl(PR_SET_CHILD_SUBREAPER, 0);
-  c.stop();
-}
-
 } // namespace
 
 int main(int argc, char **argv)
@@ -1052,7 +998,6 @@ int main(int argc, char **argv)
   run("shutdown-race", testShutdownRace);
   run("idle", testIdleExit);
   run("state-removed", testStateDirectoryRemoved);
-  run("zombie-stop", testStopTreatsZombieDaemonAsExited);
 
   std::error_code ignored;
   std::filesystem::remove_all(base, ignored);

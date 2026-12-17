@@ -15,7 +15,6 @@
 #include <prodigy/bootstrap.peers.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
-#include <prodigy/child.process.signal.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/remote.bootstrap.h>
@@ -168,9 +167,7 @@ static inline bool mothershipWaitForVirtualDatacenterRuntimeReceipt(
     {
       pidText.addNullTerminator();
       pid_t providerPID = pid_t(std::strtol(pidText.c_str(), nullptr, 10));
-      // An exited provider left unreaped by whatever adopted it is a zombie,
-      // which kill(pid, 0) still finds; it has exited all the same.
-      if (providerPID > 1 && prodigyProcessFinished(providerPID))
+      if (providerPID > 0 && ::kill(providerPID, 0) != 0 && errno == ESRCH)
       {
         if (failure)
         {
