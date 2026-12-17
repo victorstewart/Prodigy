@@ -2934,6 +2934,64 @@ static void testConditionalSlotTopology(TestSuite& suite)
   suite.expect(!ProdigyWire::serializeFullContainerParameters(output, startup), "conditional_slot_owner_needs_revision");
 }
 
+// A container artifact travels in one control frame; Mothership refuses one
+// that cannot fit, naming the artifact size and the shared frame limit.
+static void testContainerArtifactWireLimit(TestSuite& suite)
+{
+  constexpr uint64_t limit = ProdigyWire::maxControlFrameBytes;
+  static_assert(limit == 256ULL * 1024ULL * 1024ULL);
+
+  // The fixed envelope covers every alignment of the real frame layouts: the
+  // spin frame (header, applicationID, plan value, artifact) and the Neuron
+  // delivery frame (header, deploymentID, artifact).
+  bool spinCovered = true;
+  bool deliveryCovered = true;
+  for (uint32_t planBytes = 0; planBytes < 24; ++planBytes)
+  {
+    for (uint32_t artifactBytes = 0; artifactBytes < 24; ++artifactBytes)
+    {
+      String plan;
+      const std::string planText(planBytes, 'p');
+      plan.assign(planText.data(), planText.size());
+      String artifact;
+      const std::string artifactText(artifactBytes, 'a');
+      artifact.assign(artifactText.data(), artifactText.size());
+
+      String spin;
+      const uint32_t spinHeader = Message::appendHeader(spin, NeuronTopic::requestContainerBlob);
+      Message::append(spin, uint16_t(7));
+      Message::appendValue(spin, plan);
+      Message::appendValue(spin, artifact);
+      Message::finish(spin, spinHeader);
+      spinCovered = spinCovered &&
+          uint64_t(spin.size()) <= artifactBytes + planBytes + sizeof(uint16_t) + ProdigyWire::artifactFrameFixedBytes;
+
+      String delivery;
+      Message::construct(delivery, NeuronTopic::requestContainerBlob, uint64_t(1), artifact);
+      deliveryCovered = deliveryCovered &&
+          uint64_t(delivery.size()) <= artifactBytes + sizeof(uint64_t) + ProdigyWire::artifactFrameFixedBytes;
+    }
+  }
+  suite.expect(spinCovered, "artifact_frame_envelope_covers_the_spin_frame");
+  suite.expect(deliveryCovered, "artifact_frame_envelope_covers_the_neuron_delivery_frame");
+
+  const uint64_t companion = 100;
+  const uint64_t largest = limit - ProdigyWire::artifactFrameFixedBytes - companion;
+  suite.expect(ProdigyWire::containerArtifactFitsWire(largest, companion),
+               "artifact_at_the_wire_limit_fits");
+  String failure;
+  suite.expect(ProdigyWire::containerArtifactFitsWire(largest + 1, companion, &failure) == false &&
+                   failure == "artifact is 268435293 bytes compressed; the Prodigy wire limit is 268435456 bytes (256 MiB) per message, 164 of which the deployment message itself needs"_ctv,
+               "artifact_one_byte_past_the_wire_limit_is_refused_with_both_sizes");
+  failure.clear();
+  suite.expect(ProdigyWire::containerArtifactFitsWire(5ULL * 1024ULL * 1024ULL * 1024ULL, companion, &failure) == false &&
+                   failure.size() > 0,
+               "artifact_above_4_gib_is_refused_without_truncation");
+  suite.expect(ProdigyWire::containerArtifactFitsWire(UINT32_MAX, 0) == false &&
+                   ProdigyWire::containerArtifactFitsWire(0, UINT64_MAX) == false,
+               "artifact_wire_check_never_wraps");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
@@ -2963,6 +3021,7 @@ int main(int argc, char **argv)
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  testContainerArtifactWireLimit(suite);
   testMachineBudgetReceipts(suite);
   testConditionalSlotTopology(suite);
   testConditionalHandoff(suite);

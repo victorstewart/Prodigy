@@ -28,6 +28,39 @@ constexpr static uint32_t maxWireStringBytes = 16u * 1024u * 1024u;
 constexpr static uint32_t maxWireCollectionElements = 16u * 1024u;
 static_assert(maxWireCollectionElements == prodigyContainerPairingsMax);
 
+// Every Prodigy Message frame, including each one that carries a container
+// artifact (Mothership to Brain, Brain to Neuron, hot artifact staging), is
+// parsed with maxControlFrameBytes as its ceiling. MessageBase::size is a
+// uint32, so the frame code could never exceed 4294967295 bytes either.
+static_assert(uint64_t(maxControlFrameBytes) <= uint64_t(std::numeric_limits<decltype(Message::size)>::max()));
+
+// Bytes an artifact frame spends beside the artifact and the encoded plan or
+// request it carries: the 8-byte header, an identifier of at most 8 bytes, two
+// 4-byte length prefixes with their 4- and 8-byte alignment, and the 16-byte
+// tail alignment.
+constexpr static uint64_t artifactFrameFixedBytes = 64;
+
+// An artifact travels in one frame: 256 MiB is Prodigy's permanent artifact
+// limit, so Mothership refuses one that cannot fit before transferring anything.
+static inline bool containerArtifactFitsWire(uint64_t artifactBytes, uint64_t companionBytes, String *failure = nullptr)
+{
+  const uint64_t envelopeBytes = companionBytes > UINT64_MAX - artifactFrameFixedBytes
+                                     ? UINT64_MAX
+                                     : artifactFrameFixedBytes + companionBytes;
+  if (envelopeBytes <= maxControlFrameBytes && artifactBytes <= uint64_t(maxControlFrameBytes) - envelopeBytes)
+  {
+    return true;
+  }
+  if (failure)
+  {
+    failure->snprintf<"artifact is {itoa} bytes compressed; the Prodigy wire limit is {itoa} bytes (256 MiB) per message, {itoa} of which the deployment message itself needs"_ctv>(
+        artifactBytes,
+        uint64_t(maxControlFrameBytes),
+        envelopeBytes);
+  }
+  return false;
+}
+
 static bool deserializeCredentialDelta(const String& input, CredentialDelta& delta);
 static bool deserializeCredentialApplyAck(const String& input, CredentialApplyAck& ack);
 

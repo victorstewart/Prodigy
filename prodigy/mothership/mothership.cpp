@@ -22483,6 +22483,12 @@ LOCAL_RUNTIME
       if (emitCLIOutput) basics_log("container artifact rejected: %s\n", contractFailure.c_str());
       return false;
     }
+    if (ProdigyWire::containerArtifactFitsWire(Filesystem::fileSize(containerPath),
+            serializedPlan.size() + sizeof(plan.config.applicationID), &result.failure) == false)
+    {
+      if (emitCLIOutput) basics_log("%s\n", result.failure.c_str());
+      return false;
+    }
     if (socket.ensureConnected() == false)
     {
       result.failure = socket.connectFailureDetail();
@@ -25613,7 +25619,19 @@ LOCAL_RUNTIME
       deploymentFailure.assign("no file exists at containerPath provided"_ctv);
       return false;
     }
-
+    {
+      // An oversized artifact stops here, before Mothership reserves,
+      // queries or transfers anything.
+      DeploymentPlan encodedCopy = plan;
+      String encodedPlan = {};
+      BitseryEngine::serialize(encodedPlan, encodedCopy);
+      if (ProdigyWire::containerArtifactFitsWire(Filesystem::fileSize(containerPath),
+              encodedPlan.size() + sizeof(plan.config.applicationID), &deploymentFailure) == false)
+      {
+        basics_log("%s\n", deploymentFailure.c_str());
+        return false;
+      }
+    }
 
     if (resolveDeploymentPlanIdentity(plan, applicationName, deploymentFailure) == false)
     {
