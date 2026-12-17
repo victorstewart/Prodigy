@@ -5521,7 +5521,7 @@ public:
     }
 
     int status = 0;
-    if (timedOut) (void)kill(pid, SIGKILL);
+    if (timedOut) (void)prodigySignalProcess(pid, SIGKILL);
     const bool succeeded = waitBoundedChild(pid, status, timedOut ? Time::now<TimeResolution::ms>() : deadlineMs);
     if (timedOut || (!succeeded && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL &&
                      Time::now<TimeResolution::ms>() >= deadlineMs))
@@ -12959,7 +12959,7 @@ public:
       if (waited < 0 && errno != EINTR) return false;
       if (!killed && Time::now<TimeResolution::ms>() >= deadlineMs)
       {
-        (void)kill(pid, SIGKILL);
+        (void)prodigySignalProcess(pid, SIGKILL);
         killed = true;
       }
       usleep(killed ? 1'000 : 10'000);
@@ -13061,8 +13061,8 @@ public:
     pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     if (problem)
     {
-      if (decompressor > 0) (void)kill(decompressor, SIGKILL);
-      if (receiver > 0) (void)kill(receiver, SIGKILL);
+      if (decompressor > 0) (void)prodigySignalProcess(decompressor, SIGKILL);
+      if (receiver > 0) (void)prodigySignalProcess(receiver, SIGKILL);
     }
     int zstdStatus = 0, receiveStatus = 0;
     const int64_t deadline = Time::now<TimeResolution::ms>() + externalCommandTimeoutMs;
@@ -14816,7 +14816,7 @@ public:
     {
       return false;
     }
-    return kill(container->pid, signal) == 0;
+    return prodigySignalProcess(container->pid, signal) == 0;
   }
 
   static void queueContainerWaitid(Container *container)
@@ -18552,7 +18552,7 @@ public:
 
 #if PRODIGY_DEBUG
     int processAlive = 0;
-    if (container->pid > 0 && kill(container->pid, 0) == 0)
+    if (container->pid > 0 && prodigySignalProcess(container->pid, 0) == 0)
     {
       processAlive = 1;
     }
