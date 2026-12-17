@@ -21338,7 +21338,10 @@ public:
         continue;
       }
       ApplicationDeployment *deployment = it->second;
-      if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
+      // A later inventory upload can materialize an indexed successor
+      // while its replication wait is armed. Never fail a live owner.
+      if ((deployment->previous && !deployment->lifecycleIsUnmaterialized()) ||
+          deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
       {
         // The remaining DNS or chain gates have their own owners.
         deployment->brainReplicationWaitStartedMs = 0;
@@ -21426,6 +21429,9 @@ public:
           reason.snprintf<"deployment replication failed: the authoritative Brain topology does not match {itoa} Brains after {itoa} ms"_ctv>(
               uint32_t(nBrains), uint64_t(nowMs - deployment->brainReplicationWaitStartedMs));
         }
+        // Recovery stopped before visiting this successor's predecessor.
+        // Leave the failed head linked for reporting and retention.
+        if (deployment->previous != nullptr) deploymentRecoveryOwed = true;
         failDeploymentReplication(deployment, reason);
       }
     }
@@ -21698,15 +21704,10 @@ public:
         });
   }
 
-  bool startDeploymentAfterAuthoritativeReplication(ApplicationDeployment *deployment)
+  // A restored successor is already indexed, so it cannot use the normal
+  // starter. Both paths need the same bounded wait for a lost receipt.
+  bool ensureDeploymentReplication(ApplicationDeployment *deployment)
   {
-    if (isActiveMaster() == false || deployment == nullptr || deployment->state != DeploymentState::none ||
-        deploymentLaunchFenced(deployment->plan.config.deploymentID()) ||
-        deploymentIsIndexedApplicationChainMember(deployment))
-    {
-      return false;
-    }
-
     if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment) == false)
     {
       if (deployment->brainReplicationWaitStartedMs == 0)
@@ -21738,6 +21739,19 @@ public:
     }
     deployment->brainReplicationWaitStartedMs = 0;
     deployment->brainReplicationAttempts.clear();
+    return true;
+  }
+
+  bool startDeploymentAfterAuthoritativeReplication(ApplicationDeployment *deployment)
+  {
+    if (isActiveMaster() == false || deployment == nullptr || deployment->state != DeploymentState::none ||
+        deploymentLaunchFenced(deployment->plan.config.deploymentID()) ||
+        deploymentIsIndexedApplicationChainMember(deployment))
+    {
+      return false;
+    }
+
+    if (!ensureDeploymentReplication(deployment)) return false;
 
     if (deploymentDNSReady(deployment->plan.config.deploymentID()) == false)
     {
@@ -24344,7 +24358,8 @@ public:
       if (head->previous != nullptr && head->state == DeploymentState::none &&
           head->lifecycleIsUnmaterialized())
       {
-        if (deploymentReplicationAcknowledgedByAuthoritativePeers(head) == false)
+        if (deploymentAdmissionPending(head->plan.config.deploymentID()) ||
+            !ensureDeploymentReplication(head))
         {
           continue;
         }
@@ -24402,12 +24417,13 @@ public:
       }
 
       // A queued successor becomes the application index head before the
-      // predecessor has recovered.  Consume only empty queued successors and
+      // predecessor has recovered. Skip empty queued or failed successors and
       // recover the first runtime-bearing predecessor exactly once. A restored
       // in-place planner reservation retains accounting but cannot supply that
       // topology; its ordinary healthy-predecessor handoff rebinds the work.
       while (head->previous != nullptr &&
-             (head->state == DeploymentState::none || head->state == DeploymentState::waitingToDeploy))
+             (head->state == DeploymentState::none || head->state == DeploymentState::waitingToDeploy ||
+              (head->state == DeploymentState::failed && head->lifecycleIsUnmaterialized())))
       {
         Vector<std::pair<ContainerView *, ContainerView *>> replacements;
         if (!head->lifecycleIsUnmaterialized() &&

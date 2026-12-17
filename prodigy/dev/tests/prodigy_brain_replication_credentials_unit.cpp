@@ -5380,12 +5380,31 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   successor->brainBlobEchoPeerKeys.clear();
   brain.deploymentsWaitingForDNS.erase(successorPlan.config.deploymentID());
   brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorPlan.config.deploymentID()));
-  suite.expect(successor->state == DeploymentState::none,
-               "recovered_indexed_successor_withheld_ack_retains_none_after_all_other_gates");
+  const uint64_t successorID = successorPlan.config.deploymentID();
+  const int64_t start = successor->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = brain.deploymentReplicationAttemptTimeoutMs(successor);
+  suite.expect(successor->state == DeploymentState::none && start > 0,
+               "recovered_indexed_successor_withheld_ack_arms_replication_deadline");
+  // Re-entering recovery must not restart the clock. Only the silent peer
+  // gets a new attempt on its still-live transport.
+  followerB.queuedStoreArtifactTransportEpochs.insert_or_assign(successorID, followerB.transportEpoch);
+  const bool pendingSend = followerB.pendingSend;
+  followerB.pendingSend = true;
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.driveDeploymentReplicationDeadlines(start + attemptMs);
+  followerB.pendingSend = pendingSend;
+  suite.expect(successor->brainReplicationWaitStartedMs == start &&
+                   successor->brainReplicationAttempts.size() == 1 &&
+                   successor->brainReplicationAttempts.contains(followerBUUID) &&
+                   successor->brainReplicationAttempts[followerBUUID].attempts == 2 &&
+                   !followerB.queuedStoreArtifactTransportEpochs.contains(successorID),
+               "recovered_indexed_successor_retries_only_missing_receipt");
   brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorPlan.config.deploymentID()));
   suite.expect(successor->state == DeploymentState::waitingToDeploy &&
                    brain.deploymentsWaitingForDNS.contains(successorPlan.config.deploymentID()) == false,
                "recovered_indexed_successor_final_ack_resumes_without_unrelated_event");
+  suite.expect(successor->brainReplicationWaitStartedMs == 0 && successor->brainReplicationAttempts.empty(),
+               "recovered_indexed_successor_final_ack_clears_deadline");
 
   // A full snapshot can be backpressured while a prior ArtifactIO completion
   // owns the byte lease. Keep one heartbeat-owned continuation until the
@@ -5463,6 +5482,22 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   suite.expect(successor->state == DeploymentState::waitingToDeploy && brain.persistCalls == persistCalls &&
                    brain.deployments.size() == 2 && active->containers.contains(&retained),
                "recovered_indexed_successor_normalization_is_idempotent");
+
+  // Exhaust a new wait while the predecessor still owns the retained member.
+  successor->state = DeploymentState::none;
+  successor->brainBlobEchoPeerKeys.erase(followerBUUID);
+  brain.deploymentReplicationMaxAttempts = 1;
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.driveDeploymentReplicationDeadlines(successor->brainReplicationWaitStartedMs + attemptMs);
+  suite.expect(successor->state == DeploymentState::failed && brain.failedDeployments.contains(successorID) &&
+                   brain.deploymentRecoveryOwed,
+               "recovered_indexed_successor_exhaustion_reports_failure_and_owes_recovery");
+  brain.redriveOwedDeploymentRecovery();
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorID));
+  suite.expect(successor->state == DeploymentState::failed && active->next == successor &&
+                   successor->previous == active && active->containers.contains(&retained) &&
+                   brain.deploymentsByApp[activePlan.config.applicationID] == successor && !brain.deploymentRecoveryOwed,
+               "recovered_indexed_successor_late_receipt_preserves_predecessor_and_failed_head");
 
   brain.deployments.clear();
   brain.deploymentsByApp.clear();
