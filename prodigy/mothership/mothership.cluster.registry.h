@@ -11,6 +11,7 @@
 #include <networking/includes.h>
 #include <types/types.containers.h>
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/sha256.digest.h>
 #include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -471,6 +472,53 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV3& record)
 {
   serializer.object(record.cluster);
   serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
+}
+
+// A local membership change records the SHA-256 of its desired cluster in
+// MothershipLocalMembershipCleanupRecord::desiredSpecSHA256, and a retry must
+// reproduce that digest. The hashed bytes are this fixed shape: the cluster
+// with its adopted machine rack UUIDs and UUIDs, then the internal transport
+// profile. These bytes were the V5 cluster record's, and they must not change
+// while a persisted cleanup record may compare against them.
+class MothershipLocalMembershipDigestShape {
+public:
+  MothershipProdigyCluster cluster;
+  Vector<uint32_t> adoptedMachineRackUUIDs;
+  Vector<uint128_t> adoptedMachineUUIDs;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipLocalMembershipDigestShape& shape)
+{
+  serializer.object(shape.cluster);
+  serializer.container4b(shape.adoptedMachineRackUUIDs, UINT32_MAX);
+  serializer.object(shape.adoptedMachineUUIDs);
+  serializer.value1b(shape.internalTransportProfile);
+}
+
+// The ordinary machine serializer intentionally omits adopted UUID/rack
+// fields, while topology and refresh data are observations rather than
+// desired state. Hash the shape with those identities restored and
+// observations removed so an exact retry remains stable across the Brain
+// commit and registry persistence boundary.
+static inline bool mothershipLocalMembershipDesiredSpecDigest(const MothershipProdigyCluster& desiredCluster,
+                                                             String& digest, String& failure)
+{
+  MothershipLocalMembershipDigestShape shape = {};
+  shape.cluster = desiredCluster;
+  shape.cluster.topology = {};
+  shape.cluster.lastRefreshMs = 0;
+  shape.cluster.lastRefreshFailure.clear();
+  shape.internalTransportProfile = desiredCluster.internalTransportProfile;
+  for (const auto& machine : desiredCluster.machines)
+  {
+    shape.adoptedMachineUUIDs.push_back(machine.uuid);
+    shape.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
+  }
+  String encoded = {};
+  BitseryEngine::serialize(encoded, shape);
+  return prodigyComputeSHA256Hex(encoded.data(), encoded.size(), digest, &failure);
 }
 
 class MothershipUpgradeRejectedObservation {

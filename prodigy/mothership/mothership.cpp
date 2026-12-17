@@ -11633,25 +11633,7 @@ private:
   bool localMembershipDesiredSpecDigest(const MothershipProdigyCluster& desiredCluster,
                                         String& digest, String& failure)
   {
-    // The ordinary machine serializer intentionally omits adopted UUID/rack
-    // fields, while topology and refresh data are observations rather than
-    // desired state.  Hash the storage record shape with those identities
-    // restored and observations removed so an exact retry remains stable
-    // across the Brain commit and registry persistence boundary.
-    MothershipProdigyClusterRecordV5 record = {};
-    record.cluster = desiredCluster;
-    record.cluster.topology = {};
-    record.cluster.lastRefreshMs = 0;
-    record.cluster.lastRefreshFailure.clear();
-    record.internalTransportProfile = desiredCluster.internalTransportProfile;
-    for (const auto& machine : desiredCluster.machines)
-    {
-      record.adoptedMachineUUIDs.push_back(machine.uuid);
-      record.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-    }
-    String encoded = {};
-    BitseryEngine::serialize(encoded, record);
-    return prodigyComputeSHA256Hex(encoded, digest, &failure);
+    return mothershipLocalMembershipDesiredSpecDigest(desiredCluster, digest, failure);
   }
 
   bool drainCommittedLocalMembershipCleanup(

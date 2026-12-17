@@ -646,6 +646,44 @@ int main(void)
                  "test_public_ingress_source_rejects_invalid_v9_tail");
   }
 
+  {
+    // The local membership desired-spec digest is persisted in cleanup
+    // records, so its bytes are pinned: the fixed shape must hash exactly as
+    // the V5 record it replaces did.
+    MothershipProdigyCluster desired = {};
+    desired.name.assign("digest-shape"_ctv);
+    desired.clusterUUID = (uint128_t(0x1234) << 64) | 0x5678;
+    desired.deploymentMode = MothershipClusterDeploymentMode::local;
+    desired.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
+    desired.lastRefreshMs = 99;
+    desired.lastRefreshFailure.assign("observation"_ctv);
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      MothershipProdigyClusterMachine& machine = desired.machines.emplace_back();
+      machine.uuid = uint128_t(0xa0 + index);
+      machine.rackUUID = 7 + index;
+    }
+    String digest = {}, failure = {};
+    const bool hashed = mothershipLocalMembershipDesiredSpecDigest(desired, digest, failure);
+    MothershipProdigyClusterRecordV5 v5 = {};
+    v5.cluster = desired;
+    v5.cluster.topology = {};
+    v5.cluster.lastRefreshMs = 0;
+    v5.cluster.lastRefreshFailure.clear();
+    v5.internalTransportProfile = desired.internalTransportProfile;
+    for (const auto& machine : desired.machines)
+    {
+      v5.adoptedMachineUUIDs.push_back(machine.uuid);
+      v5.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
+    }
+    String v5Bytes = {}, v5Digest = {};
+    BitseryEngine::serialize(v5Bytes, v5);
+    prodigyComputeSHA256Hex(v5Bytes.data(), v5Bytes.size(), v5Digest);
+    basics_log("local_membership_digest=%.*s\n", int(digest.size()), reinterpret_cast<const char *>(digest.data()));
+    suite.expect(hashed && digest.size() == 64 && digest.equals(v5Digest),
+                 "local_membership_digest_shape_hashes_as_the_v5_record");
+  }
+
   std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-registry-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
