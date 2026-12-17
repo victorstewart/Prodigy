@@ -16,6 +16,7 @@ fixture manifest prodigy/dev/tests/fixtures/mesh.presets.fixture.inc.
 
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 
@@ -51,10 +52,24 @@ ALLOWED = {
 }
 
 
+def candidate_paths():
+    # In a checkout, scan what git tracks plus untracked files it does not
+    # ignore: a configure may write ignored state (.depos, build trees) into
+    # the clone, and that is not Prodigy source. A source tree without git
+    # falls back to every file.
+    try:
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "-co", "--exclude-standard"],
+                                check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return sorted(ROOT.rglob("*"))
+    return sorted(ROOT / name for name in listed.decode("utf-8", "surrogateescape").split("\0") if name)
+
+
 def scanned_files():
-    for path in sorted(ROOT.rglob("*")):
+    for path in candidate_paths():
         relative = path.relative_to(ROOT)
-        if any(part in SKIPPED_DIRECTORIES for part in relative.parts) or path.resolve() == SELF:
+        if (any(part in SKIPPED_DIRECTORIES for part in relative.parts) or not path.is_file() or
+                path.resolve() == SELF):
             continue
         yield path, relative.as_posix()
 
