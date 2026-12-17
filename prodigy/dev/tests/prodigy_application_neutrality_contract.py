@@ -51,6 +51,20 @@ ALLOWED = {
     "AGENTS.md": 1,
 }
 
+# Mothership learns every application ID from the cluster's reservations and
+# compiles none: it may not look a name up in a compiled name-to-ID table.
+COMPILED_ID_TABLE = re.compile(r'MeshRegistry::(?:applicationIDMappings|serviceMappings)\b')
+# Mentions still allowed, per path, until plans that name services by
+# "MeshRegistry::App::role" strings move to ${service:App/role}. This count
+# may only shrink.
+COMPILED_ID_TABLE_ALLOWED = {
+    "prodigy/mothership/mothership.cpp": 4,  # two lookups in resolveServiceName
+}
+
+
+def is_mothership_code(relative):
+    return relative.startswith(("prodigy/mothership/", "tools/")) and relative.endswith((".h", ".hpp", ".cpp", ".cc"))
+
 
 def candidate_paths():
     # In a checkout, scan what git tracks plus untracked files it does not
@@ -106,6 +120,20 @@ def findings_by_path():
 
 
 class ApplicationNeutralityContract(unittest.TestCase):
+
+    def test_mothership_compiles_no_application_id(self):
+        counts = {}
+        for path, relative in scanned_files():
+            if not is_mothership_code(relative):
+                continue
+            hits = len(COMPILED_ID_TABLE.findall(path.read_text(errors="replace")))
+            if hits:
+                counts[relative] = hits
+        over = [f"{path}: {count} > {COMPILED_ID_TABLE_ALLOWED.get(path, 0)}"
+                for path, count in sorted(counts.items()) if count > COMPILED_ID_TABLE_ALLOWED.get(path, 0)]
+        self.assertEqual(over, [], "\n".join(over))
+        self.assertTrue(COMPILED_ID_TABLE.search("MeshRegistry::applicationIDMappings.find(name)"))
+        self.assertFalse(COMPILED_ID_TABLE.search("MeshRegistry::DNS::applicationID"))
 
     @classmethod
     def setUpClass(cls):

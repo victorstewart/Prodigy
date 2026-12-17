@@ -25919,10 +25919,6 @@ LOCAL_RUNTIME
     {
       applicationID = response.applicationID;
     }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
-    }
     else
     {
       basics_log("application name does not exist in reserved application registry\n");
@@ -26000,10 +25996,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
@@ -26094,10 +26086,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
