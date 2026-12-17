@@ -10086,7 +10086,7 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
       const uint128_t uuid = member ? member->uuid : 0;
       const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
       if (member)
-        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), 0,
+        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal,
             "in-place recovery held: retirement of a root is still in progress"_ctv, false);
       suite.expect(awaited && h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 &&
                        h.deployment.lateLaunchHealthGrace(uuid) == nullptr,

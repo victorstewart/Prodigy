@@ -13779,13 +13779,10 @@ public:
     PRODIGY_DEBUG_FLUSH();
 
     // A Neuron that holds a member's in-place recovery (a per-member storage
-    // hold) reports it as a failure without restart. That says nothing
-    // about the member's launch health; the late-health grace never claims
-    // it.
-    static constexpr std::string_view inPlaceRecoveryHeld = "in-place recovery held: ";
-    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal &&
-        !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
-          std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
+    // hold) reports it with prodigyContainerRecoveryHeldSignal. That says
+    // nothing about the member's launch health; the late-health grace never
+    // claims it. The signal is the only marker: the report text is for people.
+    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal;
     const bool wasHeld = lateLaunchHealthGrace(container->uuid) != nullptr;
     const auto waiting = waitingOnContainers.find(container);
     const bool heldAwaitedLaunch = lateHealthReport && wasHeld && canJudgeLateLaunchHealth() &&
