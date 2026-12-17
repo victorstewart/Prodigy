@@ -10,9 +10,9 @@ Start with an Aegis roundtrip in your language. These examples are standalone: t
 |---|---|---|
 | C | [example](c/examples/aegis_roundtrip.c) | See [C SDK](c/README.md) |
 | C++ | [example](cpp/examples/aegis_roundtrip.cpp) | See [C++ SDK](cpp/README.md) |
-| Rust | [example](rust/examples/aegis_roundtrip.rs) | `cargo run --example aegis_roundtrip` from `sdk/rust/` |
+| Rust | [example](rust/examples/aegis_roundtrip.rs) | `cargo run --example aegis_roundtrip` from `prodigy/sdk/rust/` |
 | Go | [example](go/examples/aegis_roundtrip/main.go) | `go run ./examples/aegis_roundtrip` from `prodigy/sdk/go/` |
-| Python | [example](python/examples/aegis_roundtrip.py) | `PYTHONPATH=. python examples/aegis_roundtrip.py` from `sdk/python/` |
+| Python | [example](python/examples/aegis_roundtrip.py) | `PYTHONPATH=. python examples/aegis_roundtrip.py` from `prodigy/sdk/python/` |
 | TypeScript | [example](typescript/examples/aegis_roundtrip.ts) | See [TypeScript SDK](typescript/README.md) |
 
 Next, read your language's mesh example. It is the runtime-integrated reference: every deployed workload must load startup parameters from `PRODIGY_PARAMS_FD` or `argv[1]`, seed local state, handle live pairing changes, apply resource and credential updates, and send `healthy` only after it is ready. Mesh examples need a real Prodigy deployment; they are not a substitute for the standalone first run.
