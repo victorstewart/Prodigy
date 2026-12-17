@@ -1024,6 +1024,7 @@ static void testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(TestSuite& suit
   isolated.plan.config.nLogicalCores = 2;
   isolated.lcores[0] = 4;
   isolated.lcores[1] = 5;
+  isolated.isolatedCoresHeld = true;
 
   Container shared = {};
   shared.plan.uuid = 0x7a5d0002;
@@ -1047,8 +1048,67 @@ static void testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(TestSuite& suit
                "isolated_core_defrag_ignores_shared_cpu_container");
   suite.expect(prodigyIsolatedCoreSpanOwnerAt(containers, 7, &requester) == nullptr,
                "isolated_core_defrag_ignores_requester_probe");
+  Container released = {};
+  released.plan.uuid = 0x7a5d0004;
+  released.plan.config.nLogicalCores = 1;
+  released.lcores[0] = 4;
+  containers.insert_or_assign(released.plan.uuid, &released);
+  isolated.isolatedCoresHeld = false;
+  suite.expect(prodigyIsolatedCoreSpanOwnerAt(containers, 4, &requester) == nullptr,
+               "isolated_core_defrag_ignores_released_spans_stale_lcores");
   Container fresh = {};
   suite.expect(fresh.lcores[0] == 0 && fresh.lcores[255] == 0, "container_lcores_start_zeroed");
+}
+
+// The defrag picks one move at a time on Ring and books it around the
+// worker's freeze-and-move, so the table always names every core in use.
+static void testIsolatedCoreDefragSteps(TestSuite& suite)
+{
+  auto isolated = [](Container& c, uint128_t uuid, uint16_t low, uint16_t count) {
+    c.plan.uuid = uuid;
+    c.plan.config.nLogicalCores = count;
+    for (uint16_t i = 0; i < count; i++) c.lcores[i] = uint16_t(low + i);
+    c.isolatedCoresHeld = true;
+  };
+  // cores 0-1 reserved; A on 3-4, B on 7-9, C (fixed) on 12, D on 14.
+  Container a = {}, b = {}, c = {}, d = {}, requester = {};
+  isolated(a, 0x7a5e0001, 3, 2);
+  isolated(b, 0x7a5e0002, 7, 3);
+  isolated(c, 0x7a5e0003, 12, 1);
+  isolated(d, 0x7a5e0004, 14, 1);
+  requester.plan.uuid = 0x7a5e0005;
+  requester.plan.config.nLogicalCores = 4;
+  bytell_hash_map<uint128_t, Container *> containers;
+  for (Container *each : {&a, &b, &c, &d, &requester}) containers.insert_or_assign(each->plan.uuid, each);
+  uint16_t table[16] = {};
+  for (Container *each : {&a, &b, &c, &d})
+    for (uint32_t i = 0; i < each->plan.logicalCores(); i++) table[each->lcores[i]] = uint16_t(each->plan.logicalCores());
+  auto none = [](const Container *) { return false; };
+
+  ProdigyIsolatedCoreDefragStep step = prodigyNextIsolatedCoreDefragStep(table, 16, 2, containers, &requester, none);
+  suite.expect(step.owner == &a && step.from == 3 && step.to == 2 && step.count == 2, "isolated_core_defrag_moves_first_gap");
+  prodigyBeginIsolatedCoreMove(table, step);
+  suite.expect(table[2] == 2 && table[3] == 2 && table[4] == 2 && a.lcores[0] == 3,
+               "isolated_core_defrag_holds_old_and_new_cores_during_a_move");
+  prodigyFinishIsolatedCoreMove(table, step, true);
+  suite.expect(table[2] == 2 && table[3] == 2 && table[4] == 0 && a.lcores[0] == 2 && a.lcores[1] == 3,
+               "isolated_core_defrag_books_an_accepted_move");
+
+  step = prodigyNextIsolatedCoreDefragStep(table, 16, 2, containers, &requester, none);
+  suite.expect(step.owner == &b && step.from == 7 && step.to == 4 && step.count == 3, "isolated_core_defrag_moves_next_span");
+  prodigyBeginIsolatedCoreMove(table, step);
+  suite.expect(table[4] == 3 && table[5] == 3 && table[6] == 3 && table[7] == 3, "isolated_core_defrag_reserves_the_gap");
+  prodigyFinishIsolatedCoreMove(table, step, false);
+  suite.expect(table[4] == 0 && table[5] == 0 && table[6] == 0 && table[7] == 3 && b.lcores[0] == 7,
+               "isolated_core_defrag_frees_the_gap_after_a_refused_move");
+
+  // B refused: it keeps its place; packing resumes after it and C is fixed.
+  auto refused = [&](const Container *owner) { return owner == &b || owner == &c; };
+  step = prodigyNextIsolatedCoreDefragStep(table, 16, 2, containers, &requester, refused);
+  suite.expect(step.owner == &d && step.from == 14 && step.to == 13, "isolated_core_defrag_packs_past_fixed_owners");
+  table[13] = 9; // a core in use without an owner span start
+  step = prodigyNextIsolatedCoreDefragStep(table, 16, 2, containers, &requester, refused);
+  suite.expect(step.owner == nullptr, "isolated_core_defrag_never_moves_over_an_occupied_core");
 }
 
 static void testContainerProcessIdentityTracking(TestSuite& suite)
@@ -1923,6 +1983,7 @@ int main(void)
   testStatisticsSampledIntervals(suite);
   testContainerUnixSocketRecreate(suite);
   testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(suite);
+  testIsolatedCoreDefragSteps(suite);
   testContainerProcessIdentityTracking(suite);
   testSignalLiveContainerProcessRequiresOwnedProcess(suite);
   testReleaseUnpublishedContainerSocketClosesDescriptor(suite);
