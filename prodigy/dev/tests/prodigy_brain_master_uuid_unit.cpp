@@ -6567,6 +6567,10 @@ int main(void)
     bool known = true;
     const String blind = Brain::remoteBootstrapStopCommand("unit-unknown:22"_ctv, String(), known);
     suite.expect(known == false && blind.equals("systemctl stop prodigy"_ctv), "bootstrap_stop_without_an_instance_is_left_to_the_gate");
+    // Registration started the Brain's artifact I/O, whose raw wake poll
+    // stays tracked until its cancel completes. Reap it before ScopedRing
+    // shuts the ring down, as the exec path does.
+    suite.expect(quiesceBrainArtifactIOForTest(brain), "bootstrap_stop_gate_quiesces_artifact_io");
     brain.neurons.erase(&machine.neuron);
     brain.machinesByUUID.erase(machine.uuid);
     brain.machines.erase(&machine);
@@ -6638,6 +6642,7 @@ int main(void)
     {
       suite.expect(false, "brain_neuron_registration_skips_active_neuron_socket_expectations");
     }
+    suite.expect(quiesceBrainArtifactIOForTest(brain), "brain_neuron_registration_quiesces_artifact_io");
 
     brain.neurons.erase(&machine.neuron);
     brain.machinesByUUID.erase(machine.uuid);

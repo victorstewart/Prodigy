@@ -23,7 +23,13 @@
 #include <vector>
 
 #include <prodigy/dev/tests/persistence_fixture.h>
+
 #include <prodigy/dev/tests/test_selector.h>
+
+// Ring deadlines in this unit are hang guards, not latency budgets. Each test
+// asserts its property (durable, complete, ordered, read back whole) once the
+// Ring exits; on a loaded shared host one synced write can take seconds.
+static constexpr uint64_t asyncPersistenceHangGuardMs = 60'000;
 
 static ProdigyPersistentBootState bootState(const char *user)
 {
@@ -142,7 +148,7 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
       completed = true;
       Ring::exit = true;
     });
-    ring.armDeadline(1000);
+    ring.armDeadline(asyncPersistenceHangGuardMs);
     Ring::start();
     suite.expect(!ring.timedOut && admitted && completed && durable && writer.drainForExec(),
                  "async_persistence_versioned_authority_writer_completes_durable_snapshot");
@@ -470,7 +476,7 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
       const bool admitted = io->submit(0,
           [last = std::move(first)]() mutable { last.reset(); },
           [] {}, [](std::exception_ptr) { Ring::exit = true; });
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(admitted && !ring.timedOut && resumedOnRing && second && !canceled,
                    "image_turn_worker_final_release_hands_off_once_in_order_on_ring");
@@ -535,7 +541,7 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
           },
           [&](auto&&) { rejectedCallback = true; });
       const bool concurrentRejected = concurrentAdmission != ProdigyArtifactIO::Admission::admitted;
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && firstAdmitted && concurrentRejected &&
                        concurrentAdmission == ProdigyArtifactIO::Admission::jobCapacity && !rejectedCallback &&
@@ -577,7 +583,7 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
             failedCallback = !result.durable && cache.ownerClusterUUID == 0x7202;
             Ring::exit = true;
           });
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       const bool rejectedAfterFailure = !writer.submitLocalBrainMutation(
           cache,
@@ -620,7 +626,7 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
             Ring::exit = true;
           });
       const bool drainWhilePending = writer.drainForExec();
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && admitted && !drainWhilePending && callback && writer.drainForExec(),
                    "async_persistence_local_mutation_drain_observes_in_flight_request");
@@ -773,7 +779,7 @@ int main()
                      Ring::exit = true;
                    }),
                    "async_persistence_admits_real_snapshot");
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       if (complete) store.close();
       ProdigyPersistentBrainSnapshot loadedSnapshot = {};
@@ -829,7 +835,7 @@ int main()
         if (!Ring::exit) ring.armTick(2);
       };
       ring.armTick(2);
-      ring.armDeadline(1200);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && ticksWhileBlocked >= 30 && !completedBeforeRelease && completed,
                    "async_persistence_blocked_save_keeps_ring_timers_progressing_before_completion");
@@ -838,7 +844,7 @@ int main()
       {
         ring.timedOut = false;
         Ring::exit = false;
-        ring.armDeadline(300);
+        ring.armDeadline(asyncPersistenceHangGuardMs);
         Ring::start();
       }
       suite.expect(writer.drainForExec(), "async_persistence_drain_waits_until_blocked_commit_completes");
@@ -873,7 +879,7 @@ int main()
       suite.expect(admitted && writer.hasPending() &&
                        writer.submitBootState(bootState("overflow"), ProdigyArtifactIO::maximumBytes / ProdigyArtifactIO::maximumJobs, [](auto&&) {}) == false,
                    "async_persistence_fifo_reserves_bounded_queue_and_rejects_backpressure");
-      ring.armDeadline(1200);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       bool ordered = completions.size() == ProdigyArtifactIO::maximumJobs;
       for (uint64_t index = 0; ordered && index < completions.size(); ++index) ordered = completions[index] == index + 1;
@@ -920,7 +926,7 @@ int main()
       while (!workerPassedDependent && std::chrono::steady_clock::now() < workerDeadline) std::this_thread::yield();
       suite.expect(workerPassedDependent && commits == 1,
                    "async_persistence_worker_fences_dependent_before_any_ring_receipt");
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       const bool fenced = results.size() == 2 && results[0].durable == (failureMode != 0) &&
                           results[0].snapshotDurable == (failureMode != 0) && !results[0].bootStateDurable &&
@@ -966,7 +972,7 @@ int main()
                          if (continuations == 1) Ring::exit = true;
                        }),
                    "async_persistence_admits_independent_continuation_fixture");
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && continuationConsumed && continuations == 1 && firstCallbacks == 1 && secondCallbacks == 1 && secondDurable &&
                        !writer.hasPending() && writer.drainForExec(),
@@ -1000,7 +1006,7 @@ int main()
           : writer.submitBootState(bootState("failed-boot"), bootRequestBytes, [&](auto&& result) {
               completed = true; durable = result.durable; Ring::exit = true;
             });
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       const bool laterRejected = localState
           ? writer.submitBootState(bootState("after-local-failure"), bootRequestBytes, [](auto&&) {}) == false
@@ -1043,7 +1049,7 @@ int main()
                        !writer.hasPending() && writer.drainForExec(),
                    "async_persistence_artifact_capacity_rejection_is_clean_writer_backpressure");
       release = true;
-      ring.armDeadline(1200);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && completedWorkers == ProdigyArtifactIO::maximumJobs && !writerCallback,
                    "async_persistence_capacity_rejection_never_runs_or_callbacks_writer_request");
@@ -1080,7 +1086,7 @@ int main()
                      if (!snapshotAdmitted) Ring::exit = true;
                    }, [](std::exception_ptr) { Ring::exit = true; }),
                    "async_persistence_queues_artifact_publish_receipt_fixture");
-      ring.armDeadline(1000);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
       Ring::start();
       suite.expect(!ring.timedOut && artifactPublished && snapshotAdmitted && snapshotDurable && writer.drainForExec(),
                    "async_persistence_artifact_publish_completion_admits_durable_snapshot_receipt");

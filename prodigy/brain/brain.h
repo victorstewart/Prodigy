@@ -10854,9 +10854,13 @@ public:
     {
       const uint64_t generation = it->first;
       const auto& waiter = it->second;
-      const bool expired = nowMs - waiter.startedMs >= waiter.timeoutMs;
-      if (!expired && (generation > committedAuthorityGeneration ||
-                       (waiter.evidenceReady && !waiter.evidenceReady()))) { ++it; continue; }
+      // A waiter whose change committed with its evidence in hand completes
+      // committed even when the heartbeat that observes it is past the
+      // deadline: reporting it indeterminate would needlessly withdraw.
+      const bool ready = generation <= committedAuthorityGeneration &&
+                         (!waiter.evidenceReady || waiter.evidenceReady());
+      const bool expired = !ready && nowMs - waiter.startedMs >= waiter.timeoutMs;
+      if (!ready && !expired) { ++it; continue; }
       String failure;
       if (expired)
       {
@@ -25732,6 +25736,7 @@ public:
     retryDeferredPersistenceBackpressureContinuations();
     retryPendingMothershipConfiguration();
     queueMasterAuthorityRuntimeStateReplication(true);
+    resendUnacknowledgedCancellationPhases();
     // The first frontier request can reach the designated master before its
     // authority is durable, so it has no response to send. Reuse the heartbeat
     // owner to reissue that authenticated, generation-bound election request
@@ -51718,6 +51723,38 @@ public:
     const size_t required = authorityElectionRequired() ? votes.size() / 2 + 1 : votes.size();
     return size_t(std::count_if(votes.begin(), votes.end(),
         [generation](uint64_t vote) { return vote >= generation; })) >= required;
+  }
+
+  // A follower can drop a phase it had to defer (its v12 transition failed or
+  // its replay queue was full), and a phase is otherwise sent once. While the
+  // bounded wait is open, resend each phase a peer has not acknowledged; the
+  // follower's handler is idempotent and acknowledges only after persisting.
+  void resendUnacknowledgedCancellationPhases(void)
+  {
+    if (!isActiveMaster() || !boundedAuthorityEffects() || pendingCancellationPersistence.empty()) return;
+    for (BrainView *peer : brains)
+    {
+      if (!peerCanReceiveMasterAuthorityState(peer)) continue;
+      auto tracking = masterAuthorityReplicationByPeer.find(peer);
+      if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer)) continue;
+      bool queued = false;
+      for (const auto& [generation, operationID] : tracking->second.cancellationReceipts)
+      {
+        if (operationID.empty()) continue;
+        for (const auto& [id, record] : failedDeployments)
+        {
+          if (record.cancellationGeneration != generation || !record.operationID.equals(operationID) ||
+              !pendingCancellationPersistence.contains(id)) continue;
+          String bytes;
+          FailedDeploymentRecord phase = record;
+          BitseryEngine::serialize(bytes, phase);
+          Message::construct(peer->wBuffer, BrainTopic::replicateDeploymentCancellation, bytes);
+          queued = true;
+          break;
+        }
+      }
+      if (queued) Ring::queueSend(peer);
+    }
   }
 
   // Keep the local write and the matching peer phase under one deadline.
