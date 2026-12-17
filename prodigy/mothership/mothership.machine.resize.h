@@ -241,7 +241,7 @@ static inline bool mothershipValidateMachineResizeReceipt(const String& json, co
   }
   String expectedStart = {}; expectedStart.assignItoa(plan.expectedStarttime);
   const bool stateMatches = phase == MothershipMachineResizePhase::preflight ? state.equal("PREFLIGHT_OK"_ctv) : (phase == MothershipMachineResizePhase::prepare ? state.equal("PREPARED"_ctv) : state.equal("COMPLETE"_ctv));
-  if (!schema.equal("nametag.kvm-resize.v1"_ctv) || !stateMatches || !operationID.equals(plan.operationID) || !nativeID.equals(plan.hypervisorNativeID) || !unit.equals(plan.unit) || !configPath.equals(plan.configPath) || requestedCPUs != plan.targetCPUs || requestedMemory != plan.targetMemoryMiB || beforePID != plan.expectedPID || !beforeStart.equals(expectedStart) || !beforeConfig.equals(plan.configSHA256)) { failure.assign("machine resize provider receipt differs from plan"); return false; }
+  if (!schema.equal("prodigy.kvm-resize.v1"_ctv) || !stateMatches || !operationID.equals(plan.operationID) || !nativeID.equals(plan.hypervisorNativeID) || !unit.equals(plan.unit) || !configPath.equals(plan.configPath) || requestedCPUs != plan.targetCPUs || requestedMemory != plan.targetMemoryMiB || beforePID != plan.expectedPID || !beforeStart.equals(expectedStart) || !beforeConfig.equals(plan.configSHA256)) { failure.assign("machine resize provider receipt differs from plan"); return false; }
   if (phase == MothershipMachineResizePhase::resize && (afterPID == 0 || afterStart.size() == 0 || !mothershipMachineResizeHexDigest(afterConfig) || afterConfig.equals(beforeConfig) || (afterPID == beforePID && afterStart.equals(beforeStart)))) { failure.assign("machine resize provider receipt lacks new runtime identity"); return false; }
   failure.clear(); return true;
 }

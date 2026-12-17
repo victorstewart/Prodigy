@@ -134,10 +134,6 @@ struct CredentialDelta {
   std::string reason;
 };
 
-struct TlsResumptionApplyAck {
-  std::vector<TlsResumptionApplyResult> results;
-};
-
 struct CredentialApplyAck {
   std::vector<TlsIdentityApplyResult> tlsResults;
   std::vector<TlsResumptionApplyResult> resumptionResults;
@@ -413,7 +409,7 @@ enum class ContainerTopic : std::uint16_t {
   statefulStoreSeedAuthority = 23,
   reserved24 = 24,
   reserved25 = 25,
-  statefulStoreSourceBaseline = 26,
+  reserved26 = 26,
   statefulStoreSourceCut = 27,
   statefulStoreProofRecovery = 28,
   reserved29 = 29,
@@ -422,6 +418,14 @@ enum class ContainerTopic : std::uint16_t {
   // Neuron -> container only: this member's status for one of its
   // single-holder advertisements.
   singleHolder = 38,
+  // Neuron -> container only: the member's shard group and the deployment's
+  // current shard-group count, sent when the count grows. No reply; the SDK
+  // accepts it and ignores the body.
+  statefulShardGroups = 39,
+  // 40 is container -> Neuron recovery progress, which no SDK sends yet.
+  // One encoded conditional handoff, relayed to a member of a group with
+  // conditional routing. The SDK accepts it and ignores the body.
+  conditionalHandoff = 41,
 };
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
@@ -618,7 +622,8 @@ static inline bool validMessageFrameSize(std::uint32_t frameSize)
 constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
 constexpr static std::array<std::uint8_t, 8> credentialBundleMagic = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialDeltaMagic = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
-constexpr static std::array<std::uint8_t, 8> tlsResumptionApplyAckMagic = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
+// The one container credential acknowledgement (TLS identity results, then
+// resumption results; either may be empty).
 constexpr static std::array<std::uint8_t, 8> credentialApplyAckMagic = {'P', 'R', 'D', 'C', 'A', 'C', '0', '1'};
 
 // The pairing body (topics 4 and 5): version u8 (1), activate u8 (0/1),
@@ -1150,16 +1155,6 @@ static inline bool decodeTlsResumptionApplyResults(Reader& reader, std::vector<T
   return true;
 }
 
-static inline bool appendTlsResumptionApplyAckFields(Bytes& output, const TlsResumptionApplyAck& result)
-{
-  return appendTlsResumptionApplyResults(output, result.results);
-}
-
-static inline bool decodeTlsResumptionApplyAckFields(Reader& reader, TlsResumptionApplyAck& result)
-{
-  return decodeTlsResumptionApplyResults(reader, result.results);
-}
-
 static inline bool appendTlsIdentityApplyResults(Bytes& output, const std::vector<TlsIdentityApplyResult>& results)
 {
   if (results.size() > std::numeric_limits<std::uint32_t>::max())
@@ -1417,7 +1412,9 @@ static inline bool validTopic(std::uint16_t rawTopic)
 {
   return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff);
 }
 } // namespace Detail
 
@@ -1913,26 +1910,6 @@ inline Result decodeResizeAdoptionDeclarationPayload(const Bytes& payload, Resiz
   return decodeResizeAdoptionDeclarationPayload(payload.data(), payload.size(), declaration);
 }
 
-inline Result decodeTlsResumptionApplyAckPayload(const std::uint8_t *payload, std::size_t payloadSize, TlsResumptionApplyAck& result)
-{
-  if (payload == nullptr && payloadSize > 0)
-  {
-    return Result::argument;
-  }
-
-  Detail::Reader reader(payload, payloadSize);
-  return Detail::consumeMagic(reader, Detail::tlsResumptionApplyAckMagic) &&
-                 Detail::decodeTlsResumptionApplyAckFields(reader, result) &&
-                 reader.done()
-             ? Result::ok
-             : Result::protocol;
-}
-
-inline Result decodeTlsResumptionApplyAckPayload(const Bytes& payload, TlsResumptionApplyAck& result)
-{
-  return decodeTlsResumptionApplyAckPayload(payload.data(), payload.size(), result);
-}
-
 inline Result decodeCredentialApplyAckPayload(const std::uint8_t *payload, std::size_t payloadSize, CredentialApplyAck& result)
 {
   if (payload == nullptr && payloadSize > 0)
@@ -2055,26 +2032,6 @@ Result buildStatisticsFrame(Bytes& output, const MetricPairs& metrics)
 inline Result buildCredentialsRefreshAckFrame(Bytes& output)
 {
   return buildMessageFrame(output, ContainerTopic::credentialsRefresh, nullptr, 0);
-}
-
-inline Result buildTlsResumptionApplyAckPayload(Bytes& output, const TlsResumptionApplyAck& result)
-{
-  output.clear();
-  output.insert(output.end(), Detail::tlsResumptionApplyAckMagic.begin(), Detail::tlsResumptionApplyAckMagic.end());
-  return Detail::appendTlsResumptionApplyAckFields(output, result) ? Result::ok : Result::argument;
-}
-
-inline Result buildCredentialsRefreshAckFrame(Bytes& output, const TlsResumptionApplyAck& result)
-{
-  Bytes payload;
-  Result payloadResult = buildTlsResumptionApplyAckPayload(payload, result);
-  if (payloadResult != Result::ok)
-  {
-    output.clear();
-    return payloadResult;
-  }
-
-  return buildMessageFrame(output, ContainerTopic::credentialsRefresh, payload);
 }
 
 inline Result buildCredentialApplyAckPayload(Bytes& output, const CredentialApplyAck& result)
@@ -2565,11 +2522,6 @@ public:
     return buildCredentialsRefreshAckFrame(output);
   }
 
-  Result acknowledgeCredentialsRefresh(Bytes& output, const TlsResumptionApplyAck& result) const
-  {
-    return buildCredentialsRefreshAckFrame(output, result);
-  }
-
   Result acknowledgeCredentialsRefresh(Bytes& output, const CredentialApplyAck& result) const
   {
     return buildCredentialsRefreshAckFrame(output, result);
@@ -2622,22 +2574,6 @@ public:
   void queueCredentialsRefreshAck(void)
   {
     queuedResponses.push_back(MessageFrame {ContainerTopic::credentialsRefresh, {}});
-  }
-
-  Result queueCredentialsRefreshAck(const TlsResumptionApplyAck& result)
-  {
-    Bytes payload;
-    Result buildResult = buildTlsResumptionApplyAckPayload(payload, result);
-    if (buildResult != Result::ok)
-    {
-      return buildResult;
-    }
-
-    queuedResponses.push_back(MessageFrame {
-        ContainerTopic::credentialsRefresh,
-        std::move(payload),
-    });
-    return Result::ok;
   }
 
   Result queueCredentialsRefreshAck(const CredentialApplyAck& result)
@@ -2705,7 +2641,8 @@ public:
       case ContainerTopic::statefulStoreSeedAuthority:
       case ContainerTopic::statefulStoreProofRecovery:
       case ContainerTopic::statefulStoreSourceCut:
-      case ContainerTopic::statefulStoreSourceBaseline:
+      case ContainerTopic::statefulShardGroups:
+      case ContainerTopic::conditionalHandoff:
         {
           return Result::ok;
         }
@@ -2894,6 +2831,7 @@ public:
       case ContainerTopic::reserved21:
       case ContainerTopic::reserved24:
       case ContainerTopic::reserved25:
+      case ContainerTopic::reserved26:
       case ContainerTopic::reserved29:
         {
           return Result::protocol;

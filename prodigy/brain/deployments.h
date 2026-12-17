@@ -4831,8 +4831,7 @@ public:
     }
     // neverShard is itself the immutable one-group declaration.  It is not a
     // missing topology and does not use horizontal scalers to decide its
-    // cardinality; preserve it for fixed all-master databases such as Pulse
-    // and Radar.  Global writers take their separate membership path above.
+    // cardinality; preserve it for fixed all-master databases.  Global writers take their separate membership path above.
     if (plan.stateful.neverShard)
     {
       return 1;
@@ -14125,7 +14124,7 @@ public:
       destructContainer(container);
       containerDestroyed(container, failedBeforeDeployHealthy);
 
-      // Radar and Pulse are fixed three-replica all-master graphs. If a
+      // Fixed (neverShard) all-master graphs keep a constant replica count. If a
       // retained runtime cannot be restarted, retire that exact slot and let
       // ordinary placement construct a fresh same-deployment replica. Its
       // construction strategy is seeding, so it cannot advertise healthy

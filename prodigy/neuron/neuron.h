@@ -7442,9 +7442,9 @@ public:
         }
       case ContainerTopic::credentialsRefresh:
         {
-          TlsResumptionApplyAck result;
+          CredentialApplyAck result;
           const bool hasTypedAck = args < terminal &&
-                                   ProdigyWire::deserializeTlsResumptionApplyAckFramePayload(args, uint64_t(terminal - args), result);
+                                   ProdigyWire::deserializeCredentialApplyAckFramePayload(args, uint64_t(terminal - args), result);
           if (args < terminal && hasTypedAck == false)
           {
             break;
@@ -7455,7 +7455,7 @@ public:
           {
             // The local master owns this receipt. Keep the one-shot container
             // ACK independent from the replaceable loopback control stream.
-            thisBrain->noteLocalContainerTlsResumptionApplyAck(container->plan.uuid, result);
+            thisBrain->noteLocalContainerCredentialApplyAck(container->plan.uuid, result);
             break;
           }
 
@@ -7523,21 +7523,6 @@ public:
               !statefulStoreProofControlCurrent(stream, receipt.usesLocalSeedPairing())) break;
           Message::construct(stream->wBuffer, NeuronTopic::statefulStoreReceipt, encoded);
           Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::statefulStoreSourceBaseline:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {}; NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, envelope) ||
-              !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-              envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::receipt ||
-              envelope.receipt.localContainerUUID != container->plan.uuid ||
-              envelope.receipt.probeDeploymentID != container->plan.config.deploymentID() ||
-              envelope.receipt.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              container->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) break;
-          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreSourceBaseline, encoded);
-          if (streamIsActive(stream)) Ring::queueSend(stream);
           break;
         }
       default:
@@ -9842,22 +9827,6 @@ public:
               !prodigyTransportCredentialBootstrapValid(projection, false))
           { if (brain) queueCloseIfActive(brain); break; }
           receiveTransportCredentialPeerProjection(nonce, projection);
-          break;
-        }
-      case NeuronTopic::statefulStoreSourceBaseline:
-        {
-          uint128_t containerUUID = 0; String encoded = {};
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID); Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {}; auto live = containers.find(containerUUID);
-          if (args != terminal || live == containers.end() || live->second == nullptr || live->second->pendingDestroy ||
-              !live->second->plan.runtimeReady || !BitseryEngine::deserializeSafe(encoded, envelope) ||
-              !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-              (envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::execute && envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::query) ||
-              envelope.command.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              envelope.command.probeDeploymentID != live->second->plan.config.deploymentID() ||
-              live->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) { if (brain) queueCloseIfActive(brain); break; }
-          Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreSourceBaseline, encoded);
-          if (streamIsActive(live->second)) Ring::queueSend(live->second);
           break;
         }
       case NeuronTopic::statefulShardGroups:

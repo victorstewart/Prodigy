@@ -62,7 +62,6 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/ingress.validation.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
-#include <prodigy/mothership/mothership.nametag.qualification.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -1703,6 +1702,14 @@ public:
   ~Brain()
   {
     stopArtifactIO();
+    // The cleaner's packet lives in this Brain. Detach it so neither its
+    // expiry nor its cancellation reaches a destroyed Brain on a Ring that
+    // outlives it.
+    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
+    {
+      Ring::abandonTimeout(&failedDeploymentCleaner);
+      failedDeploymentCleanerArmed = false;
+    }
   }
 
 
@@ -1729,15 +1736,6 @@ public:
     uint32_t qualificationCrashCount = 0;
   };
   Vector<StatefulStoreSeedAuthorityCache> statefulStoreSeedAuthorityCaches = {};
-
-  class StatefulStoreSourceBaselineReceiptCache {
-  public:
-    ProdigyStatefulStoreSourceBaselineCommand command = {};
-    ProdigyStatefulStoreSourceBaselineReceipt receipt = {};
-    uint128_t neuronMachineUUID = 0;
-    uint64_t neuronIOGeneration = 0, authorityEpoch = 0;
-  };
-  Vector<StatefulStoreSourceBaselineReceiptCache> statefulStoreSourceBaselineReceiptCaches = {};
 
   // A provisioned AEGIS node never falls back to TLS or plaintext because its
   // current authority/ledger is unavailable, stale, or has revoked a peer.
@@ -3163,10 +3161,7 @@ public:
   {
     for (uint32_t candidate = nextReservableApplicationID; candidate <= UINT16_MAX; candidate += 1)
     {
-      // The source probe has a deployment ID but no public mesh name.
-      // Leave that number available for an explicit reservation.
-      if (candidate == 0 ||
-          (MeshRegistry::sourceBaselineProbeDeclared && candidate == MeshRegistry::sourceBaselineProbeID))
+      if (candidate == 0)
       {
         continue;
       }
@@ -17845,7 +17840,7 @@ public:
            (!boundedAuthorityEffects() || !pendingReservedApplicationIDs.contains(applicationID));
   }
 
-  // Every application, Nametag's included, takes the same generic admission:
+  // Every application takes the same generic admission:
   // its deployment plan is the source of truth for its own shape, and it
   // advertises only its own application's roles.
   bool validateDeploymentApplicationIdentity(const DeploymentPlan& plan, String& failure) const
@@ -31929,15 +31924,32 @@ public:
     }
   }
 
-  void noteLocalContainerTlsResumptionApplyAck(uint128_t containerUUID, const TlsResumptionApplyAck& ack) override
+  // One container credential acknowledgement, from the local Neuron or a
+  // remote one: TLS identity results, then resumption results. An ack with
+  // only resumption results settles the pending bundle by those results.
+  void applyContainerCredentialApplyAck(uint128_t containerUUID, CredentialApplyAck ack)
+  {
+    TlsResumptionApplyAck resumptionAck = {};
+    resumptionAck.results = std::move(ack.resumptionResults);
+    if (ack.tlsResults.empty() && resumptionAck.results.empty() == false)
+    {
+      (void)noteContainerTlsResumptionApplyAck(containerUUID, resumptionAck);
+    }
+    else
+    {
+      (void)noteContainerCredentialApplyAck(containerUUID, ack);
+    }
+    recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
+  }
+
+  void noteLocalContainerCredentialApplyAck(uint128_t containerUUID, const CredentialApplyAck& ack) override
   {
     if (weAreMaster == false)
     {
       return;
     }
 
-    (void)noteContainerTlsResumptionApplyAck(containerUUID, ack);
-    recordTlsResumptionApplyAckAndAdvance(containerUUID, ack);
+    applyContainerCredentialApplyAck(containerUUID, ack);
   }
 
   void noteLocalContainerRuntimeReady(uint128_t containerUUID) override
@@ -42677,82 +42689,6 @@ public:
     next.neuronIOGeneration = neuron->ioGeneration; next.authorityEpoch = masterAuthorityEpoch;
     if (found == statefulStoreReceiptCaches.end()) statefulStoreReceiptCaches.push_back(std::move(next));
     else *found = std::move(next);
-  }
-
-  void receiveStatefulStoreSourceBaselineReceipt(NeuronView *neuron, const ProdigyStatefulStoreSourceBaselineEnvelope& envelope)
-  {
-    const auto& command = envelope.command;
-    const auto& receipt = envelope.receipt;
-    if (!weAreMaster || masterAuthorityEpoch == 0 || !neuron || !neuron->machine ||
-        !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-        envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::receipt ||
-        receipt.ewrClusterUUID != brainConfig.clusterUUID) return;
-    const auto container = containers.find(receipt.localContainerUUID);
-    const auto deployment = deployments.find(receipt.probeDeploymentID);
-    if (container == containers.end() || !container->second || !container->second->runtimeReady ||
-        container->second->machine != neuron->machine || container->second->deploymentID != receipt.probeDeploymentID ||
-        container->second->applicationID != MeshRegistry::sourceBaselineProbeID || deployment == deployments.end() || !deployment->second ||
-        deployment->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) return;
-    auto found = std::find_if(statefulStoreSourceBaselineReceiptCaches.begin(), statefulStoreSourceBaselineReceiptCaches.end(),
-        [&](const auto& value) { return value.receipt.operationUUID == receipt.operationUUID; });
-    if (found != statefulStoreSourceBaselineReceiptCaches.end() &&
-        !prodigyStatefulStoreSourceBaselineCommandSameOperation(found->command, command)) return;
-    if (found != statefulStoreSourceBaselineReceiptCaches.end() && receipt.observedAtMilliseconds < found->receipt.observedAtMilliseconds) return;
-    StatefulStoreSourceBaselineReceiptCache next = {};
-    next.command = command; next.receipt = receipt; next.neuronMachineUUID = neuron->machine->uuid;
-    next.neuronIOGeneration = neuron->ioGeneration; next.authorityEpoch = masterAuthorityEpoch;
-    if (found == statefulStoreSourceBaselineReceiptCaches.end()) statefulStoreSourceBaselineReceiptCaches.push_back(std::move(next));
-    else *found = std::move(next);
-  }
-
-  bool mothershipStatefulStoreSourceBaselineResponse(const MothershipStatefulStoreSourceBaselineExchange& request,
-                                                     MothershipStatefulStoreSourceBaselineExchange& response)
-  {
-    response = {};
-    if (!weAreMaster || masterAuthorityEpoch == 0 || !mothershipStatefulStoreSourceBaselineExchangeRequestValid(request) ||
-        request.command.ewrClusterUUID != brainConfig.clusterUUID) return false;
-    if (request.command.action == ProdigyStatefulStoreSourceBaselineAction::execute &&
-        request.command.protocolVersion != request.command.singleShardVersion) return false;
-    response.command = request.command;
-    const auto deployment = deployments.find(request.command.probeDeploymentID);
-    if (deployment == deployments.end() || !deployment->second || deployment->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) return false;
-    ContainerView *target = nullptr;
-    for (const auto& [uuid, container] : containers) {
-      (void)uuid;
-      if (!container || !container->runtimeReady || container->applicationID != MeshRegistry::sourceBaselineProbeID ||
-          container->deploymentID != request.command.probeDeploymentID) continue;
-      if (target != nullptr) return false;
-      target = container;
-    }
-    if (!target || !target->machine || !neuronControlStreamActive(target->machine)) return false;
-    auto forward = [&]() {
-      ProdigyStatefulStoreSourceBaselineEnvelope envelope = {};
-      envelope.direction = request.command.action == ProdigyStatefulStoreSourceBaselineAction::execute ?
-          ProdigyStatefulStoreSourceBaselineDirection::execute : ProdigyStatefulStoreSourceBaselineDirection::query;
-      envelope.command = request.command;
-      String encoded = {}; if (!prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) || !BitseryEngine::serialize(encoded, envelope)) return false;
-      Message::construct(target->machine->neuron.wBuffer, NeuronTopic::statefulStoreSourceBaseline, target->uuid, encoded);
-      Ring::queueSend(&target->machine->neuron); response.success = true; return true;
-    };
-    if (request.command.action == ProdigyStatefulStoreSourceBaselineAction::execute) return forward();
-    const auto found = std::find_if(statefulStoreSourceBaselineReceiptCaches.begin(), statefulStoreSourceBaselineReceiptCaches.end(),
-        [&](const auto& cached) { const auto& receipt = cached.receipt; return cached.authorityEpoch == masterAuthorityEpoch &&
-          cached.neuronMachineUUID == target->machine->uuid && cached.neuronIOGeneration == target->machine->neuron.ioGeneration &&
-          receipt.localContainerUUID == target->uuid &&
-          prodigyStatefulStoreSourceBaselineReceiptValid(receipt) &&
-          prodigyStatefulStoreSourceBaselineCommandSameOperation(cached.command, request.command); });
-    // A control reconnect can discard this Brain's ephemeral receipt while the
-    // current probe still retains the immutable result. Ask it for readback;
-    // do not re-execute the baseline or report completion until its reply.
-    if (found == statefulStoreSourceBaselineReceiptCaches.end()) return forward();
-    response.success = response.completed = true; response.receipt = found->receipt; return true;
-  }
-
-  // Existing direct callers use the original member name.
-  bool mothershipNametagSourceBaselineResponse(const MothershipStatefulStoreSourceBaselineExchange& request,
-                                               MothershipStatefulStoreSourceBaselineExchange& response)
-  {
-    return mothershipStatefulStoreSourceBaselineResponse(request, response);
   }
 
   bool recoverStatefulStoreProof(const ProdigyStatefulStoreProofRecovery& request)
@@ -55390,9 +55326,7 @@ public:
                   member.machineUUID = container->machine->uuid;
                   member.allMasters = (observedPlan->stateful.writerMode == StatefulWriterMode::allMasters);
                   // Serving role is part of the authenticated current runtime
-                  // plan, unlike native seed/watermark evidence below.  The
-                  // source-baseline admission needs this role before any
-                  // cross-site store receipt exists.
+                  // plan, unlike native seed/watermark evidence below.
                   member.clientServing = prodigyStatefulClientDeclaredForServing(runtime.plan);
                   if (requestedVersion >= 7 && member.clientServing) member.clientMeshAddress = container->meshAddress;
                   // Do not reconstruct seed/session evidence from desired
@@ -55470,17 +55404,6 @@ public:
           String serialized = {};
           BitseryEngine::serialize(serialized, report);
           Message::construct(mothership->wBuffer, MothershipTopic::pullDeploymentIdentity, serialized);
-          break;
-        }
-      case MothershipTopic::statefulStoreSourceBaseline:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          MothershipStatefulStoreSourceBaselineExchange request = {}, response = {};
-          if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, request) ||
-              !mothershipStatefulStoreSourceBaselineResponse(request, response))
-            response.failure.assign("source baseline request is invalid or cannot be served by the configured probe"_ctv);
-          String reply = {}; BitseryEngine::serialize(reply, response);
-          Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreSourceBaseline, reply);
           break;
         }
       case MothershipTopic::pullTaskReport:
@@ -59380,16 +59303,6 @@ public:
             receiveStatefulStoreReceipt(neuron, receipt);
           break;
         }
-      case NeuronTopic::statefulStoreSourceBaseline:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {};
-          if (args == message->terminal() && BitseryEngine::deserializeSafe(encoded, envelope) &&
-              prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) &&
-              envelope.direction == ProdigyStatefulStoreSourceBaselineDirection::receipt)
-            receiveStatefulStoreSourceBaselineReceipt(neuron, envelope);
-          break;
-        }
       case NeuronTopic::registration:
         {
           // bootTimeMs(8) kernel{4} osID{4} osVersionID{4} haveData(1)
@@ -60827,9 +60740,7 @@ public:
             String serializedAck = {};
             Message::extractToStringView(args, serializedAck);
             CredentialApplyAck credentialAck = {};
-            TlsResumptionApplyAck resumptionAck = {};
-            bool genericAck = ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck);
-            if (genericAck == false && ProdigyWire::deserializeTlsResumptionApplyAck(serializedAck, resumptionAck) == false)
+            if (ProdigyWire::deserializeCredentialApplyAck(serializedAck, credentialAck) == false)
             {
               basics_log("brain refreshContainerCredentialsAckInvalid uuid=%llu bytes=%llu\n",
                          (unsigned long long)containerUUID,
@@ -60838,30 +60749,16 @@ public:
               break;
             }
 
-            if (genericAck)
+            for (const TlsIdentityApplyResult& tlsResult : credentialAck.tlsResults)
             {
-              (void)noteContainerCredentialApplyAck(containerUUID, credentialAck);
-              resumptionAck.results = std::move(credentialAck.resumptionResults);
-              recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
+              basics_log("brain refreshContainerCredentialsTlsAck uuid=%llu identity=%.*s generation=%llu success=%u\n",
+                         (unsigned long long)containerUUID,
+                         int(tlsResult.identityName.size()),
+                         reinterpret_cast<const char *>(tlsResult.identityName.data()),
+                         (unsigned long long)tlsResult.generation,
+                         unsigned(tlsResult.success));
             }
-            else
-            {
-              (void)noteContainerTlsResumptionApplyAck(containerUUID, resumptionAck);
-              recordTlsResumptionApplyAckAndAdvance(containerUUID, resumptionAck);
-            }
-            if (genericAck)
-            {
-              for (const TlsIdentityApplyResult& tlsResult : credentialAck.tlsResults)
-              {
-                basics_log("brain refreshContainerCredentialsTlsAck uuid=%llu identity=%.*s generation=%llu success=%u\n",
-                           (unsigned long long)containerUUID,
-                           int(tlsResult.identityName.size()),
-                           reinterpret_cast<const char *>(tlsResult.identityName.data()),
-                           (unsigned long long)tlsResult.generation,
-                           unsigned(tlsResult.success));
-              }
-            }
-            for (const TlsResumptionApplyResult& resumptionResult : resumptionAck.results)
+            for (const TlsResumptionApplyResult& resumptionResult : credentialAck.resumptionResults)
             {
               basics_log("brain refreshContainerCredentialsAck uuid=%llu wormhole=%.*s generation=%llu success=%u\n",
                          (unsigned long long)containerUUID,
@@ -60870,7 +60767,7 @@ public:
                          (unsigned long long)resumptionResult.generation,
                          unsigned(resumptionResult.success));
             }
-
+            applyContainerCredentialApplyAck(containerUUID, std::move(credentialAck));
           }
           else
           {

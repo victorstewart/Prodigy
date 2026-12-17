@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -330,7 +331,8 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
   suite.expect(connected, "primary_handoff_predecessor_serves_real_tcp");
   if (!connected) return false;
 
-  char journalPath[] = "/tmp/prodigy-primary-balancer-handoff-XXXXXX";
+  std::string journalPathTemplate = prodigyTestScratchTemplate("prodigy-primary-balancer-handoff-XXXXXX");
+  char *journalPath = journalPathTemplate.data();
   const int created = ::mkstemp(journalPath);
   if (created < 0) return false;
   (void)::close(created);

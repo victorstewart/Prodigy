@@ -76,12 +76,25 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH = 12,
   PRODIGY_CONTAINER_TOPIC_WORMHOLES_REFRESH = 13,
   PRODIGY_CONTAINER_TOPIC_RUNTIME_READY = 14,
-  /* 15-36 are not SDK topics (30-36 are Prodigy-internal); frame parsing
-   * rejects them. */
+  /* 15-22, 24-26 and 29-36 are not SDK topics (30-36 are Prodigy-internal);
+   * frame parsing rejects them. */
+  /* Neuron -> container stateful-store authority, source cut and proof
+   * recovery. The SDK accepts them and ignores the body. */
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SEED_AUTHORITY = 23,
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SOURCE_CUT = 27,
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_PROOF_RECOVERY = 28,
   PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED = 37,
   /* Neuron -> container only: this member's status for one of its
    * single-holder advertisements. */
-  PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER = 38
+  PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER = 38,
+  /* Neuron -> container only: the member's shard group and the deployment's
+   * current shard-group count, sent when the count grows. No reply; the SDK
+   * accepts it and ignores the body. */
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_SHARD_GROUPS = 39,
+  /* 40 is container -> Neuron recovery progress, which no SDK sends yet. */
+  /* One encoded conditional handoff, relayed to a member of a group with
+   * conditional routing. The SDK accepts it and ignores the body. */
+  PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF = 41
 } prodigy_container_topic;
 
 typedef struct prodigy_neuron_hub prodigy_neuron_hub;

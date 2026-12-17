@@ -13,6 +13,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_mesh_applications.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 
 // Brain-to-Neuron pairing controls as the Brain sends them: the peer is named
@@ -138,19 +140,6 @@ static void createFreshTestRing()
 
 class TestBrain : public Brain {
 public:
-
-  // A failed deployment leaves a 90 s cleanup timer on the shared Ring.
-  // Even a cancelled timeout completes against the packet, so retire the
-  // Ring and its tracking before destroying this stack fixture.
-  ~TestBrain()
-  {
-    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
-    {
-      RingLifecycle *savedLifecycler = Ring::lifecycler;
-      createFreshTestRing();
-      Ring::lifecycler = savedLifecycler;
-    }
-  }
 
   void timeoutHandlerForTest(TimeoutPacket *packet, int result)
   {
@@ -2853,14 +2842,18 @@ static void testStackTimeoutLifetimes(TestSuite& suite)
     const auto space = Ring::submissionQueueSpaceLeft();
     {
       TestBrain brain = {};
-      brain.failedDeployments[1].failedAtMs = Time::now<TimeResolution::ms>();
+      // Long expired, so the cleaner is due in 1 ms.
+      brain.failedDeployments[1].failedAtMs = 1;
       brain.armFailedDeploymentCleaner();
       suite.expect(brain.failedDeploymentCleanerArmed && Ring::submissionQueueSpaceLeft() < space,
                    "stack_brain_queues_failed_deployment_cleaner");
     }
-    // Check the unsubmitted timer without waiting 90 s or dispatching stale memory.
-    suite.expect(Ring::getRingFD() > 0 && Ring::submissionQueueSpaceLeft() == space,
-                 "stack_brain_retires_failed_deployment_cleaner");
+    // The Ring outlives the Brain. Run it past the cleaner's deadline: the
+    // destroyed Brain's packet must neither expire nor complete into it.
+    const auto start = std::chrono::steady_clock::now();
+    suite.expect(Ring::getRingFD() > 0 &&
+                     pumpArtifactIOForTest([&]() { return std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(50); }),
+                 "stack_brain_abandons_failed_deployment_cleaner");
   }
 
   ScopedAsyncMothershipRing ring;
@@ -3384,7 +3377,8 @@ public:
 
   ScopedTempDir()
   {
-    char pattern[] = "/tmp/prodigy-neuron-XXXXXX";
+    std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-XXXXXX");
+    char *pattern = patternTemplate.data();
     if (char *created = ::mkdtemp(pattern))
     {
       path = created;
@@ -4097,7 +4091,7 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
 
   // This invalid policy makes the pre-fix path reject without artifact I/O.
   // Role prefixes are only ever the derivation from the application ID: an
-  // authored set (colliding raw values, or Truth's old seeding-3/cousins-4
+  // authored set (colliding raw values, or an old seeding-3/cousins-4
   // numbering) is rejected first, before any deployment is admitted.
   DeploymentPlan collidingRoles = {};
   seedStatefulDeployRequestPlan(collidingRoles, 62'020);
@@ -8120,6 +8114,15 @@ static Wormhole makeTlsResumptionTestWormhole(void)
   return wormhole;
 }
 
+// A container's resumption-only acknowledgement: a CredentialApplyAck that
+// carries no TLS identity results.
+static bool serializeResumptionOnlyAck(String& output, const TlsResumptionApplyAck& ack)
+{
+  CredentialApplyAck credentialAck = {};
+  credentialAck.resumptionResults = ack.results;
+  return ProdigyWire::serializeCredentialApplyAck(output, credentialAck);
+}
+
 static TlsResumptionApplyAck makeTlsResumptionAck(const String& wormholeName, uint64_t generation)
 {
   TlsResumptionApplyAck ack = {};
@@ -8412,7 +8415,7 @@ static void testCredentialBundleBuildAndApply(TestSuite& suite)
   suite.expect(noPolicyContainerPlan.hasCredentialBundle == false, "apply_credentials_clears_bundle_without_policy");
   suite.expect(noPolicyContainerPlan.credentialBundle.apiCredentials.size() == 0, "apply_credentials_empty_without_policy");
 
-  // Keep this credential-free application separate from app 6's API generation.
+  // Keep this credential-free application separate from the API application's generation.
   DeploymentPlan resumptionPlan = makeDeploymentPlan(16, 909);
   resumptionPlan.wormholes.push_back(makeTlsResumptionTestWormhole());
 
@@ -9411,7 +9414,7 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 
 // Topic values that carried the retired multi-cluster protocols (cluster
 // pairs, COUSIN sessions/routes/permissions, MASQUE gateways, private BGP
-// secrets, cross-cluster path faults, app6 Truth receipts and global
+// secrets, cross-cluster path faults, single-writer mesh receipts and global
 // single-writer control). Every ingress boundary must reject them, empty or
 // with a payload.
 static void testRetiredMultiClusterTopicsRejectedAtIngress(TestSuite& suite)
@@ -9485,7 +9488,8 @@ static void testClusterReportIncludesMothershipConnectivityStatus(TestSuite& sui
 
 static void testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(TestSuite& suite)
 {
-  char scratchTemplate[] = "/tmp/prodigy-cluster-report-bundle-XXXXXX";
+  std::string scratchTemplateTemplate = prodigyTestScratchTemplate("prodigy-cluster-report-bundle-XXXXXX");
+  char *scratchTemplate = scratchTemplateTemplate.data();
   char *scratch = ::mkdtemp(scratchTemplate);
   suite.require(scratch != nullptr, "cluster_report_creates_private_bundle_fixture");
   if (scratch == nullptr)
@@ -16480,7 +16484,8 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   pending->digest = brain.updateSelfWorkerExpectedBundleSHA256;
   // The prepare completion started this renewal, so the artifact is staged
   // but unpublished: publication must continue an ArtifactIO job.
-  char stageDirectory[] = "/tmp/prodigy-admitted-renewal-XXXXXX";
+  std::string stageDirectoryTemplate = prodigyTestScratchTemplate("prodigy-admitted-renewal-XXXXXX");
+  char *stageDirectory = stageDirectoryTemplate.data();
   const bool staged = ::mkdtemp(stageDirectory) != nullptr;
   String stagedBundlePath = {};
   stagedBundlePath.assign(stageDirectory);
@@ -17715,7 +17720,8 @@ static void testCompletedLegacyControllerBootstrap(TestSuite& suite)
   sourceAuthority.hasCompletedInitialMasterElection = true;
   sourceAuthority.machineFragmentAssignments.push_back({brainUUID, brainFragment});
 
-  char scratch[] = "/tmp/prodigy-completed-controller-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-completed-controller-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (!suite.require(::mkdtemp(scratch) != nullptr, "completed_legacy_controller_has_private_fixture_store")) return;
   String path;
   path.snprintf<"{}/state"_ctv>(String(scratch));
@@ -18271,7 +18277,8 @@ static void testStagedWorkerRegistrationReplaysTargetForFreshGeneration(TestSuit
 static void testExactWorkerBundleStageRejectsMissingUpgradeContract(
     TestSuite& suite, bool requireApprovedFixture = false)
 {
-  char scratch[] = "/tmp/prodigy-worker-stage-contract-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-worker-stage-contract-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.require(created != nullptr, "worker_stage_contract_creates_scratch");
   if (created == nullptr) return;
@@ -25459,21 +25466,21 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   sameApplicationSameID.config.applicationID = 51'000;
   identityFailure.clear();
   suite.expect(brain.validateDeploymentApplicationIdentity(sameApplicationSameID, identityFailure), "deploy_identity_accepts_same_application_id_without_binary_path");
-  // Nametag plans take the same generic admission as any other application:
-  // shapes the removed Nametag gates refused are admitted as declared.
+  // Every plan takes the same generic admission: a store client and stores
+  // with any declared shape are admitted as declared.
   DeploymentPlan databaseClient = {};
-  databaseClient.config.applicationID = MeshRegistry::Nametag::applicationID;
-  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
+  databaseClient.config.applicationID = TestMesh::Frontend::applicationID;
+  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(TestMesh::ShardedB::clients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
   identityFailure.assign("stale"_ctv);
   suite.expect(brain.validateDeploymentApplicationIdentity(databaseClient, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_a_nametag_client_plan_as_declared");
+      "deploy_identity_admits_a_store_client_plan_as_declared");
 
   DeploymentPlan hot = {};
-  const uint16_t hotID = MeshRegistry::Hot::applicationID;
+  const uint16_t hotID = TestMesh::ShardedA::applicationID;
   hot.config.applicationID = hotID; hot.config.versionID = 1001; hot.config.type = ApplicationType::stateful;
   hot.isStateful = true;
-  prodigyDeriveStatefulServicePrefixes(hot.stateful, MeshRegistry::Hot::applicationID);
+  prodigyDeriveStatefulServicePrefixes(hot.stateful, TestMesh::ShardedA::applicationID);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) && identityFailure.empty(),
       "deploy_identity_admits_a_local_single_writer_hot_plan_as_declared");
   ApplicationDeployment priorHot;
@@ -25481,7 +25488,7 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   priorHot.nShardGroups = 2;
   brain.deploymentsByApp.insert_or_assign(hotID, &priorHot);
   DeploymentPlan radar = hot;
-  radar.config.applicationID = MeshRegistry::Radar::applicationID;
+  radar.config.applicationID = TestMesh::ReplicatedA::applicationID;
   radar.stateful.neverShard = false;
   VerticalScaler grow = {};
   grow.name.assign("runtime.container.memory_util_pct"_ctv);
@@ -25489,14 +25496,14 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   radar.verticalScalers.push_back(grow);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) &&
       brain.validateDeploymentApplicationIdentity(radar, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_multi_group_and_vertically_scaled_nametag_plans");
+      "deploy_identity_admits_multi_group_and_vertically_scaled_store_plans");
   brain.deploymentsByApp.erase(hotID);
 }
 
-// Every Nametag store is admitted from its own plan, and App6's `any`
+// Every store is admitted from its own plan, and a client's `any`
 // subscription to each store's client prefix holds one pairing per shard
-// group, including a group added after App6 subscribed.
-static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
+// group, including a group added after the client subscribed.
+static void testStorePlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
   BrainBase *savedBrain = thisBrain; thisBrain = &brain;
@@ -25516,13 +25523,13 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     (void)prefix;
     return plan;
   };
-  constexpr uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
-      MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
-  auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 208);
-  app6.config.type = ApplicationType::stateless; app6.hasApiCredentialPolicy = false;
+  constexpr uint64_t prefixes[] = {TestMesh::ShardedA::clients, TestMesh::ShardedB::clients,
+      TestMesh::ReplicatedA::clients, TestMesh::ReplicatedB::clients, TestMesh::SingleWriter::clients};
+  auto client = makeDeploymentPlan(TestMesh::Frontend::applicationID, 208);
+  client.config.type = ApplicationType::stateless; client.hasApiCredentialPolicy = false;
   for (uint64_t prefix : prefixes)
-    app6.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
-  brain.deploymentPlans.insert_or_assign(app6.config.deploymentID(), app6);
+    client.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  brain.deploymentPlans.insert_or_assign(client.config.deploymentID(), client);
   String failure;
 
   for (const uint64_t prefix : prefixes) {
@@ -25536,12 +25543,12 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 
     failure.assign("stale"_ctv);
     DeploymentPlan successor = store.plan; ++successor.config.versionID;
-    suite.expect(brain.validateDeploymentApplicationIdentity(app6, failure) &&
+    suite.expect(brain.validateDeploymentApplicationIdentity(client, failure) &&
         brain.validateDeploymentApplicationIdentity(successor, failure) && failure.empty(),
-        "nametag_generic_admission_accepts_app6_and_a_two_group_store_successor");
+        "generic_admission_accepts_a_client_and_a_two_group_store_successor");
 
     ContainerView subscriber = {}, group0 = {}, group1 = {}, group2 = {};
-    subscriber.applicationID = app6.config.applicationID; subscriber.deploymentID = app6.config.deploymentID();
+    subscriber.applicationID = client.config.applicationID; subscriber.deploymentID = client.config.deploymentID();
     subscriber.uuid = 0x8601; subscriber.meshAddress = 0x8602; subscriber.suppressStartupPairingNotifications = true;
     subscriber.state = ContainerState::healthy; subscriber.runtimeReady = true;
     subscriber.subscriptions.insert_or_assign(prefix,
@@ -25562,9 +25569,9 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     for (uint32_t group = 0; group < 2; ++group)
       mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, uint16_t(group)), owners[group], uint16_t(300 + group), true);
     mesh.subscribe(prefix, &subscriber, SubscriptionNature::any, true);
-    // A whole group added after App6 subscribed gets its own pairing.
+    // A whole group added after the client subscribed gets its own pairing.
     mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, 2), owners[2], uint16_t(302), true);
-    ContainerPlan launched = subscriber.generatePlan(app6);
+    ContainerPlan launched = subscriber.generatePlan(client);
     bool everyGroupRouted = true;
     for (uint32_t group = 0; group < 3; ++group) {
       const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, uint16_t(group));
@@ -25578,7 +25585,7 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
           subscriber.subscribedTo.countEntriesFor(service) == 1;
     }
     suite.expect(everyGroupRouted && launched.subscriptionPairings.size() == 3,
-        "app6_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
+        "client_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
     mesh.stopSubscription(prefix, &subscriber, SubscriptionNature::any, false);
     for (uint32_t group = 0; group < 3; ++group) {
       mesh.stopAllAdvertisments(owners[group]);
@@ -25611,13 +25618,13 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   uint16_t reservedApplicationID = 0;
   suite.expect(brain.resolveReservedApplicationID("DNS"_ctv, reservedApplicationID), "reservation_initializer_restores_dns_application");
   suite.expect(reservedApplicationID == MeshRegistry::DNS::applicationID, "reservation_initializer_restores_dns_application_id");
-  suite.expect(brain.resolveReservedApplicationID("Hot"_ctv, reservedApplicationID), "reservation_initializer_restores_hot_application");
-  suite.expect(reservedApplicationID == MeshRegistry::Hot::applicationID, "reservation_initializer_restores_hot_application_id");
+  // Prodigy seeds no application name beyond DNS; every other name comes
+  // from an explicit reservation.
+  suite.expect(brain.resolveReservedApplicationID("ShardedA"_ctv, reservedApplicationID) == false &&
+      brain.reservedApplicationIDsByName.size() == 1, "reservation_initializer_seeds_only_dns");
   suite.expect(brain.resolveReservedApplicationID("EphemeralApp"_ctv, reservedApplicationID) == false, "reservation_initializer_clears_ephemeral_application");
-  // The optional source probe reserves an ID without publishing a mesh name.
-  constexpr uint16_t first = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == 11 ? 12 : 11;
-  constexpr uint16_t second = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == first + 1 ?
-      first + 2 : first + 1;
+  constexpr uint16_t first = MeshRegistry::DNS::applicationID + 1;
+  constexpr uint16_t second = first + 1;
   suite.expect(brain.takeNextReservableApplicationID() == first, "reservation_initializer_next_application_id_starts_after_builtin_max");
   suite.expect(brain.takeNextReservableApplicationID() == second, "reservation_initializer_next_application_id_advances");
 
@@ -25634,14 +25641,6 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   suite.expect(restoredDNSResolver.kind == ApplicationServiceIdentity::Kind::stateless, "reservation_initializer_restores_dns_resolver_kind");
   suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::DNS::applicationID) == 2, "reservation_initializer_next_dns_slot_starts_after_resolver");
 
-  ApplicationServiceIdentity restoredHotClients = {};
-  suite.expect(
-      brain.resolveReservedApplicationService(MeshRegistry::Hot::applicationID, "clients"_ctv, restoredHotClients),
-      "reservation_initializer_restores_hot_clients_service");
-  suite.expect(restoredHotClients.serviceSlot == 1, "reservation_initializer_restores_hot_clients_slot");
-  suite.expect(restoredHotClients.kind == ApplicationServiceIdentity::Kind::stateful, "reservation_initializer_restores_hot_clients_kind");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Hot::applicationID) == 6, "reservation_initializer_next_hot_slot_starts_after_builtin_range");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Telnyx::applicationID) == 2, "reservation_initializer_next_telnyx_slot_starts_after_builtin_client");
   suite.expect(brain.takeNextReservableServiceSlot(61'000) == 1, "reservation_initializer_fresh_application_service_slot_starts_at_one");
 }
 
@@ -25980,7 +25979,8 @@ static void testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(Te
 // hardware profile, then refreshed hours later and never sooner.
 static void testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(TestSuite& suite)
 {
-  char pattern[] = "/tmp/prodigy-neuron-inetbench-XXXXXX";
+  std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-inetbench-XXXXXX");
+  char *pattern = patternTemplate.data();
   suite.expect(::mkdtemp(pattern) != nullptr, "neuron_internet_benchmark_tempdir");
   String directory = {};
   directory.assign(pattern);
@@ -28846,7 +28846,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
 
       String ackPayload = {};
       suite.expect(
-          ProdigyWire::serializeTlsResumptionApplyAck(ackPayload, ack),
+          serializeResumptionOnlyAck(ackPayload, ack),
           "neuron_recv_credential_typed_ack_serializes_result");
 
       String inbound = {};
@@ -29716,135 +29716,6 @@ static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
       !neuron.credentialedPreparationMatchesForTest(owner + 1, owner + 1),
       "hot_preparation_rejects_owner_enrollment_disagreement");
 }
-static void testNeuronSourceBaselineRelayRequiresApp11(TestSuite& suite)
-{
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  ProdigyNametagSourceBaselineEnvelope envelope = {};
-  auto& command = envelope.command;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = 0x5300;
-  command.probeDeploymentID = (uint64_t(11) << 48) | 0x5302;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-
-  for (uint16_t appID : {uint16_t(11), uint16_t(MeshRegistry::Nametag::applicationID)})
-  {
-    TestNeuron neuron = {};
-    neuron.seedBrainStreamForTest(false);
-    neuron.setControlClusterUUIDForTest(uint128_t(0x5300));
-    Container container = {};
-    container.plan.uuid = 0x5301; container.plan.runtimeReady = true;
-    container.plan.config.applicationID = appID; container.plan.config.versionID = 0x5302;
-    neuron.registerContainerForTest(&container);
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::execute;
-    envelope.receipt = {};
-    String encoded = {}, frame = {};
-    BitseryEngine::serialize(encoded, envelope);
-    Message *executeFrame = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline,
-                                               container.plan.uuid, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal()),
-                 "neuron_source_baseline_execute_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal() - 1),
-                 "neuron_source_baseline_execute_frame_truncated");
-    neuron.dispatchBrainMessageForTest(executeFrame);
-    suite.expect((container.wBuffer.size() != 0) == (appID == 11),
-                 "neuron_source_baseline_execute_only_app11");
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::receipt;
-    auto& receipt = envelope.receipt;
-    receipt.operationUUID = command.operationUUID; receipt.ewrClusterUUID = command.ewrClusterUUID;
-    receipt.localContainerUUID = container.plan.uuid; receipt.probeDeploymentID = command.probeDeploymentID;
-    receipt.fixtureManifestSHA256 = digest; receipt.canonicalReadbackDigest = digest;
-    receipt.deadlineAtMilliseconds = 100; receipt.observedAtMilliseconds = 99;
-    for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-      for (uint32_t group = 0; group < 3; ++group) receipt.storeDigests.push_back({id, group, digest});
-    for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-      receipt.storeDigests.push_back({id, 0, digest});
-    encoded.clear(); frame.clear(); BitseryEngine::serialize(encoded, envelope);
-    Message *brainReceipt = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal()),
-                 "brain_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal() - 1),
-                 "brain_source_baseline_receipt_frame_truncated");
-    frame.clear();
-    Message *containerReceipt = buildContainerMessage(frame, ContainerTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal()),
-                 "neuron_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal() - 1),
-                 "neuron_source_baseline_receipt_frame_truncated");
-    const uint64_t before = neuron.brainOutboundForTest().size();
-    neuron.containerHandler(&container, containerReceipt);
-    suite.expect((neuron.brainOutboundForTest().size() > before) == (appID == 11),
-                 "neuron_source_baseline_receipt_only_app11");
-  }
-}
-
-static void testBrainSourceBaselineQueryRecoversReceipt(TestSuite& suite)
-{
-  ScopedRing ring = {};
-  TestBrain brain = {}; brain.weAreMaster = true; brain.masterAuthorityEpoch = 1;
-  brain.brainConfig.clusterUUID = 0x5300;
-  Machine machine = {}; machine.uuid = 0x5309; machine.neuron.machine = &machine;
-  machine.neuron.connected = true; machine.neuron.isFixedFile = true; machine.neuron.fslot = 19;
-  machine.neuron.ioGeneration = 3; brain.machines.insert(&machine);
-  ApplicationDeployment deployment = {}; deployment.plan = makeDeploymentPlan(11, 0x5302);
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  ContainerView container = {}; container.uuid = 0x5301; container.applicationID = 11;
-  container.deploymentID = deployment.plan.config.deploymentID(); container.machine = &machine;
-  container.runtimeReady = true; brain.containers.insert_or_assign(container.uuid, &container);
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  MothershipNametagSourceBaselineExchange request = {}, response = {};
-  auto& command = request.command;
-  command.action = ProdigyNametagSourceBaselineAction::query;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = brain.brainConfig.clusterUUID;
-  command.probeDeploymentID = container.deploymentID;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-  auto legacyExecute = request;
-  legacyExecute.command.action = ProdigyNametagSourceBaselineAction::execute;
-  suite.expect(!brain.mothershipNametagSourceBaselineResponse(legacyExecute, response),
-      "brain_source_baseline_legacy_protocol_cannot_start_a_fresh_execution");
-  bool accepted = brain.mothershipNametagSourceBaselineResponse(request, response);
-  bool queryForwarded = false;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
-    if (NeuronTopic(message->topic) != NeuronTopic::nametagSourceBaseline) return;
-    uint8_t *args = message->args; uint128_t uuid = 0; String encoded;
-    Message::extractArg<ArgumentNature::fixed>(args, uuid); Message::extractToStringView(args, encoded);
-    ProdigyNametagSourceBaselineEnvelope envelope;
-    queryForwarded = args == message->terminal() && uuid == container.uuid &&
-        BitseryEngine::deserializeSafe(encoded, envelope) &&
-        envelope.direction == ProdigyNametagSourceBaselineDirection::query &&
-        prodigyNametagSourceBaselineCommandSameOperation(envelope.command, command);
-  });
-  suite.expect(accepted && response.success && !response.completed && queryForwarded,
-               "brain_source_baseline_cache_loss_forwards_query_without_completion");
-  ProdigyNametagSourceBaselineEnvelope receipt = {}; receipt.direction = ProdigyNametagSourceBaselineDirection::receipt;
-  receipt.command = command; receipt.receipt.operationUUID = command.operationUUID;
-  receipt.receipt.ewrClusterUUID = command.ewrClusterUUID; receipt.receipt.localContainerUUID = container.uuid;
-  receipt.receipt.probeDeploymentID = command.probeDeploymentID; receipt.receipt.fixtureManifestSHA256 = digest;
-  receipt.receipt.canonicalReadbackDigest = digest; receipt.receipt.deadlineAtMilliseconds = 100;
-  receipt.receipt.observedAtMilliseconds = 99;
-  for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-    for (uint32_t group = 0; group < 3; ++group) receipt.receipt.storeDigests.push_back({id, group, digest});
-  for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-    receipt.receipt.storeDigests.push_back({id, 0, digest});
-  String encoded, frame; BitseryEngine::serialize(encoded, receipt);
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
-  response = {};
-  suite.expect(brain.mothershipNametagSourceBaselineResponse(request, response) && response.completed &&
-               mothershipNametagSourceBaselineExchangeResponseValid(request, response),
-               "brain_source_baseline_query_completes_only_after_authenticated_receipt");
-  brain.containers.erase(container.uuid); brain.deployments.erase(container.deploymentID); brain.machines.erase(&machine);
-}
-
 static void testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -30412,7 +30283,7 @@ static void testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutB
 
   TlsResumptionApplyAck ack = makeTlsResumptionAck(plan.wormholes[0].name, generation);
   String serializedAck = {};
-  suite.require(ProdigyWire::serializeTlsResumptionApplyAck(serializedAck, ack),
+  suite.require(serializeResumptionOnlyAck(serializedAck, ack),
                 "neuron_local_resumption_ack_serializes_typed_receipt");
   String frame = {};
   suite.require(ProdigyWire::constructPackedFrame(frame, ContainerTopic::credentialsRefresh, serializedAck),
@@ -30681,7 +30552,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
     String root = {};
     ScopedArtifactStore()
     {
-      char pattern[] = "/tmp/prodigy-neuron-artifact-XXXXXX";
+      std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-artifact-XXXXXX");
+      char *pattern = patternTemplate.data();
       if (char *created = ::mkdtemp(pattern)) root.assign(created);
     }
     ~ScopedArtifactStore()
@@ -30742,7 +30614,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
 
 static void testContainerStoreEvictsExternallyRemovedCachedImage(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-container-store-cache-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-container-store-cache-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *scratchPath = ::mkdtemp(scratch);
   suite.expect(scratchPath != nullptr, "container_store_stale_cache_create_root");
   if (scratchPath == nullptr)
@@ -31327,7 +31200,8 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
     return;
   }
   const int pidfd = int(syscall(SYS_pidfd_open, rogue, 0));
-  char cgroupRoot[] = "/tmp/prodigy-drain-cgroup.XXXXXX";
+  std::string cgroupRootTemplate = prodigyTestScratchTemplate("prodigy-drain-cgroup.XXXXXX");
+  char *cgroupRoot = cgroupRootTemplate.data();
   const bool cgroupCreated = mkdtemp(cgroupRoot) != nullptr;
   const int cgroupFD = cgroupCreated ? open(cgroupRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
   suite.expect(pidfd >= 0 && cgroupFD >= 0, "neuron_drain_rogue_fixture_opens_pidfd_and_cgroup");
@@ -31609,7 +31483,8 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
       getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0;
   const uint16_t port = bound ? ntohs(address.sin_port) : 0;
   const int pidfd = child > 0 ? int(syscall(SYS_pidfd_open, child, 0)) : -1;
-  char recordRootTemplate[] = "/tmp/prodigy-ingress-admission.XXXXXX";
+  std::string recordRootTemplateTemplate = prodigyTestScratchTemplate("prodigy-ingress-admission.XXXXXX");
+  char *recordRootTemplate = recordRootTemplateTemplate.data();
   const char *recordRoot = mkdtemp(recordRootTemplate);
   suite.expect(child > 0 && port && pidfd >= 0 && recordRoot != nullptr, "local_ingress_admission_fixture_ready");
   String recordPath = {};
@@ -38341,7 +38216,7 @@ static VerticalScaler statefulCpuGrowthScaler(void)
 
 static VerticalScaler statefulMemoryResizeScaler(void)
 {
-  // Radar's and Pulse's checked-in memory scaler.
+  // A fixed all-master store's memory scaler.
   VerticalScaler resize = {};
   resize.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
   resize.percentile = 90.0;
@@ -38353,7 +38228,7 @@ static VerticalScaler statefulMemoryResizeScaler(void)
   return resize;
 }
 
-// Radar's shape (a memory and a CPU vertical scaler) on a stateful member:
+// A store with a memory and a CPU vertical scaler on a stateful member:
 // the Neuron's memory and CPU samples must land in the series the autoscaler
 // reads, under the key it derives from each scaler's name.
 static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& suite)
@@ -38393,7 +38268,7 @@ static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& sui
                "stateful_metrics_reach_autoscaler_cpu_samples_land_under_the_scaler_key");
 }
 
-// Pulse's shape: a never-shard store with only a memory vertical scaler. Its
+// A never-shard store with only a memory vertical scaler. Its
 // sampled memory pressure must produce an in-place resize of every member.
 static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& suite)
 {
@@ -46717,10 +46592,14 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   const StatefulMeshRoles newest = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1);
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x621b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -46780,7 +46659,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
     {
       if (candidate == nullptr || candidate->uuid == lostUUID) continue;
       bool original = false;
-      for (ContainerView *member : originals) original = original || candidate == member;
+      for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
       if (!original) return candidate;
     }
     return nullptr;
@@ -46817,7 +46696,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   for (ContainerView *candidate : deployment.containers)
   {
     bool original = false;
-    for (ContainerView *member : originals) original = original || candidate == member;
+    for (uint128_t uuid : originalUUIDs) original = original || (candidate != nullptr && candidate->uuid == uuid);
     if (candidate != nullptr && !original) replacements += 1;
   }
   const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
@@ -47009,12 +46888,16 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
   }
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   for (uint32_t index = 0; index < 3; ++index)
   {
     if (emptyAtTakeover && index != 1) continue;
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x622b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -47092,7 +46975,7 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
       {
         if (candidate == nullptr || candidate->uuid == lostUUID) continue;
         bool original = false;
-        for (ContainerView *member : originals) original = original || candidate == member;
+        for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
         if (!original) return candidate;
       }
       return nullptr;
@@ -53967,7 +53850,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
     database.plan.config.containerBlobBytes = 101;
     database.plan.isStateful = true;
     database.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    database.plan.stateful.clientPrefix = app == 3 ? MeshRegistry::Hot::clients : MeshRegistry::Cold::clients;
+    database.plan.stateful.clientPrefix = app == 3 ? TestMesh::ShardedA::clients : TestMesh::ShardedB::clients;
     database.plan.stateful.neverShard = false;
     database.state = DeploymentState::running;
     database.nShardGroups = 1;
@@ -54463,7 +54346,6 @@ int main(void)
         "managed-machine-demand",
         "master-machine-loss",
         "missing-owner-inventory-observation",
-        "source-baseline-relay",
         "neuron-accept-control",
         "neuron-internet-benchmark",
         "neuron-kill-pending-restart",
@@ -54774,7 +54656,7 @@ int main(void)
   {
     TestSuite suite;
     testAllMastersSeedBootstrapSchema(suite);
-    testNametagPlansTakeGenericAdmissionAndPairing(suite);
+    testStorePlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
@@ -54788,12 +54670,12 @@ int main(void)
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
     testStatefulServingResourceAdjustment(suite);
-    // Nametag's stores take the same generic vertical path as any other.
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Truth::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Cold::applicationID, false, true);
+    // Stores take the same generic vertical path as any other application.
+    testStatefulServingResourceAdjustment(suite, TestMesh::ReplicatedA::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::SingleWriter::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedB::applicationID, false, true);
     std::fprintf(stderr, "stateful_serving_authority passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -55751,14 +55633,6 @@ int main(void)
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "source-baseline-relay") == 0)
-  {
-    testNeuronSourceBaselineRelayRequiresApp11(suite);
-    testBrainSourceBaselineQueryRecoversReceipt(suite);
-    if (createdRing) Ring::shutdownForExec();
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (std::getenv("PRODIGY_TEST_TASK_LIFECYCLE_ONLY") != nullptr)
   {
     testNeuronCloseHandlerPaths(suite);
@@ -55983,7 +55857,7 @@ int main(void)
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
   testApplicationIdentityInvariants(suite);
-  testNametagPlansTakeGenericAdmissionAndPairing(suite);
+  testStorePlansTakeGenericAdmissionAndPairing(suite);
   testApplicationReservationInitializersAndAllocators(suite);
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);
@@ -56032,8 +55906,6 @@ int main(void)
   testNeuronRecvAndSendSocketWrappers(suite);
   testNeuronContainerHandlerForwardsHealthyToBrain(suite);
   testNeuronStatefulPreparationBindsPersistedOwner(suite);
-  testNeuronSourceBaselineRelayRequiresApp11(suite);
-  testBrainSourceBaselineQueryRecoversReceipt(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithoutBrainStream(suite);
   testNeuronContainerHandlerRelaysHealthyToMasterPeerWithoutBrainStream(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithActiveBrainStream(suite);

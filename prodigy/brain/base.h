@@ -35,6 +35,7 @@ class Mesh;
 class MeshNode;
 class Wormhole;
 class TlsResumptionApplyAck;
+class CredentialApplyAck;
 
 // Provider completions resume their caller from inside CoroutineStack::co_consume().
 // A caller that owns its stack can finish during that resume, but it must not
@@ -927,7 +928,7 @@ public:
   {
     (void)containerUUID;
   }
-  virtual void noteLocalContainerTlsResumptionApplyAck(uint128_t containerUUID, const TlsResumptionApplyAck& ack)
+  virtual void noteLocalContainerCredentialApplyAck(uint128_t containerUUID, const CredentialApplyAck& ack)
   {
     (void)containerUUID;
     (void)ack;

@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -1378,7 +1379,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
 
   const char *archive = std::getenv("PRODIGY_TEST_WORKER_EXEC_ARCHIVE");
   String runningExecutable;
-  char parentDirectory[] = "/tmp/prodigy-worker-exec-test.XXXXXX";
+  std::string parentDirectoryTemplate = prodigyTestScratchTemplate("prodigy-worker-exec-test.XXXXXX");
+  char *parentDirectory = parentDirectoryTemplate.data();
   char *directory = archive && prodigyResolveCurrentExecutablePath(runningExecutable)
       ? ::mkdtemp(parentDirectory) : nullptr;
   if (!directory)
@@ -1632,7 +1634,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
                    "v1|late-revocation|0x7123|0x7122|7|0x7120|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
                    0x7123, 0x7122, 7, faultBinding, fault),
                "worker_exec_fault_descriptor_rejects_wrong_operation");
-  char faultPath[] = "/tmp/prodigy-worker-exec-fault.XXXXXX";
+  std::string faultPathTemplate = prodigyTestScratchTemplate("prodigy-worker-exec-fault.XXXXXX");
+  char *faultPath = faultPathTemplate.data();
   const int faultFD = ::mkstemp(faultPath);
   const bool faultPrepared = faultFD >= 0 && ::fchmod(faultFD, 0600) == 0 &&
       ::write(faultFD, exactFault.data(), exactFault.size()) == ssize_t(exactFault.size()) && ::close(faultFD) == 0;
@@ -1676,7 +1679,8 @@ static void testPostExecDigestFault(TestSuite& suite)
                        "v1|post-exec-digest-mismatch|0x7123|2|aaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
                        0x7123, 2, targetBundle, reported),
                "post_exec_digest_fault_rejects_malformed_or_degenerate_descriptors");
-  char digestFaultPath[] = "/tmp/prodigy-post-exec-digest-fault.XXXXXX";
+  std::string digestFaultPathTemplate = prodigyTestScratchTemplate("prodigy-post-exec-digest-fault.XXXXXX");
+  char *digestFaultPath = digestFaultPathTemplate.data();
   const int digestFaultFD = ::mkstemp(digestFaultPath);
   const bool digestFaultPrepared = digestFaultFD >= 0 && ::fchmod(digestFaultFD, 0600) == 0 &&
       ::write(digestFaultFD, digestFault.data(), digestFault.size()) == ssize_t(digestFault.size()) &&
@@ -2641,7 +2645,8 @@ static void testBoundedStorageCommands(TestSuite& suite)
                  "external_storage_command_is_killed_and_reaped_at_its_deadline");
   }
 
-  char directory[] = "/tmp/prodigy-receive-bounds-XXXXXX";
+  std::string directoryTemplate = prodigyTestScratchTemplate("prodigy-receive-bounds-XXXXXX");
+  char *directory = directoryTemplate.data();
   if (!suite.require(::mkdtemp(directory) != nullptr, "receive_bounds_tempdir")) return;
   const std::string bin = directory;
   auto script = [&](const char *name, const char *body) {

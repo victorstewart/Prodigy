@@ -966,14 +966,15 @@ int main(void)
           equalBytes(builtFrame, readFixture("frame.credentials_refresh_ack.empty.bin")),
       "build credentials refresh ack frame");
 
-  ProdigySDK::TlsResumptionApplyAck resumptionAck;
-  resumptionAck.results.push_back(ProdigySDK::TlsResumptionApplyResult {
+  // A resumption-only acknowledgement: no TLS identity results.
+  ProdigySDK::CredentialApplyAck resumptionAck;
+  resumptionAck.resumptionResults.push_back(ProdigySDK::TlsResumptionApplyResult {
       "public-api-quic",
       12'345,
       true,
       "",
   });
-  resumptionAck.results.push_back(ProdigySDK::TlsResumptionApplyResult {
+  resumptionAck.resumptionResults.push_back(ProdigySDK::TlsResumptionApplyResult {
       "admin-api-quic",
       12'346,
       false,
@@ -982,20 +983,22 @@ int main(void)
 
   ProdigySDK::Bytes typedCredentialAckFrame;
   ProdigySDK::MessageFrame typedAckFrame;
-  ProdigySDK::TlsResumptionApplyAck decodedResumptionAck;
+  ProdigySDK::CredentialApplyAck decodedResumptionAck;
   suite.expect(
       ProdigySDK::buildCredentialsRefreshAckFrame(typedCredentialAckFrame, resumptionAck) == ProdigySDK::Result::ok &&
           ProdigySDK::parseMessageFrame(typedCredentialAckFrame, typedAckFrame) == ProdigySDK::Result::ok &&
           typedAckFrame.topic == ProdigySDK::ContainerTopic::credentialsRefresh &&
           typedAckFrame.payload.empty() == false &&
-          ProdigySDK::decodeTlsResumptionApplyAckPayload(typedAckFrame.payload, decodedResumptionAck) == ProdigySDK::Result::ok,
+          std::memcmp(typedAckFrame.payload.data(), "PRDCAC01", 8) == 0 &&
+          ProdigySDK::decodeCredentialApplyAckPayload(typedAckFrame.payload, decodedResumptionAck) == ProdigySDK::Result::ok,
       "build typed credentials refresh ack frame");
   suite.expect(
-      decodedResumptionAck.results.size() == 2 &&
-          decodedResumptionAck.results[0].wormholeName == "public-api-quic" &&
-          decodedResumptionAck.results[0].generation == 12'345 &&
-          decodedResumptionAck.results[0].success &&
-          decodedResumptionAck.results[1].failureReason == "stale generation",
+      decodedResumptionAck.tlsResults.empty() &&
+          decodedResumptionAck.resumptionResults.size() == 2 &&
+          decodedResumptionAck.resumptionResults[0].wormholeName == "public-api-quic" &&
+          decodedResumptionAck.resumptionResults[0].generation == 12'345 &&
+          decodedResumptionAck.resumptionResults[0].success &&
+          decodedResumptionAck.resumptionResults[1].failureReason == "stale generation",
       "typed credentials refresh ack payload preserves resumption apply results");
 
   ProdigySDK::CredentialApplyAck credentialAck;
@@ -1011,7 +1014,7 @@ int main(void)
       false,
       "application rejected TLS identity",
   });
-  credentialAck.resumptionResults = resumptionAck.results;
+  credentialAck.resumptionResults = resumptionAck.resumptionResults;
 
   ProdigySDK::Bytes credentialApplyAckFrame;
   ProdigySDK::MessageFrame credentialApplyAckMessage;
@@ -1249,12 +1252,12 @@ int main(void)
 
   ProdigySDK::Bytes outboundTypedCredentialAckFrame;
   ProdigySDK::MessageFrame outboundTypedAckFrame;
-  ProdigySDK::TlsResumptionApplyAck outboundDecodedResumptionAck;
+  ProdigySDK::CredentialApplyAck outboundDecodedResumptionAck;
   suite.expect(
       hub.acknowledgeCredentialsRefresh(outboundTypedCredentialAckFrame, resumptionAck) == ProdigySDK::Result::ok &&
           ProdigySDK::parseMessageFrame(outboundTypedCredentialAckFrame, outboundTypedAckFrame) == ProdigySDK::Result::ok &&
-          ProdigySDK::decodeTlsResumptionApplyAckPayload(outboundTypedAckFrame.payload, outboundDecodedResumptionAck) == ProdigySDK::Result::ok &&
-          outboundDecodedResumptionAck.results.size() == 2,
+          ProdigySDK::decodeCredentialApplyAckPayload(outboundTypedAckFrame.payload, outboundDecodedResumptionAck) == ProdigySDK::Result::ok &&
+          outboundDecodedResumptionAck.resumptionResults.size() == 2,
       "hub typed credentials refresh ack builder");
 
   ProdigySDK::Bytes outboundCredentialApplyAckFrame;

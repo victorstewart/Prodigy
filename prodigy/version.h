@@ -44,7 +44,7 @@ constexpr inline uint64_t ProdigyBrainUpgradeCapabilityProtocolMinimumVersion = 
 //   8388608 (1 << 23)  local topology handoff
 //   16777216 (1 << 24) kv retained handoff
 //   33554432 (1 << 25) kv retained handoff cancellation
-//   67108864 (1 << 26) single-holder seed bootstrap (Prodigy-owned Truth reseed)
+//   67108864 (1 << 26) single-holder seed bootstrap (Prodigy-owned single-writer reseed)
 constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits =
     uint64_t(8) | uint64_t(16) | uint64_t(32) | uint64_t(64) | uint64_t(128) | uint64_t(256) |
     uint64_t(512) | uint64_t(1024) | uint64_t(8192) | uint64_t(16384) | uint64_t(32768) |

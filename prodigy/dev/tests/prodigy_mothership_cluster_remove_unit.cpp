@@ -1423,7 +1423,7 @@ int main(void)
     MothershipMachineResizePlan rejected = {};
     suite.expect(!parseMothershipMachineResizePlanJSON(duplicate.c_str(), rejected, failure), "machine_resize_rejects_duplicate_plan_fields");
     String receipt = {};
-    receipt.assign(R"JSON({"schema":"nametag.kvm-resize.v1","state":"COMPLETE","operationID":"abcd0000-0000-4000-8000-000000000001","nativeID":"cccccccccccccccccccccccccccccccc","unit":"test.service","configPath":"/opt/config.json","requested":{"cpus":16,"memoryMiB":22528},"before":{"pid":42,"starttime":"100","configSHA256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"after":{"pid":43,"starttime":"200","configSHA256":"1111111111111111111111111111111111111111111111111111111111111111"}})JSON");
+    receipt.assign(R"JSON({"schema":"prodigy.kvm-resize.v1","state":"COMPLETE","operationID":"abcd0000-0000-4000-8000-000000000001","nativeID":"cccccccccccccccccccccccccccccccc","unit":"test.service","configPath":"/opt/config.json","requested":{"cpus":16,"memoryMiB":22528},"before":{"pid":42,"starttime":"100","configSHA256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"after":{"pid":43,"starttime":"200","configSHA256":"1111111111111111111111111111111111111111111111111111111111111111"}})JSON");
     suite.expect(mothershipValidateMachineResizeReceipt(receipt, parsed, MothershipMachineResizePhase::resize, failure), "machine_resize_accepts_bound_new_runtime_receipt");
     parsed.expectedPID = 99;
     suite.expect(!mothershipValidateMachineResizeReceipt(receipt, parsed, MothershipMachineResizePhase::resize, failure), "machine_resize_rejects_receipt_for_other_process");

@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 #ifndef PRODIGY_TEST_BINARY_DIR
 #define PRODIGY_TEST_BINARY_DIR ""
@@ -489,7 +490,8 @@ int main(int argc, char *argv[])
   prodigyResolveBundleSHA256Path(bundlePath, bundleSHA256Path);
   MachineCpuArchitecture currentArchitecture = prodigyCurrentBuildMachineArchitecture();
 
-  char tempDirectoryTemplate[] = "/tmp/prodigy-bundle-artifact-unit-XXXXXX";
+  std::string tempDirectoryTemplateTemplate = prodigyTestScratchTemplate("prodigy-bundle-artifact-unit-XXXXXX");
+  char *tempDirectoryTemplate = tempDirectoryTemplateTemplate.data();
   char *tempDirectoryRaw = ::mkdtemp(tempDirectoryTemplate);
   suite.expect(tempDirectoryRaw != nullptr, "mkdtemp");
   if (suite.failed != 0)

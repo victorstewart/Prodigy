@@ -397,7 +397,7 @@ topics = {
          "rust": (sdk / "rust" / "neuron_hub.rs", r"^\s*SingleHolder\s*=\s*([0-9]+),"),
          "go": (sdk / "go" / "neuron_hub.go", r"^const ContainerTopicSingleHolder ContainerTopic = ([0-9]+)$"),
          "python": (sdk / "python" / "neuron_hub.py", r"^\s*SINGLE_HOLDER = ([0-9]+)$"),
-         "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*SingleHolder: ([0-9]+)$"),
+         "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*SingleHolder: ([0-9]+),?$"),
       },
    ),
 }

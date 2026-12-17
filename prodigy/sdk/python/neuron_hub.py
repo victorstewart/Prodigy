@@ -448,11 +448,25 @@ class ContainerTopic(IntEnum):
    CREDENTIALS_REFRESH = 12
    WORMHOLES_REFRESH = 13
    RUNTIME_READY = 14
-   # 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
+   # 15-22, 24-26 and 29-36 are not SDK topics (30-36 are Prodigy-internal);
+   # parsing rejects them.
+   # Neuron -> container stateful-store authority, source cut and proof
+   # recovery. The SDK accepts them and ignores the body.
+   STATEFUL_STORE_SEED_AUTHORITY = 23
+   STATEFUL_STORE_SOURCE_CUT = 27
+   STATEFUL_STORE_PROOF_RECOVERY = 28
    STATEFUL_MEMBER_RETIRED = 37
    # Neuron -> container only: this member's status for one of its
    # single-holder advertisements.
    SINGLE_HOLDER = 38
+   # Neuron -> container only: the member's shard group and the deployment's
+   # current shard-group count, sent when the count grows. No reply; the SDK
+   # accepts it and ignores the body.
+   STATEFUL_SHARD_GROUPS = 39
+   # 40 is container -> Neuron recovery progress, which no SDK sends yet.
+   # One encoded conditional handoff, relayed to a member of a group with
+   # conditional routing. The SDK accepts it and ignores the body.
+   CONDITIONAL_HANDOFF = 41
 
 
 _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR03"
@@ -1722,6 +1736,14 @@ class NeuronHub:
             notice.is_holder,
          )
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS):
+         pass
+      elif topic in (
+         ContainerTopic.STATEFUL_STORE_SEED_AUTHORITY,
+         ContainerTopic.STATEFUL_STORE_SOURCE_CUT,
+         ContainerTopic.STATEFUL_STORE_PROOF_RECOVERY,
+         ContainerTopic.STATEFUL_SHARD_GROUPS,
+         ContainerTopic.CONDITIONAL_HANDOFF,
+      ):
          pass
       else:
          raise ProtocolError(f"unsupported inbound topic {int(topic)}")

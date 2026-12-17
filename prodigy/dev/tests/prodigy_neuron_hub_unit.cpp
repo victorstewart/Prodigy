@@ -27,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/eventfd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -461,7 +462,8 @@ static void testNeuronHubRetainsBuffersUntilCloseRetirement(TestSuite& suite)
   int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
-  char path[] = "/tmp/prodigy-neuron-hub-retirement-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-neuron-hub-retirement-XXXXXX");
+  char *path = pathTemplate.data();
   int pathFD = ::mkstemp(path);
   if (pathFD >= 0)
   {
@@ -1178,7 +1180,8 @@ static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
   int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
-  char path[] = "/tmp/prodigy-neuron-hub-retired-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-neuron-hub-retired-XXXXXX");
+  char *path = pathTemplate.data();
   int pathFD = ::mkstemp(path);
   if (pathFD >= 0)
   {
@@ -1322,7 +1325,8 @@ static void testNeuronHubDispatchesPairingsByNameAndRole(TestSuite& suite)
   int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
-  char path[] = "/tmp/prodigy-neuron-hub-pairing-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-neuron-hub-pairing-XXXXXX");
+  char *path = pathTemplate.data();
   int pathFD = ::mkstemp(path);
   if (pathFD >= 0)
   {

@@ -37,6 +37,31 @@ int main()
   metadata.st_mode = S_IFLNK | 0600;
   expect(!valid(), "marker symlink");
 
+  auto mountinfo = [](const char *text, const char *path, int initial) {
+    char line[512];
+    std::snprintf(line, sizeof(line), "%s", text);
+    int privateTmpfs = initial;
+    prodigyTestMountinfoLine(line, path, &privateTmpfs);
+    return privateTmpfs;
+  };
+  expect(mountinfo("812 700 0:91 / /containers rw,relatime - tmpfs tmpfs rw\n", "/containers", 0),
+         "private tmpfs over the store");
+  expect(!mountinfo("812 700 0:91 / /containers rw,relatime shared:4 - tmpfs tmpfs rw\n", "/containers", 0),
+         "shared tmpfs propagates to the host");
+  expect(!mountinfo("812 700 0:91 / /containers rw master:2 shared:9 - tmpfs tmpfs rw\n", "/containers", 0),
+         "shared after a master tag");
+  expect(!mountinfo("812 700 8:2 / /containers rw,relatime - btrfs /dev/sda2 rw\n", "/containers", 0),
+         "host Btrfs is not a private root");
+  expect(!mountinfo("812 700 8:2 / /containers rw,relatime - btrfs /dev/sda2 rw\n", "/containers", 1),
+         "a later host mount hides an earlier tmpfs");
+  expect(mountinfo("812 700 0:91 / /containers/x rw - tmpfs tmpfs rw\n", "/containers", 1),
+         "another mount point leaves the answer alone");
+  expect(!mountinfo("812 700 0:91 / /containers rw", "/containers", 0), "truncated line");
+  expect(prodigyTestHostPathAllowed(0, 0, 0), "absent path holds no host data");
+  expect(!prodigyTestHostPathAllowed(1, 0, 0), "existing host path without proof");
+  expect(prodigyTestHostPathAllowed(1, 1, 0), "redirected container store");
+  expect(prodigyTestHostPathAllowed(1, 0, 1), "private tmpfs root");
+
   for (const auto *path : {"/", "/containers", "/containers/child", "/run", "/run/prodigy", "/sys/fs/cgroup/job", "relative"})
     expect(!prodigyTestPrivateScratchParent(path), path);
   expect(prodigyTestPrivateScratchParent("/containers-other"), "component boundary");

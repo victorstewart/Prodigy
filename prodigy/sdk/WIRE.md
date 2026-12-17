@@ -55,9 +55,8 @@ Magic: `PRDPAR03`
 
 Public SDKs accept only `PRDPAR03`. The native full serializer uses `PRDPBF03`.
 Both forms include the signed background child descriptor before the Neuron
-descriptor. Readers reject earlier tags, including the ambiguous private
-`PRDPAR02` and `PRDPBF02` layouts. Upgrade each launcher and its consumers
-together. Rebuild C consumers against ABI 11.
+descriptor. Readers reject every other tag. Build each launcher and its
+consumers from the same wire definitions; C consumers use ABI 11.
 
 `low_cpu` and `high_cpu` are the cores a dedicated-CPU container launched on, or -1 for a shared-CPU container. The Neuron may move a dedicated container's cores while it runs: a defrag shifts them, and an in-place step extends them. The Neuron moves each pinned thread to the same index in the new range. A container that pins a thread later reads its current cores from the kernel at that moment, never from these launch values. It does this with a short-lived thread that asks for every CPU and reads back the affinity the kernel grants, which is the container's cpuset. It then pins, reads the range again, and pins again if the range changed. Prodigy's C++ hub exposes this as `NeuronHub::currentCPURange` and `NeuronHub::pinThisThreadToCPUIndex` (`prodigy/container.cpu.range.h`). The SDKs expose the same pair on Linux: C `prodigy_container_current_cpu_range` and `prodigy_pin_this_thread_to_container_cpu_index`; C++ `ProdigySDK::NeuronHub::currentCPURange` and `pinThisThreadToCPUIndex`; Rust `container_current_cpu_range` and `pin_this_thread_to_container_cpu_index`; Go `CurrentContainerCPURange` and `PinThisThreadToContainerCPUIndex` (after `runtime.LockOSThread`); Python `current_container_cpu_range` and `pin_this_thread_to_container_cpu_index`. Node.js has no thread-affinity interface, so the TypeScript SDK offers neither.
 
@@ -157,16 +156,6 @@ Field order:
 3. `key_ring: array<TlsResumptionKeyEpoch>`
 
 The delivered snapshot is keyed by `wormhole_name` and only carries the key epochs for that declared wormhole. Application IDs, deployment IDs, ports, SNI/ALPN declarations, and policy metadata are not part of the SDK delivery contract. Key material is secret and must not be logged.
-
-### `TlsResumptionApplyAck`
-
-Magic: `PRDACK01`
-
-Legacy container-to-neuron credential-refresh ACKs may carry this payload when only resumption snapshots or deltas were applied.
-
-Field order:
-
-1. `results: array<TlsResumptionApplyResult>`
 
 ### `TlsResumptionApplyResult`
 
@@ -452,7 +441,7 @@ Payload length must be a multiple of 16 bytes.
 
 #### `credentialsRefresh`
 
-Payload: empty, raw `CredentialApplyAck` encoded with `PRDCAC01`, or raw legacy `TlsResumptionApplyAck` encoded with `PRDACK01`
+Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)
 
 Empty payload is accepted only as a success ACK for a non-resumption credential refresh. `CredentialApplyAck` reports TLS identity apply success or rejection. A typed resumption result is required when acknowledging TLS resumption snapshots or deltas, because resumption readiness depends on `wormhole_name`, generation, and success/failure.
 
@@ -498,7 +487,7 @@ These checks should be enforced even in high-performance implementations.
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob
-  - from container to neuron: empty success ACK, `PRDCAC01` credential apply ACK, or legacy `PRDACK01` resumption apply ACK
+  - from container to neuron: empty success ACK or `PRDCAC01` credential apply ACK
 
 ## Performance Notes
 

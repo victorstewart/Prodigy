@@ -1999,8 +1999,13 @@ static int prodigy_valid_topic(uint16_t topic)
 {
   /* 11 carried the retired resource delta ack. */
   return (topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY && topic != 11u) ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SEED_AUTHORITY ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SOURCE_CUT ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_PROOF_RECOVERY ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED ||
-         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER;
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_SHARD_GROUPS ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF;
 }
 
 prodigy_result prodigy_decode_single_holder_notice(
@@ -2885,6 +2890,15 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
     case PRODIGY_CONTAINER_TOPIC_RUNTIME_READY:
       {
         return (payload_size == 0) ? PRODIGY_RESULT_OK : PRODIGY_RESULT_PROTOCOL;
+      }
+    case PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SEED_AUTHORITY:
+    case PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_SOURCE_CUT:
+    case PRODIGY_CONTAINER_TOPIC_STATEFUL_STORE_PROOF_RECOVERY:
+    case PRODIGY_CONTAINER_TOPIC_STATEFUL_SHARD_GROUPS:
+    case PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF:
+      {
+        /* Stateful notices the SDK does not interpret yet. */
+        return PRODIGY_RESULT_OK;
       }
     case PRODIGY_CONTAINER_TOPIC_STOP:
       {

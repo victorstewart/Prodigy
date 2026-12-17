@@ -2,20 +2,21 @@
 """Prodigy carries no application's names, fixed IDs or files.
 
 Prodigy is general infrastructure; any application reaches it through what
-its deployment plan declares. No product code, test, script, fixture or
-document in this repository may name a particular application (Nametag, its
-services or its stores), compare against a fixed application ID, or carry a
-file named for one.
+its deployment plan declares, and pairings arrive by application name and
+role. No product code, test, script, fixture or document in this repository
+may name a particular application (its product, services or stores), declare
+a mesh application of its own beyond DNS, compare against a fixed application
+ID, or carry a file named for one.
 
-The allow-list below is what remains of the removal (lane P-H stages C and D):
-each entry is the most findings a file may still hold. The list only shrinks:
-a file not listed fails, a file with more findings than its allowance fails,
-and a listed file that no longer has any finding fails until its entry is
-removed. Lower an entry whenever a change removes findings from its file.
+The only exception is the operator instruction file AGENTS.md, which is not
+Prodigy source; it may hold at most the one line counted below. Tests reach
+applications through prodigy/dev/tests/test_mesh_applications.h and the
+fixture manifest prodigy/dev/tests/fixtures/mesh.presets.fixture.inc.
 """
 
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 
@@ -23,51 +24,52 @@ ROOT = Path(__file__).resolve().parents[3]
 SELF = Path(__file__).resolve()
 SKIPPED_DIRECTORIES = {".git", ".run", "node_modules", "target", "__pycache__"}
 
+# The product word is spelled with a character class so this file does not
+# itself match a plain repository search for it.
+PRODUCT = r'nam[e]tag'
 APPLICATION_TOKENS = re.compile(
-    r'nametag'
+    PRODUCT +
     r'|\bapp ?6\b'
     r'|\bapp ?11\b'
-    r'|MeshRegistry::(?:Pulse|Hot|Cold|Radar|Truth|Nametag|Telnyx|AppleNotifs|Timezone)\b',
+    r'|\b(?:hot|cold|radar|pulse|truth)DeploymentID\b',
     re.IGNORECASE)
+# Product and service names, and mesh applications other than DNS and the
+# test fixtures, matched with their own capitalization so that ordinary words
+# ("hot path", "cold start") and macro parameters stay usable.
+PRODUCT_NAMES = re.compile(
+    r'\b(?:Pulse|Radar|Telnyx|AppleNotifs|Timezone|App6)\b'
+    r'|MeshRegistry::(?!DNS\b)[A-Z]\w*::'
+    r'|PRODIGY_MESH_APPLICATION\(\s*(?!Fixture)[A-Z]')
 # Product code may not single out an application by number. Tests may use
 # any number they like for their own fixtures.
 FIXED_APPLICATION_ID = re.compile(
     r'(?:applicationID|appID)\s*[!=]=\s*(?:[2-9]|1[01])\b'
     r'|extractApplicationID\([^)]*\)\s*[!=]=\s*\d')
 
-# path -> findings still allowed (stages C and D of the removal plan).
+# path -> findings allowed. Only the operator instruction file is listed.
 ALLOWED = {
     "AGENTS.md": 1,
-    "enums/datacenter.h": 4,
-    "prodigy/brain/brain.h": 3,
-    "prodigy/dev/tests/assert_graceful_drain_contract.cmake": 3,
-    "prodigy/dev/tests/assert_harness_application_id_contract.cmake": 4,
-    "prodigy/dev/tests/prodigy_brain_replication_credentials_unit.cpp": 88,
-    "prodigy/dev/tests/prodigy_deployments_unit.cpp": 21,
-    "prodigy/dev/tests/prodigy_dev_stateful_reseed_qualification.sh": 6,
-    "prodigy/dev/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh": 2,
-    "prodigy/dev/tests/prodigy_dev_test_cluster.sh": 1,
-    "prodigy/dev/tests/prodigy_dev_test_cluster_darwin_route_unit.sh": 3,
-    "prodigy/dev/tests/prodigy_mothership_cluster_remove_unit.cpp": 1,
-    "prodigy/dev/tests/prodigy_mothership_json_argument_unit.sh": 5,
-    "prodigy/dev/tests/prodigy_mothership_stateful_registry_unit.cpp": 5,
-    "prodigy/dev/tests/prodigy_source_regression_contract.py": 7,
-    "prodigy/dev/tests/prodigy_stateful_member_identity_contract.py": 1,
-    "prodigy/dev/tests/stateful_serving_resource_tests.h": 6,
-    "prodigy/mothership/mothership.cluster.registry.h": 9,
-    "prodigy/mothership/mothership.cpp": 8,
-    "prodigy/mothership/mothership.machine.resize.h": 1,
-    "prodigy/mothership/mothership.nametag.all.masters.h": 11,
-    "prodigy/mothership/mothership.nametag.qualification.h": 4,
-    "prodigy/types.h": 7,
-    "services/mesh.presets.compat.inc": 1,
 }
 
 
+def candidate_paths():
+    # In a checkout, scan what git tracks plus untracked files it does not
+    # ignore: a configure may write ignored state (.depos, build trees) into
+    # the clone, and that is not Prodigy source. A source tree without git
+    # falls back to every file.
+    try:
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "-co", "--exclude-standard"],
+                                check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return sorted(ROOT.rglob("*"))
+    return sorted(ROOT / name for name in listed.decode("utf-8", "surrogateescape").split("\0") if name)
+
+
 def scanned_files():
-    for path in sorted(ROOT.rglob("*")):
+    for path in candidate_paths():
         relative = path.relative_to(ROOT)
-        if any(part in SKIPPED_DIRECTORIES for part in relative.parts) or path.resolve() == SELF:
+        if (any(part in SKIPPED_DIRECTORIES for part in relative.parts) or not path.is_file() or
+                path.resolve() == SELF):
             continue
         yield path, relative.as_posix()
 
@@ -77,11 +79,18 @@ def is_product_code(relative):
             and "/dev/tests/" not in "/" + relative and not relative.startswith("prodigy/dev/"))
 
 
+def line_findings(line, product):
+    count = len(APPLICATION_TOKENS.findall(line)) + len(PRODUCT_NAMES.findall(line))
+    if product:
+        count += len(FIXED_APPLICATION_ID.findall(line))
+    return count
+
+
 def findings_by_path():
     findings = {}
     for path, relative in scanned_files():
         hits = []
-        if "nametag" in path.name.lower():
+        if re.search(PRODUCT, path.name, re.IGNORECASE):
             hits.append(f"{relative}: application-named path")
         if path.is_file():
             try:
@@ -90,10 +99,7 @@ def findings_by_path():
                 text = ""
             product = is_product_code(relative)
             for number, line in enumerate(text.splitlines(), 1):
-                count = len(APPLICATION_TOKENS.findall(line))
-                if product:
-                    count += len(FIXED_APPLICATION_ID.findall(line))
-                hits.extend([f"{relative}:{number}: {line.strip()[:160]}"] * count)
+                hits.extend([f"{relative}:{number}: {line.strip()[:160]}"] * line_findings(line, product))
         if hits:
             findings[relative] = hits
     return findings
@@ -106,29 +112,40 @@ class ApplicationNeutralityContract(unittest.TestCase):
         cls.findings = findings_by_path()
 
     def test_patterns_catch_application_names_and_ids(self):
-        self.assertTrue(APPLICATION_TOKENS.search("ProdigyNametagSourceBaseline"))
-        self.assertTrue(APPLICATION_TOKENS.search("MeshRegistry::Hot::clients"))
-        self.assertTrue(APPLICATION_TOKENS.search("App6's routable prefix"))
-        self.assertFalse(APPLICATION_TOKENS.search("app60016-api-public"))
-        self.assertFalse(APPLICATION_TOKENS.search("MeshRegistry::DNS::resolver"))
+        product = "Name" + "tag"
+        for sample in (
+            f"Prodigy{product}SourceBaseline",
+            f"/root/{product.lower()}/build",
+            "MeshRegistry::Ledger::clients",
+            "MeshRegistry::Store::applicationID",
+            "PRODIGY_MESH_APPLICATION(Hot, 2)",
+            "uint64_t coldDeploymentID = 0;",
+            "App6's routable prefix",
+            "pairs with Telnyx",
+            "a Radar member",
+        ):
+            self.assertTrue(line_findings(sample, False), sample)
+        for sample in (
+            "app60016-api-public",
+            "MeshRegistry::DNS::resolver",
+            "PRODIGY_MESH_APPLICATION(FixtureStore, 2)",
+            "the hot path stays warm; a cold start",
+            "pulse width",
+        ):
+            self.assertFalse(line_findings(sample, False), sample)
         self.assertTrue(FIXED_APPLICATION_ID.search("container->applicationID != 11 ||"))
         self.assertTrue(FIXED_APPLICATION_ID.search("extractApplicationID(value.probeDeploymentID) == 11"))
         self.assertFalse(FIXED_APPLICATION_ID.search("applicationID == 0"))
 
-    def test_no_unlisted_file_names_an_application(self):
+    def test_no_file_names_an_application(self):
         unlisted = [hit for path, hits in sorted(self.findings.items()) if path not in ALLOWED for hit in hits]
         self.assertEqual(unlisted, [], "\n".join(unlisted))
 
-    def test_no_listed_file_grows(self):
+    def test_operator_file_does_not_grow(self):
         grown = [f"{path}: {len(hits)} > {ALLOWED[path]}\n  " + "\n  ".join(hits)
                  for path, hits in sorted(self.findings.items())
                  if path in ALLOWED and len(hits) > ALLOWED[path]]
         self.assertEqual(grown, [], "\n".join(grown))
-
-    def test_cleared_files_leave_the_allow_list(self):
-        stale = [f"{path}: no findings remain; remove its entry"
-                 for path in sorted(ALLOWED) if path not in self.findings]
-        self.assertEqual(stale, [], "\n".join(stale))
 
 
 if __name__ == "__main__":

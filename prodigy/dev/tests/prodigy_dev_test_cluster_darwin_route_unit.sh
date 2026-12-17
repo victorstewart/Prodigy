@@ -42,7 +42,7 @@ sed \
 # The launcher sources its signal helper from its own directory.
 cp "$(dirname "${source_launcher}")/prodigy_test_signal.sh" "$(dirname "${subject}")/"
 
-jq -n '{name:"nametag-prodigy",labels:{"dev.prodigy.bpf-authorized":"guest-only"},environment:{PRODIGY_DEV_ALLOW_BPF_ATTACH:"1",PRODIGY_BPF_AUTHORIZATION:"guest-only"}}' > "${instance}"
+jq -n '{name:"prodigy-guest",labels:{"dev.prodigy.bpf-authorized":"guest-only"},environment:{PRODIGY_DEV_ALLOW_BPF_ATTACH:"1",PRODIGY_BPF_AUTHORIZATION:"guest-only"}}' > "${instance}"
 jq -n --arg source "${fixture_repo}" '[{configuration:{platform:{os:"linux"},capAdd:["ALL"],mounts:[{source:$source,destination:"/root/prodigy"}]},status:{networks:[{network:"default",ipv4Address:"192.168.64.4/24",mtu:1280}]}}]' > "${inspection}"
 
 cat > "${mock_bin}/mock" <<'EOF'
@@ -249,7 +249,7 @@ do
    status=$?
    set -e
    expect 0 'launcher run,launcher verify,launcher exec,launcher destroy'
-   grep -Fq "APPLE_GUEST_ONLY: guest=nametag-prodigy scenario=${qualification}" "${output}" ||
+   grep -Fq "APPLE_GUEST_ONLY: guest=prodigy-guest scenario=${qualification}" "${output}" ||
       fail "missing route-free guest selection"
    [[ ! -e "${route_state_file}" ]] || fail "guest-only scenario added a host route"
 done
@@ -291,7 +291,7 @@ status=$?
 set -e
 expect 0 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,container exec,container exec,route delete,launcher destroy'
 [[ ! -e "${route_state_file}" ]] || fail "evaluation route survived cleanup"
-[[ ! -e "${work_root}/prodigy-evaluation-${UID}-nametag-prodigy.lock" ]] || fail "evaluation host lock survived cleanup"
+[[ ! -e "${work_root}/prodigy-evaluation-${UID}-prodigy-guest.lock" ]] || fail "evaluation host lock survived cleanup"
 
 # A guest that cannot be created runs nothing and leaves no route behind.
 : > "${event_log}"

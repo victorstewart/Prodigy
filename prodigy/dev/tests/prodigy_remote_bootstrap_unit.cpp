@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -1549,7 +1550,8 @@ int main(void)
   suite.expect(strstr(recoveryPlan.recoveryFreshGuestCommand.c_str(), recoveryPlan.installPaths.installRoot.c_str()) != nullptr, "recovery_checks_install_root");
   suite.expect(strstr(recoveryPlan.recoveryFreshGuestCommand.c_str(), "pgrep -x prodigy") != nullptr, "recovery_checks_running_process");
   {
-    char scratch[] = "/tmp/prodigy-fresh-guard-XXXXXX";
+    std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-fresh-guard-XXXXXX");
+    char *scratch = scratchTemplate.data();
     char *root = ::mkdtemp(scratch);
     suite.expect(root != nullptr, "recovery_guard_scratch_created");
     if (root)
@@ -1637,7 +1639,8 @@ int main(void)
     suite.expect(prodigyExecutableInstallRootPathIsValid("/prodigy"_ctv, installRoot, &failure) == false, "current_install_root_path_rejects_root_binary");
     suite.expect(prodigyExecutableInstallRootPathIsValid("/opt/prodigy-root/not-prodigy"_ctv, installRoot, &failure) == false, "current_install_root_path_rejects_unexpected_basename");
 
-    char installRootScratch[] = "/tmp/prodigy-current-install-root-XXXXXX";
+    std::string installRootScratchTemplate = prodigyTestScratchTemplate("prodigy-current-install-root-XXXXXX");
+    char *installRootScratch = installRootScratchTemplate.data();
     char *installRootRaw = ::mkdtemp(installRootScratch);
     suite.expect(installRootRaw != nullptr, "current_install_root_mkdtemp_created");
     if (installRootRaw != nullptr)
@@ -1708,7 +1711,8 @@ int main(void)
   suite.expect(prodigyFileReadable(prepared.localStagePayloadPath), "prepared_stage_payload_exists");
   suite.expect(prepared.stagePayloadBytes > prepared.bundleBytes, "prepared_stage_payload_has_wrapper_bytes");
 
-  char payloadExtractScratch[] = "/tmp/prodigy-remote-bootstrap-unit-extract-XXXXXX";
+  std::string payloadExtractScratchTemplate = prodigyTestScratchTemplate("prodigy-remote-bootstrap-unit-extract-XXXXXX");
+  char *payloadExtractScratch = payloadExtractScratchTemplate.data();
   char *payloadExtractRootRaw = ::mkdtemp(payloadExtractScratch);
   suite.expect(payloadExtractRootRaw != nullptr, "prepared_stage_payload_extract_root_created");
   if (payloadExtractRootRaw != nullptr)
@@ -1759,7 +1763,8 @@ int main(void)
   prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
   suite.expect(prepared.localStagePayloadPath.size() == 0, "prepared_stage_payload_cleanup_clears_path");
 
-  char fallbackScratch[] = "/tmp/prodigy-remote-bootstrap-unit-XXXXXX";
+  std::string fallbackScratchTemplate = prodigyTestScratchTemplate("prodigy-remote-bootstrap-unit-XXXXXX");
+  char *fallbackScratch = fallbackScratchTemplate.data();
   char *fallbackRootRaw = ::mkdtemp(fallbackScratch);
   suite.expect(fallbackRootRaw != nullptr, "fallback_bundle_mkdtemp_created");
   if (fallbackRootRaw != nullptr)
@@ -2227,7 +2232,8 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl restart prodigy && python3 -c"), "plan_install_command_restart_waits_for_socket");
   // Exercise only the command's inert file boundary, never a real daemon,
   // filesystem, SSH session or system service.
-  char storageMockScratch[] = "/tmp/prodigy-container-storage-mock-XXXXXX";
+  std::string storageMockScratchTemplate = prodigyTestScratchTemplate("prodigy-container-storage-mock-XXXXXX");
+  char *storageMockScratch = storageMockScratchTemplate.data();
   char *storageMockRoot = ::mkdtemp(storageMockScratch);
   suite.expect(storageMockRoot != nullptr, "container_storage_mock_root");
   if (storageMockRoot)

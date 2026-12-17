@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <utility>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -82,7 +83,8 @@ static constexpr const char *fakeSpeedtestResultJSON =
 
 static bool writeFakeSpeedtest(String& directory, String& toolPath, const char *body)
 {
-  char pattern[] = "/tmp/prodigy-inetbench-XXXXXX";
+  std::string patternTemplate = prodigyTestScratchTemplate("prodigy-inetbench-XXXXXX");
+  char *pattern = patternTemplate.data();
   if (::mkdtemp(pattern) == nullptr)
   {
     return false;

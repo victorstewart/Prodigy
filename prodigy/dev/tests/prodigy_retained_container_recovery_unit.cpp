@@ -439,7 +439,7 @@ static void expectLegacyGraphWriterEgressRecovery()
 
 // Mothership assigns application IDs, so the graph recovery rules must follow
 // the plan's declared shape (neverShard, writerMode, the egress whitehole),
-// never the IDs one cluster happened to give Radar and Pulse.
+// never the IDs one cluster happened to give its graph stores.
 static void expectGraphRulesFollowThePlanNotTheApplicationID()
 {
   for (uint16_t app : {uint16_t(41), uint16_t(900)}) {
@@ -477,7 +477,7 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(failure == "graph recovery requires its exact resolved IPv6 egress binding"_ctv);
   }
 
-  // A shardable kv store that happens to hold Pulse's or Radar's ID is not a
+  // A shardable kv store that happens to hold a graph store's ID is not a
   // graph and recovers through the ordinary stateful rules.
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
