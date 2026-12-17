@@ -216,6 +216,11 @@ public:
   }
 };
 
+// Ring deadlines in this unit are hang guards, not latency budgets: each case
+// asserts its property (durable, ordered, released, read back) once the Ring
+// exits. On a loaded shared host one synced snapshot can take seconds.
+static constexpr uint64_t runtimePersistenceHangGuardMs = 60'000;
+
 static void reserveProjectionTransport(ProdigyTransportTLSStream& stream)
 {
   stream.rBuffer.reserve(8192);
@@ -584,7 +589,7 @@ static void testPersistentWriterPreservesTransportLifecycleSchema(TestSuite& sui
       ProdigyPersistentStateWriter::retainedBytesFor(snapshot) + 1048576, completed);
   const bool localQueued = writer->submitLocalBrainState(local, ProdigyPersistentStateWriter::retainedBytesFor(local) + 65536, completed);
   suite.expect(snapshotQueued && localQueued, "runtime_lifecycle_writer_admits_snapshot_and_local_projection");
-  ring.armDeadline(5000); Ring::start();
+  ring.armDeadline(runtimePersistenceHangGuardMs); Ring::start();
   suite.expect(!ring.timedOut && receipts == 2 && allDurable && writer->drainForExec(),
       "runtime_lifecycle_writer_commits_both_exact_durable_records");
   writer.reset(); io->stop(); ring.drainStoppedIO(); io.reset(); store.close();
@@ -1039,7 +1044,7 @@ static void testProductionPersistenceAPI(TestSuite& suite)
         if (ticks == 30) release = true;
         else if (ticks < 30) ring.armTick(5);
       };
-      ring.armTick(5); ring.armDeadline(5000);
+      ring.armTick(5); ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       release = true;
       suite.expect(!ring.timedOut && ticks == 30 && ownershipReceipts == 1 && snapshotReceipts == 1,
@@ -1099,7 +1104,7 @@ static void testProductionPersistenceAdmissionFromArtifactCompletion(TestSuite& 
       });
       receiptWasInline = receiptDelivered;
     }, [](std::exception_ptr) { Ring::exit = true; });
-    ring.armDeadline(1000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(queued && !ring.timedOut && artifactPublished && !receiptWasInline && receiptDelivered && durable && writer->drainForExec(),
                  "runtime_artifact_publish_completion_admits_production_snapshot_receipt");
@@ -1190,7 +1195,7 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
 
     suite.expect(!ring.timedOut && exactReceipt && !exactReceiptDurable && retried &&
@@ -1328,7 +1333,7 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
         ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseWrite = true; // Also unblock the worker if the Ring deadline fired.
 
@@ -1442,7 +1447,7 @@ static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite&
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(!ring.timedOut && retryDispatched && completionCalled && recoveryDurable &&
                      snapshotWrites == 1 && brain.recoveringPersistedNeuronInventory &&
@@ -1569,7 +1574,7 @@ static void testProductionACMELineageByteBackpressureRecoversAndRestores(TestSui
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
 
     const auto& durable = brain.masterAuthorityRuntimeState.publicTlsCertificates[0];
@@ -1808,7 +1813,7 @@ static void testProductionTopologySnapshotOverlap(TestSuite& suite)
         if (!ordinaryReceipt || (failureMode == 0 && !durableReplayReceipt)) ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseFirst = true;
 
@@ -1977,7 +1982,7 @@ static void testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactL
         ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseFillers = true;
 
@@ -2100,7 +2105,7 @@ static void testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(Te
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     releaseFillers = true;
 
@@ -2200,7 +2205,7 @@ static void testBundleExecPersistsResetRuntimeCoordinator(TestSuite& suite)
         Ring::exit = true;
       });
     });
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(!ring.timedOut && completionCalled && completionDurable && writer->drainForExec(),
                  "runtime_exec_snapshot_and_local_projection_drain_before_exec");
@@ -2307,7 +2312,7 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     releaseCompeting = true;
     suite.expect(!ring.timedOut && sawDeferral && retried && competingDurable && prepareCalled && prepareDurable &&
