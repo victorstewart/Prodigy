@@ -47001,6 +47001,16 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     brain.placePendingReplacements();
     suite.expect(seedlessReports() == 1 && deployment.pendingReplacementGroups.size() == 3,
                  "empty_group_without_a_seed_is_reported_once");
+    {
+      // The deployment report names the held group until a seed returns.
+      DeploymentStatusReport report = {};
+      deployment.reportSeedlessPendingGroups(report, Time::now<TimeResolution::ms>());
+      const std::string_view hold(reinterpret_cast<const char *>(report.rolloutHold.data()), report.rolloutHold.size());
+      suite.expect(hold.find("shard group 0 held for ") != std::string_view::npos &&
+                       hold.find("3 missing members, 0 present, no healthy member to seed them") != std::string_view::npos &&
+                       hold.find("operator action required") != std::string_view::npos,
+                   "empty_group_without_a_seed_is_a_named_held_state_in_the_report");
+    }
     brain.servedDeploymentHistoryKnown = true;
     brain.servedDeploymentIDs.insert(deployment.plan.config.deploymentID());
     deployment.recoverAfterReboot();
