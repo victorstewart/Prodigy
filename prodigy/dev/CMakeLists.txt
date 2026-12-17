@@ -3516,22 +3516,17 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    endforeach()
 endif()
 
-# Mothership, the retained-quorum observer and the CPU and memory units write scratch
-# under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
-# runs never fill a small /tmp tmpfs. The unix-connect and daemon units bind
-# Unix sockets under their scratch and keep a short fixed /tmp root so each
-# socket path fits sockaddr_un::sun_path.
+# Unit scratch lives under TMPDIR (tests/test_scratch.h), /tmp by default.
+# Mothership registries stay there: on a loaded host's disk their synced
+# writes ran ten times slower or timed out, and deeper paths overflowed
+# sockaddr_un. The file-limits unit's multi-gigabyte owned scratch refuses a
+# defaulted TMPDIR, so it and the CPU and memory fixtures get this build tree.
+# A runner short of /tmp space sets TMPDIR for the whole ctest invocation.
 set(PRODIGY_TEST_SCRATCH_ROOT ${CMAKE_BINARY_DIR}/test-scratch)
 file(MAKE_DIRECTORY ${PRODIGY_TEST_SCRATCH_ROOT})
-get_property(prodigy_scratch_tests DIRECTORY PROPERTY TESTS)
-foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
-   if (prodigy_scratch_test MATCHES "^prodigy_mothership_" AND
-       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit" AND
-       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_daemon_unit")
-      set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
-   elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit" OR
-           prodigy_scratch_test STREQUAL "prodigy_container_cpu_quota_unit" OR
-           prodigy_scratch_test STREQUAL "prodigy_container_memory_limit_unit")
+foreach(prodigy_scratch_test IN ITEMS prodigy_mothership_file_limits_unit prodigy_container_cpu_quota_unit
+                                      prodigy_container_memory_limit_unit)
+   if (TEST ${prodigy_scratch_test})
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    endif()
 endforeach()
