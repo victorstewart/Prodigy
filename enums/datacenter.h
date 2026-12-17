@@ -592,8 +592,9 @@ enum class ContainerTopic : uint16_t {
   // acknowledgement of one notice.
   statefulMemberRetired = 37,
   // Neuron -> Container only: the member's status for one of its
-  // single-holder advertisements, { version=1 u8, service u64,
-  // generation u64, is_holder u8 } (18 bytes).  prodigy/single.holder.wire.h
+  // single-holder advertisements, { version=2 u8, role u8, is_holder u8,
+  // reserved u8, shard_group u32, generation u64 } (16 bytes).
+  // prodigy/single.holder.wire.h
   singleHolder = 38,
   // Neuron -> Container only: the encoded StatefulShardGroups, the current
   // shard-group count of the member's deployment. No reply.

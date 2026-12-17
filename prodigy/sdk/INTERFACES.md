@@ -291,9 +291,13 @@ Topic values:
 - `10`: `statistics`
 - `11`: retired (it carried the old resource delta ack); never reused, and SDK parsing rejects it
 - `12`: `credentialsRefresh`
+- `13`: `wormholesRefresh`
 - `14`: `runtimeReady`
+- `23`: `statefulStoreSeedAuthority`, `27`: `statefulStoreSourceCut`, `28`: `statefulStoreProofRecovery` (Neuron -> container; every SDK accepts them and ignores the body)
 - `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
 - `38`: `singleHolder` (Neuron -> container only)
+- `39`: `statefulShardGroups` (Neuron -> container only; accepted and ignored)
+- `41`: `conditionalHandoff` (accepted and ignored)
 
 Inbound semantics for the shared frame handler:
 

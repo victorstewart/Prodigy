@@ -377,13 +377,34 @@ const (
 	ContainerTopicRuntimeReady
 )
 
-// Topics 15-36 are not SDK topics (30-36 are Prodigy-internal); HandleFrame
-// rejects them as unsupported.
+// Topics 15-22, 24-26 and 29-36 are not SDK topics (30-36 are
+// Prodigy-internal); HandleFrame rejects them as unsupported.
+
+// Neuron -> container stateful-store authority, source cut and proof
+// recovery. The SDK accepts them and ignores the body.
+const (
+	ContainerTopicStatefulStoreSeedAuthority ContainerTopic = 23
+	ContainerTopicStatefulStoreSourceCut     ContainerTopic = 27
+	ContainerTopicStatefulStoreProofRecovery ContainerTopic = 28
+)
+
 const ContainerTopicStatefulMemberRetired ContainerTopic = 37
 
 // ContainerTopicSingleHolder is Neuron -> container only: this member's status
 // for one of its single-holder advertisements.
 const ContainerTopicSingleHolder ContainerTopic = 38
+
+// ContainerTopicStatefulShardGroups is Neuron -> container only: the member's
+// shard group and the deployment's current shard-group count, sent when the
+// count grows. No reply; the SDK accepts it and ignores the body.
+const ContainerTopicStatefulShardGroups ContainerTopic = 39
+
+// 40 is container -> Neuron recovery progress, which no SDK sends yet.
+
+// ContainerTopicConditionalHandoff carries one encoded conditional handoff,
+// relayed to a member of a group with conditional routing. The SDK accepts it
+// and ignores the body.
+const ContainerTopicConditionalHandoff ContainerTopic = 41
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
 // version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
@@ -713,6 +734,10 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	case ContainerTopicPong:
 		return outbound, nil
 	case ContainerTopicRuntimeReady:
+		return outbound, nil
+	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
+		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
+		ContainerTopicConditionalHandoff:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested = true

@@ -1273,6 +1273,14 @@ pub enum ContainerTopic
    // Neuron -> container only: this member's status for one of its
    // single-holder advertisements.
    SingleHolder = 38,
+   // Neuron -> container only: the member's shard group and the deployment's
+   // current shard-group count, sent when the count grows. No reply; the SDK
+   // accepts it and ignores the body.
+   StatefulShardGroups = 39,
+   // 40 is container -> Neuron recovery progress, which no SDK sends yet.
+   // One encoded conditional handoff, relayed to a member of a group with
+   // conditional routing. The SDK accepts it and ignores the body.
+   ConditionalHandoff = 41,
 }
 
 impl ContainerTopic
@@ -1298,11 +1306,12 @@ impl ContainerTopic
          15 => Ok(Self::TaskResult),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         26 => Ok(Self::StatefulStoreSourceBaseline),
          27 => Ok(Self::StatefulStoreSourceCut),
          28 => Ok(Self::StatefulStoreProofRecovery),
          37 => Ok(Self::StatefulMemberRetired),
          38 => Ok(Self::SingleHolder),
+         39 => Ok(Self::StatefulShardGroups),
+         41 => Ok(Self::ConditionalHandoff),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -1903,9 +1912,10 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::StatefulStoreSourceBaseline
          | ContainerTopic::StatefulStoreSourceCut
-         | ContainerTopic::StatefulStoreProofRecovery => {}
+         | ContainerTopic::StatefulStoreProofRecovery
+         | ContainerTopic::StatefulShardGroups
+         | ContainerTopic::ConditionalHandoff => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

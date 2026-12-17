@@ -500,11 +500,25 @@ export const ContainerTopic =
    CredentialsRefresh: 12,
    WormholesRefresh: 13,
    RuntimeReady: 14,
-   // 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
+   // 15-22, 24-26 and 29-36 are not SDK topics (30-36 are Prodigy-internal);
+   // parsing rejects them.
+   // Neuron -> container stateful-store authority, source cut and proof
+   // recovery. The SDK accepts them and ignores the body.
+   StatefulStoreSeedAuthority: 23,
+   StatefulStoreSourceCut: 27,
+   StatefulStoreProofRecovery: 28,
    StatefulMemberRetired: 37,
    // Neuron -> container only: this member's status for one of its
    // single-holder advertisements.
-   SingleHolder: 38
+   SingleHolder: 38,
+   // Neuron -> container only: the member's shard group and the deployment's
+   // current shard-group count, sent when the count grows. No reply; the SDK
+   // accepts it and ignores the body.
+   StatefulShardGroups: 39,
+   // 40 is container -> Neuron recovery progress, which no SDK sends yet.
+   // One encoded conditional handoff, relayed to a member of a group with
+   // conditional routing. The SDK accepts it and ignores the body.
+   ConditionalHandoff: 41
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -533,8 +547,13 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.CredentialsRefresh:
       case ContainerTopic.WormholesRefresh:
       case ContainerTopic.RuntimeReady:
+      case ContainerTopic.StatefulStoreSeedAuthority:
+      case ContainerTopic.StatefulStoreSourceCut:
+      case ContainerTopic.StatefulStoreProofRecovery:
       case ContainerTopic.StatefulMemberRetired:
       case ContainerTopic.SingleHolder:
+      case ContainerTopic.StatefulShardGroups:
+      case ContainerTopic.ConditionalHandoff:
       {
          return value
       }
@@ -2191,6 +2210,14 @@ export class NeuronHub
             const notice = decodeSingleHolderNotice(frame.payload)
             this.singleHolderStates.set(singleHolderKey(notice.role, notice.shardGroup), { known: true, generation: notice.generation, isHolder: notice.isHolder })
             this.dispatch.singleHolder(this, notice.role, notice.shardGroup, notice.generation, notice.isHolder)
+            break
+         }
+         case ContainerTopic.StatefulStoreSeedAuthority:
+         case ContainerTopic.StatefulStoreSourceCut:
+         case ContainerTopic.StatefulStoreProofRecovery:
+         case ContainerTopic.StatefulShardGroups:
+         case ContainerTopic.ConditionalHandoff:
+         {
             break
          }
          default:

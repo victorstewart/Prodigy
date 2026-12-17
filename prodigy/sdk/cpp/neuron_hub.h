@@ -422,6 +422,14 @@ enum class ContainerTopic : std::uint16_t {
   // Neuron -> container only: this member's status for one of its
   // single-holder advertisements.
   singleHolder = 38,
+  // Neuron -> container only: the member's shard group and the deployment's
+  // current shard-group count, sent when the count grows. No reply; the SDK
+  // accepts it and ignores the body.
+  statefulShardGroups = 39,
+  // 40 is container -> Neuron recovery progress, which no SDK sends yet.
+  // One encoded conditional handoff, relayed to a member of a group with
+  // conditional routing. The SDK accepts it and ignores the body.
+  conditionalHandoff = 41,
 };
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
@@ -1417,7 +1425,9 @@ static inline bool validTopic(std::uint16_t rawTopic)
 {
   return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff);
 }
 } // namespace Detail
 
@@ -2705,7 +2715,8 @@ public:
       case ContainerTopic::statefulStoreSeedAuthority:
       case ContainerTopic::statefulStoreProofRecovery:
       case ContainerTopic::statefulStoreSourceCut:
-      case ContainerTopic::statefulStoreSourceBaseline:
+      case ContainerTopic::statefulShardGroups:
+      case ContainerTopic::conditionalHandoff:
         {
           return Result::ok;
         }
