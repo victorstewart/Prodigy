@@ -1178,13 +1178,17 @@ static int testIsolatedCoreDefragLive(TestSuite& suite)
   }
   const std::string base = "/sys/fs/cgroup";
   prodigyTestRequireCgroupBoundary(base.c_str());
-  if (readText(base + "/cpuset.cpus.effective") != "0-13" || readText(base + "/cgroup.subtree_control").find("cpuset") == std::string::npos)
+  if (readText(base + "/cpuset.cpus.effective") != "0-13")
   {
-    std::fprintf(stderr, "FAIL: needs a 14-CPU guest root with cpuset enabled\n");
+    std::fprintf(stderr, "FAIL: needs a 14-CPU guest root\n");
     return EXIT_FAILURE;
   }
+  // systemd may have turned the root's cpuset off; enable it for the test
+  // and put it back as found.
+  const bool cpusetWasEnabled = readText(base + "/cgroup.subtree_control").find("cpuset") != std::string::npos;
   const std::string runner = base + "/defrag-live-runner", pool = base + "/defrag-live-pool";
-  const bool built = ::mkdir(runner.c_str(), 0755) == 0 && writeText(runner + "/cgroup.procs", "0") &&
+  const bool built = (cpusetWasEnabled || writeText(base + "/cgroup.subtree_control", "+cpuset")) &&
+                     ::mkdir(runner.c_str(), 0755) == 0 && writeText(runner + "/cgroup.procs", "0") &&
                      ::mkdir(pool.c_str(), 0755) == 0 && writeText(pool + "/cpuset.cpus", "2-13") &&
                      writeText(pool + "/cpuset.cpus.partition", "root") && writeText(pool + "/cgroup.subtree_control", "+cpuset");
   suite.expect(built && readText(pool + "/cpuset.cpus.partition") == "root", "defrag_live_builds_a_root_partition_pool");
@@ -1354,7 +1358,8 @@ static int testIsolatedCoreDefragLive(TestSuite& suite)
   ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
   (void)writeText(pool + "/cpuset.cpus.partition", "member");
   (void)writeText(base + "/cgroup.procs", "0");
-  const bool cleaned = ::rmdir(pool.c_str()) == 0 && ::rmdir(runner.c_str()) == 0;
+  bool cleaned = ::rmdir(pool.c_str()) == 0 && ::rmdir(runner.c_str()) == 0;
+  if (!cpusetWasEnabled) cleaned = writeText(base + "/cgroup.subtree_control", "-cpuset") && cleaned;
   suite.expect(cleaned, "defrag_live_removes_its_cgroups");
   std::fprintf(stderr, "ISOLATED_DEFRAG_LIVE passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
