@@ -1305,7 +1305,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   inPlaceUpdateOutcomeDeadline,
   inPlaceHealthDeadline,
   lateLaunchHealthDeadline,
-  servedReplacementBackoff
+  servedReplacementBackoff,
+  statefulTopologyGreenBootstrapStall
 };
 
 enum class LifecycleOp {
@@ -1731,6 +1732,7 @@ private:
   TimeoutPacket shardTimer;
   TimeoutPacket autoscaleTimer;
   TimeoutPacket statefulWorkerTopologyRollbackTimer;
+  TimeoutPacket statefulWorkerTopologyGreenBootstrapTimer;
   bool durableContainerLaunchPersistenceContinuationQueued = false;
 
   // A scheduled container already owns its placement reservation.  When the
@@ -4064,7 +4066,7 @@ public:
   // Mothership once while it waits. A group that lost every member stays
   // here until one returns: nothing creates an empty store where data may
   // have been served.
-  bytell_hash_set<uint32_t> seedlessPendingGroupsReported;
+  bytell_hash_map<uint32_t, int64_t> seedlessPendingGroupsReported;
 
   void reportSeedlessPendingReplacements(void)
   {
@@ -4072,15 +4074,15 @@ public:
     for (uint32_t group : pendingReplacementGroups)
       if (group < nShardGroups && !statefulSeedSourceAvailable(group) &&
           (!previous || !previous->statefulSeedSourceAvailable(group))) waiting.insert(group);
-    bytell_hash_set<uint32_t> reported;
-    for (uint32_t group : seedlessPendingGroupsReported)
-      if (waiting.contains(group)) reported.insert(group);
+    bytell_hash_map<uint32_t, int64_t> reported;
+    for (const auto& [group, sinceMs] : seedlessPendingGroupsReported)
+      if (waiting.contains(group)) reported.insert_or_assign(group, sinceMs);
     seedlessPendingGroupsReported = std::move(reported);
     if (thisBrain == nullptr) return;
     for (uint32_t group : waiting)
     {
       if (seedlessPendingGroupsReported.contains(group)) continue;
-      seedlessPendingGroupsReported.insert(group);
+      seedlessPendingGroupsReported.insert_or_assign(group, Time::now<TimeResolution::ms>());
       const uint32_t missing = uint32_t(std::count(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), group));
       const uint32_t present = uint32_t(containersByShardGroup.countEntriesFor(group));
       String message;
@@ -4089,6 +4091,27 @@ public:
       basics_log("placePendingReplacements seedless deploymentID=%llu shardGroup=%u missing=%u present=%u\n",
                  (unsigned long long)plan.config.deploymentID(), unsigned(group), unsigned(missing), unsigned(present));
       thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+  }
+
+  // Each held group in the deployment report: fail-closed, named, and how
+  // long it has waited.
+  void reportSeedlessPendingGroups(DeploymentStatusReport& report, int64_t nowMs)
+  {
+    Vector<uint32_t> groups;
+    for (const auto& [group, sinceMs] : seedlessPendingGroupsReported) { (void)sinceMs; groups.push_back(group); }
+    std::sort(groups.begin(), groups.end());
+    for (uint32_t group : groups)
+    {
+      const uint32_t missing = uint32_t(std::count(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), group));
+      const uint32_t present = uint32_t(containersByShardGroup.countEntriesFor(group));
+      const int64_t sinceMs = seedlessPendingGroupsReported.find(group)->second;
+      String line = {};
+      line.snprintf<"shard group {itoa} held for {itoa} ms: {itoa} missing members, {itoa} present, no healthy member to seed them and none is created empty; operator action required"_ctv>(
+          group, uint64_t(std::max<int64_t>(nowMs - sinceMs, 0)), missing, present);
+      if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(line);
     }
   }
 
@@ -5777,6 +5800,7 @@ public:
                    unsigned(statefulWorkerTopologyLockedShardGroups.size()));
 
     persistStatefulWorkerTopologyUpgradeOperation();
+    restartStatefulWorkerTopologyGreenBootstrapWatch(statefulWorkerTopologyUpgradePhaseChangedAtMs);
     resumeStatefulTopologyRetirement();
   }
 
@@ -6229,6 +6253,7 @@ public:
     {
       statefulWorkerTopologyUpgradePhase = authority.phase;
       statefulWorkerTopologyUpgradePhaseChangedAtMs = Time::now<TimeResolution::ms>();
+      restartStatefulWorkerTopologyGreenBootstrapWatch(statefulWorkerTopologyUpgradePhaseChangedAtMs);
     }
     for (const auto& desired : states)
     {
@@ -6788,6 +6813,8 @@ public:
                    (unsigned long long)containers.size());
     reconcileStatefulWorkerTopologyUpgradeContainers();
     armStatefulWorkerTopologyUpgradeRollbackTimer();
+    // A takeover restarts the window: this Brain saw no progress before it.
+    restartStatefulWorkerTopologyGreenBootstrapWatch(Time::now<TimeResolution::ms>());
     return true;
   }
 
@@ -7350,6 +7377,7 @@ public:
   void clearStatefulWorkerTopologyUpgradeOperation(void)
   {
     cancelStatefulWorkerTopologyUpgradeRollbackTimer();
+    cancelStatefulWorkerTopologyGreenBootstrapWatch();
 
     bytell_hash_set<uint32_t> lockedShardGroups = statefulWorkerTopologyLockedShardGroups;
     for (ContainerView *container : containers)
@@ -7697,6 +7725,179 @@ private:
       if (containerHasStatefulWorkerTopologyCutoverBarrier(container)) ++barrier;
     }
   }
+
+public:
+
+  // Green bootstrap has no fixed deadline: seeding takes as long as the data
+  // needs. It fails when nothing advances for the application's recovery
+  // stall window (prodigyRecoveryStallMs): no green member launches, turns
+  // healthy and runtime-ready, reports its cutover barrier, or advances its
+  // own recovery. The failure is reported, naming what each member lacks;
+  // blue keeps serving and nothing is retired, and a late signal still cuts
+  // over.
+  void cancelStatefulWorkerTopologyGreenBootstrapWatch(void)
+  {
+    if (statefulWorkerTopologyGreenBootstrapTimer.isLive())
+    {
+      Ring::queueCancelTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
+      statefulWorkerTopologyGreenBootstrapTimer.clear();
+    }
+    statefulWorkerTopologyGreenLastAdvanceMs = 0;
+    statefulWorkerTopologyGreenSeenObserved = 0;
+    statefulWorkerTopologyGreenSeenReady = 0;
+    statefulWorkerTopologyGreenSeenBarrier = 0;
+    statefulWorkerTopologyGreenBootstrapStall.clear();
+  }
+
+  void restartStatefulWorkerTopologyGreenBootstrapWatch(int64_t sinceMs)
+  {
+    cancelStatefulWorkerTopologyGreenBootstrapWatch();
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap) return;
+    uint32_t expected = 0;
+    statefulWorkerTopologyGreenBootstrapCounts(expected, statefulWorkerTopologyGreenSeenObserved,
+        statefulWorkerTopologyGreenSeenReady, statefulWorkerTopologyGreenSeenBarrier);
+    statefulWorkerTopologyGreenLastAdvanceMs = sinceMs > 0 ? sinceMs : Time::now<TimeResolution::ms>();
+    armStatefulWorkerTopologyGreenBootstrapTimer(Time::now<TimeResolution::ms>());
+  }
+
+  int64_t statefulWorkerTopologyGreenBootstrapDeadlineMs(void) const
+  {
+    return statefulWorkerTopologyGreenLastAdvanceMs + prodigyRecoveryStallMs(plan.config);
+  }
+
+  void armStatefulWorkerTopologyGreenBootstrapTimer(int64_t nowMs)
+  {
+    if (statefulWorkerTopologyGreenBootstrapTimer.isLive() || Ring::getRingFD() <= 0) return;
+    const int64_t remainingMs = std::max<int64_t>(statefulWorkerTopologyGreenBootstrapDeadlineMs() - nowMs, 1);
+    statefulWorkerTopologyGreenBootstrapTimer.setTimeoutMs(uint64_t(remainingMs));
+    statefulWorkerTopologyGreenBootstrapTimer.dispatcher = this;
+    statefulWorkerTopologyGreenBootstrapTimer.flags = uint64_t(DeploymentTimeoutFlags::statefulTopologyGreenBootstrapStall);
+    Ring::queueTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
+  }
+
+  // What each locked group and green member still lacks for cutover.
+  String statefulWorkerTopologyGreenBootstrapMissing(void) const
+  {
+    String missing = {};
+    auto append = [&](const String& item) {
+      if (missing.size() + 2 + item.size() > 2048) return;
+      if (missing.size()) missing.append(", "_ctv);
+      missing.append(item);
+    };
+    for (uint32_t group : statefulWorkerTopologyLockedShardGroups)
+    {
+      uint32_t launched = 0;
+      for (const ContainerView *container : containers)
+      {
+        if (container == nullptr || container->shardGroup != group ||
+            containerUsesStatefulWorkerTopologyUpgradeTarget(container) == false) continue;
+        ++launched;
+        String uuid = {};
+        uuid.assignItoh(container->uuid);
+        String item = {};
+        if (container->state != ContainerState::healthy)
+          item.snprintf<"member {} is not healthy"_ctv>(uuid);
+        else if (container->runtimeReady == false)
+          item.snprintf<"member {} is not runtime-ready"_ctv>(uuid);
+        else if (container->statefulTopologyCutoverReady == false)
+          item.snprintf<"member {} has not reported runtime.stateful.topology.cutover.ready"_ctv>(uuid);
+        else if (container->statefulTopologyCutoverSourceEpoch != statefulWorkerTopologyUpgradeSourceEpoch)
+          item.snprintf<"member {} reports runtime.stateful.topology.cutover.source_epoch {itoa}, not {itoa}"_ctv>(
+              uuid, container->statefulTopologyCutoverSourceEpoch, statefulWorkerTopologyUpgradeSourceEpoch);
+        else if (container->statefulTopologyCutoverTargetEpoch != statefulWorkerTopologyUpgradeTargetEpoch)
+          item.snprintf<"member {} reports runtime.stateful.topology.cutover.target_epoch {itoa}, not {itoa}"_ctv>(
+              uuid, container->statefulTopologyCutoverTargetEpoch, statefulWorkerTopologyUpgradeTargetEpoch);
+        else continue;
+        append(item);
+      }
+      if (launched < 3)
+      {
+        String item = {};
+        item.snprintf<"shard group {itoa} has {itoa} of 3 green members launched"_ctv>(group, launched);
+        append(item);
+      }
+    }
+    return missing;
+  }
+
+  void checkStatefulWorkerTopologyGreenBootstrapProgress(int64_t nowMs)
+  {
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap ||
+        statefulWorkerTopologyGreenLastAdvanceMs <= 0) return;
+    uint32_t expected = 0, observed = 0, ready = 0, barrier = 0;
+    statefulWorkerTopologyGreenBootstrapCounts(expected, observed, ready, barrier);
+    bool advanced = observed > statefulWorkerTopologyGreenSeenObserved || ready > statefulWorkerTopologyGreenSeenReady ||
+                    barrier > statefulWorkerTopologyGreenSeenBarrier;
+    int64_t lastAdvanceMs = advanced ? nowMs : statefulWorkerTopologyGreenLastAdvanceMs;
+    for (const ContainerView *container : containers)
+      if (container != nullptr && statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) &&
+          containerUsesStatefulWorkerTopologyUpgradeTarget(container) && container->recoveryProgressReported &&
+          container->recoveryLastAdvanceMs > lastAdvanceMs) lastAdvanceMs = container->recoveryLastAdvanceMs;
+    statefulWorkerTopologyGreenSeenObserved = observed;
+    statefulWorkerTopologyGreenSeenReady = ready;
+    statefulWorkerTopologyGreenSeenBarrier = barrier;
+    if (lastAdvanceMs > statefulWorkerTopologyGreenLastAdvanceMs)
+    {
+      statefulWorkerTopologyGreenLastAdvanceMs = lastAdvanceMs;
+      statefulWorkerTopologyGreenBootstrapStall.clear();
+    }
+    else if (nowMs >= statefulWorkerTopologyGreenBootstrapDeadlineMs() && statefulWorkerTopologyGreenBootstrapStall.empty())
+    {
+      String missing = statefulWorkerTopologyGreenBootstrapMissing();
+      if (missing.empty()) missing.assign("cutover is ready but has not committed"_ctv);
+      statefulWorkerTopologyGreenBootstrapStall.assign(missing);
+      String message = {};
+      message.snprintf<"worker topology upgrade failed in green bootstrap: nothing advanced for {itoa} ms ({itoa} of {itoa} green members launched, {itoa} healthy and runtime-ready, {itoa} reporting the cutover barrier); missing: {}. Blue keeps serving; operator action required"_ctv>(
+          uint64_t(nowMs - statefulWorkerTopologyGreenLastAdvanceMs), observed, expected, ready, barrier, missing);
+      std::fprintf(stderr, "stateful topology green bootstrap stalled deploymentID=%llu: %s\n",
+                   (unsigned long long)plan.config.deploymentID(), message.c_str());
+      if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    // Keep watching: a later advance clears the failure, and cutover still
+    // commits if every barrier arrives.
+    const int64_t deadlineMs = statefulWorkerTopologyGreenBootstrapDeadlineMs();
+    if (statefulWorkerTopologyGreenBootstrapStall.empty() == false || deadlineMs <= nowMs)
+    {
+      if (statefulWorkerTopologyGreenBootstrapTimer.isLive() || Ring::getRingFD() <= 0) return;
+      statefulWorkerTopologyGreenBootstrapTimer.setTimeoutMs(uint64_t(prodigyRecoveryStallMs(plan.config)));
+      statefulWorkerTopologyGreenBootstrapTimer.dispatcher = this;
+      statefulWorkerTopologyGreenBootstrapTimer.flags = uint64_t(DeploymentTimeoutFlags::statefulTopologyGreenBootstrapStall);
+      Ring::queueTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
+      return;
+    }
+    armStatefulWorkerTopologyGreenBootstrapTimer(nowMs);
+  }
+
+  // The deployment report's line for a worker topology upgrade: its phase,
+  // how far green has come, and the stall deadline or the failure.
+  void reportStatefulWorkerTopologyUpgrade(DeploymentStatusReport& report, int64_t nowMs) const
+  {
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false) return;
+    String line = {};
+    const uint64_t sinceMs = uint64_t(std::max<int64_t>(nowMs - statefulWorkerTopologyUpgradePhaseChangedAtMs, 0));
+    if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
+    {
+      uint32_t expected = 0, observed = 0, ready = 0, barrier = 0;
+      statefulWorkerTopologyGreenBootstrapCounts(expected, observed, ready, barrier);
+      if (statefulWorkerTopologyGreenBootstrapStall.size())
+        line.snprintf<"worker topology upgrade failed in greenBootstrap after {itoa} ms: {itoa} of {itoa} green launched, {itoa} ready, {itoa} with cutover barrier; missing: {}; operator action required"_ctv>(
+            sinceMs, observed, expected, ready, barrier, statefulWorkerTopologyGreenBootstrapStall);
+      else
+        line.snprintf<"worker topology upgrade greenBootstrap for {itoa} ms: {itoa} of {itoa} green launched, {itoa} ready, {itoa} with cutover barrier; fails if nothing advances in {itoa} ms"_ctv>(
+            sinceMs, observed, expected, ready, barrier,
+            uint64_t(std::max<int64_t>(statefulWorkerTopologyGreenBootstrapDeadlineMs() - nowMs, 0)));
+    }
+    else if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
+      line.snprintf<"worker topology upgrade blueDraining for {itoa} ms"_ctv>(sinceMs);
+    else return;
+    if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+    if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+    report.rolloutHold.append(line);
+  }
+
+private:
 
   bool statefulWorkerTopologyUpgradeGreenReadyForCutover(void) const
   {
@@ -9334,6 +9535,7 @@ public:
     Ring::abandonTimeout(&shardTimer);
     Ring::abandonTimeout(&autoscaleTimer);
     Ring::abandonTimeout(&statefulWorkerTopologyRollbackTimer);
+    Ring::abandonTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
     Ring::abandonTimeout(&inPlaceUpdateOutcomeTimer);
     Ring::abandonTimeout(&inPlaceHealthTimer);
     Ring::abandonTimeout(&lateLaunchHealthTimer);
@@ -12158,6 +12360,14 @@ public:
   uint32_t statefulWorkerTopologyUpgradeTargetMemoryMB = 0;
   uint32_t statefulWorkerTopologyUpgradeTargetStorageMB = 0;
   int64_t statefulWorkerTopologyUpgradePhaseChangedAtMs = 0;
+  // Green bootstrap progress, sampled at each stall check: the last time any
+  // count rose or a green member's recovery advanced, the counts then seen,
+  // and, once nothing advanced for a whole stall window, what is missing.
+  int64_t statefulWorkerTopologyGreenLastAdvanceMs = 0;
+  uint32_t statefulWorkerTopologyGreenSeenObserved = 0;
+  uint32_t statefulWorkerTopologyGreenSeenReady = 0;
+  uint32_t statefulWorkerTopologyGreenSeenBarrier = 0;
+  String statefulWorkerTopologyGreenBootstrapStall;
   bytell_hash_set<uint32_t> statefulWorkerTopologyLockedShardGroups;
   uint16_t deferredStatefulTargetLogicalCores = 0;
   uint32_t deferredStatefulTargetMemoryMB = 0;
@@ -12507,6 +12717,12 @@ public:
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
         {
           statefulWorkerTopologyUpgradeRollbackWindowExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::statefulTopologyGreenBootstrapStall:
+        {
+          statefulWorkerTopologyGreenBootstrapTimer.clear();
+          checkStatefulWorkerTopologyGreenBootstrapProgress(Time::now<TimeResolution::ms>());
           break;
         }
       case DeploymentTimeoutFlags::inPlaceUpdateOutcomeDeadline:
@@ -13836,13 +14052,10 @@ public:
     PRODIGY_DEBUG_FLUSH();
 
     // A Neuron that holds a member's in-place recovery (a per-member storage
-    // hold) reports it as a failure without restart. That says nothing
-    // about the member's launch health; the late-health grace never claims
-    // it.
-    static constexpr std::string_view inPlaceRecoveryHeld = "in-place recovery held: ";
-    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal &&
-        !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
-          std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
+    // hold) reports it with prodigyContainerRecoveryHeldSignal. That says
+    // nothing about the member's launch health; the late-health grace never
+    // claims it. The signal is the only marker: the report text is for people.
+    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal;
     const bool wasHeld = lateLaunchHealthGrace(container->uuid) != nullptr;
     const auto waiting = waitingOnContainers.find(container);
     const bool heldAwaitedLaunch = lateHealthReport && wasHeld && canJudgeLateLaunchHealth() &&
@@ -19177,6 +19390,8 @@ public:
     }
     reportRecoveryPendingInventory(report);
     reportMemberRecovery(report);
+    reportStatefulWorkerTopologyUpgrade(report, Time::now<TimeResolution::ms>());
+    reportSeedlessPendingGroups(report, Time::now<TimeResolution::ms>());
 
     if (failureReports.size() <= maxFailureReports)
     {

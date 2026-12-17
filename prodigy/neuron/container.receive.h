@@ -1,5 +1,6 @@
 #pragma once
 
+#include <prodigy/child.process.signal.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <sys/file.h>
 #include <sys/random.h>
@@ -146,7 +147,7 @@ namespace ProdigyReceive
       }
     }
 
-    if (kill(creatorPID, 0) == 0)
+    if (prodigySignalProcess(creatorPID, 0) == 0)
     {
       return true;
     }

@@ -15,6 +15,20 @@ foreach(REQUIRED IN ITEMS
    endif()
 endforeach()
 
+# A container with a background or isolated child delegates cpu, memory and
+# pids to them, so each child has its own memory.peak and limits; launch
+# fails if the slice refuses the controllers. Adoption after a Neuron
+# restart reopens the same children, whose controllers the kernel keeps.
+foreach(REQUIRED IN ITEMS
+   "if (isolatedChildren > 0 || backgroundChild)"
+   "const String controllers = \"+cpu +memory +pids\"_ctv;"
+   "middirfd, \"cgroup.subtree_control\"_ctv, controllers) != int(controllers.size()))")
+   string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "container child cgroups must get the memory controller: missing ${REQUIRED}")
+   endif()
+endforeach()
+
 foreach(REQUIRED IN ITEMS
    "const char *overcommit = getenv(\"PRODIGY_DEV_TEST_OVERCOMMIT_CPUS\")")
    string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
@@ -55,8 +69,10 @@ endforeach()
 
 # Every rewrite of a dedicated container's cores reads its partition back and
 # restores the previous range when the kernel reports it invalid. The defrag
-# in allocateCores moves cores only through prodigyMoveDedicatedCoresAt, which
-# also re-pins the container's pinned threads; applyContainerCPUCoreTarget
+# behind allocateCores moves cores only through prodigyMoveDedicatedCoresAt,
+# which also re-pins the container's pinned threads, and runs it on the
+# artifact worker: the freeze waits up to a second for the kernel, which Ring
+# must never do. applyContainerCPUCoreTarget
 # writes and restores itself. A new cpuset.cpus write site must join this
 # list with the same guard.
 function(prodigy_function_body FUNCTION OUT)
@@ -69,11 +85,12 @@ function(prodigy_function_body FUNCTION OUT)
    string(SUBSTRING "${BODY}" 0 ${END} BODY)
    set(${OUT} "${BODY}" PARENT_SCOPE)
 endfunction()
-prodigy_function_body("static bool allocateCores(" DEFRAG)
-foreach(REQUIRED IN ITEMS "prodigyMoveDedicatedCoresAt(slicefd, index, holeIndex, ownerCores, prodigyTestClusterOvercommitsCPUs() == false, failure)")
+prodigy_function_body("static ProdigyHostTask<bool> defragIsolatedCores(" DEFRAG)
+foreach(REQUIRED IN ITEMS "co_await runStorageStepOnWorker("
+                          "prodigyMoveDedicatedCoresAt(slicefd, index, holeIndex, ownerCores, requirePartition, reason)")
    string(FIND "${DEFRAG}" "${REQUIRED}" POSITION)
    if(POSITION EQUAL -1)
-      message(FATAL_ERROR "allocateCores must move cores through prodigyMoveDedicatedCoresAt: missing ${REQUIRED}")
+      message(FATAL_ERROR "the isolated-core defrag must move cores through prodigyMoveDedicatedCoresAt on the artifact worker: missing ${REQUIRED}")
    endif()
 endforeach()
 foreach(FORBIDDEN IN ITEMS "sched_setaffinity" "sched_getaffinity" "\"cpuset.cpus\"_ctv")

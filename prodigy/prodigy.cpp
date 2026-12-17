@@ -1758,6 +1758,17 @@ public:
       return;
     }
 
+    submitStagedBundleDigestForExec(bundleExecExpectedSHA256, std::move(persistForExec), std::move(finish), 0);
+  }
+
+  // The staged bundle digest check runs on the artifact worker. A full worker
+  // queue refuses the submission before anything runs; that is backpressure,
+  // not a failed exec preparation, so wait for a slot and resubmit (bounded).
+  // A refused prepare is never retried by anyone else on the coordinator's own
+  // exec path, so failing here would strand the rollout on the source build.
+  void submitStagedBundleDigestForExec(String expectedDigest, std::function<void()> persistForExec,
+                                       std::function<void(bool, String)> finish, uint32_t slotWaits)
+  {
     struct StagedBundleDigest
     {
       bool computed = false;
@@ -1765,7 +1776,6 @@ public:
       String failure = {};
     };
     auto stagedDigest = std::make_shared<StagedBundleDigest>();
-    const String expectedDigest = bundleExecExpectedSHA256;
     const String stagedPath = prodigyStagedBundlePath();
     const bool admitted = artifactIO->submit(0,
         [stagedDigest, stagedPath] {
@@ -1784,10 +1794,24 @@ public:
         [finish](std::exception_ptr) mutable {
           finish(false, "approved staged bundle digest worker failed"_ctv);
         });
-    if (!admitted)
+    if (admitted) return;
+    if (artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity &&
+        slotWaits < maximumUpdateSelfPersistenceBackpressureDeferrals)
     {
-      finish(false, "approved staged bundle digest admission rejected"_ctv);
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      artifactIO->whenJobSlotAvailable(
+          [this, lifetime, expectedDigest, persistForExec, finish, next = slotWaits + 1](bool available) mutable {
+            if (lifetime.expired()) return;
+            if (!available)
+            {
+              finish(false, "approved staged bundle digest worker stopped"_ctv);
+              return;
+            }
+            submitStagedBundleDigestForExec(expectedDigest, std::move(persistForExec), std::move(finish), next);
+          });
+      return;
     }
+    finish(false, "approved staged bundle digest admission rejected"_ctv);
   }
 
   bool quiescePersistenceForBundleExec() override

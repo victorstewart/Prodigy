@@ -10094,7 +10094,7 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
       const uint128_t uuid = member ? member->uuid : 0;
       const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
       if (member)
-        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), 0,
+        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal,
             "in-place recovery held: retirement of a root is still in progress"_ctv, false);
       suite.expect(awaited && h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 &&
                        h.deployment.lateLaunchHealthGrace(uuid) == nullptr,
@@ -20202,6 +20202,75 @@ int main(void)
     suite.expect(deployment.statefulShardGroupGrowthReady(&heldReason) == false &&
                      stringContains(heldReason, "0 of 9 green members launched, 0 healthy and runtime-ready, 0 reporting the cutover barrier"),
                  "stateful_worker_topology_green_bootstrap_hold_names_missing_cutover_barriers");
+  }
+
+  {
+    // A green member that never publishes its cutover barrier: the wait
+    // fails after one recovery-stall window with no advance, the report
+    // names the missing signal, and a late barrier still clears it.
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.msRecoveryStall = 1000;
+    deployment.nShardGroups = 1;
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    const int64_t armedAtMs = deployment.statefulWorkerTopologyGreenLastAdvanceMs;
+    ContainerView green[3];
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      green[index].uuid = 0x7713000 + index;
+      green[index].isStateful = true;
+      green[index].shardGroup = 0;
+      green[index].state = ContainerState::healthy;
+      green[index].runtimeReady = true;
+      green[index].explicitStatefulTopology.operationID = deployment.statefulWorkerTopologyUpgradeOperationID;
+      green[index].explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
+      deployment.containers.insert(&green[index]);
+    }
+    // Two members publish the barrier; the third never does.
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      green[index].statefulTopologyCutoverReady = true;
+      green[index].statefulTopologyCutoverSourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
+      green[index].statefulTopologyCutoverTargetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
+    }
+    auto hold = [&](int64_t nowMs) {
+      DeploymentStatusReport report = {};
+      deployment.reportStatefulWorkerTopologyUpgrade(report, nowMs);
+      return report.rolloutHold;
+    };
+    deployment.checkStatefulWorkerTopologyGreenBootstrapProgress(armedAtMs + 500);
+    suite.expect(deployment.statefulWorkerTopologyGreenBootstrapStall.empty() &&
+                     deployment.statefulWorkerTopologyGreenLastAdvanceMs == armedAtMs + 500,
+                 "stateful_worker_topology_green_bootstrap_launch_counts_as_progress");
+    suite.expect(stringContains(hold(armedAtMs + 600), "worker topology upgrade greenBootstrap for") &&
+                     stringContains(hold(armedAtMs + 600), "3 of 3 green launched, 3 ready, 2 with cutover barrier; fails if nothing advances in 900 ms"),
+                 "stateful_worker_topology_report_shows_green_bootstrap_phase_and_deadline");
+    deployment.checkStatefulWorkerTopologyGreenBootstrapProgress(armedAtMs + 1400);
+    suite.expect(deployment.statefulWorkerTopologyGreenBootstrapStall.empty(),
+                 "stateful_worker_topology_green_bootstrap_waits_out_the_stall_window");
+    deployment.checkStatefulWorkerTopologyGreenBootstrapProgress(armedAtMs + 1600);
+    String missing = {};
+    missing.assign("member "_ctv);
+    String uuid = {};
+    uuid.assignItoh(green[2].uuid);
+    missing.append(uuid);
+    missing.append(" has not reported runtime.stateful.topology.cutover.ready"_ctv);
+    suite.expect(deployment.statefulWorkerTopologyGreenBootstrapStall.equals(missing),
+                 "stateful_worker_topology_green_bootstrap_stall_names_the_missing_signal");
+    suite.expect(stringContains(hold(armedAtMs + 1700), "worker topology upgrade failed in greenBootstrap") &&
+                     stringContains(hold(armedAtMs + 1700), "operator action required"),
+                 "stateful_worker_topology_report_shows_green_bootstrap_failure");
+    suite.expect(deployment.statefulWorkerTopologyUpgradePhase == ApplicationDeployment::StatefulWorkerTopologyUpgradePhase::greenBootstrap &&
+                     deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
+                 "stateful_worker_topology_green_bootstrap_failure_retires_nothing");
+    green[2].statefulTopologyCutoverReady = true;
+    green[2].statefulTopologyCutoverSourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
+    green[2].statefulTopologyCutoverTargetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
+    deployment.checkStatefulWorkerTopologyGreenBootstrapProgress(armedAtMs + 2700);
+    suite.expect(deployment.statefulWorkerTopologyGreenBootstrapStall.empty() &&
+                     deployment.statefulWorkerTopologyGreenBootstrapMissing().empty(),
+                 "stateful_worker_topology_late_barrier_clears_the_green_bootstrap_failure");
+    deployment.containers.clear();
   }
 
   {

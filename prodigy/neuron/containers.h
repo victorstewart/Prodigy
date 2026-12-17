@@ -1489,6 +1489,10 @@ public:
   // True while lcores names a span this container holds in the Neuron's core
   // table; only then may it be released, and only once.
   bool isolatedCoresHeld = false;
+  // A defrag is moving this span on the artifact worker: the table holds both
+  // the old and the new cores, and a release waits for the move to finish.
+  bool isolatedCoresMoving = false;
+  bool isolatedCoresReleaseAfterMove = false;
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
   int backgroundChildCgroup = -1; // `background` beside the leaf when the plan asks for it
@@ -3948,8 +3952,9 @@ public:
 };
 
 // Defragmentation must move only containers that really hold an isolated
-// core span. A shared-CPU container never assigns lcores[], and the requester
-// may hold a partial probe left by a failed findAvailableCoreSpan().
+// core span. A shared-CPU container never assigns lcores[], the requester
+// may hold a partial probe left by a failed findAvailableCoreSpan(), and a
+// container whose span was released keeps its stale lcores[].
 template <typename ContainerMap>
 static inline Container *prodigyIsolatedCoreSpanOwnerAt(const ContainerMap& containers, uint16_t coreIndex, const Container *requester)
 {
@@ -3957,12 +3962,69 @@ static inline Container *prodigyIsolatedCoreSpanOwnerAt(const ContainerMap& cont
   {
     (void)uuid;
     if (candidate != nullptr && candidate != requester && candidate->plan.usesIsolatedCPUs() &&
-        candidate->plan.logicalCores() > 0 && candidate->lcores[0] == coreIndex)
+        candidate->isolatedCoresHeld && candidate->plan.logicalCores() > 0 && candidate->lcores[0] == coreIndex)
     {
       return candidate;
     }
   }
   return nullptr;
+}
+
+// One compaction step of the isolated-core table: owner's count cores move
+// from [from, from + count) to [to, to + count), to < from.
+struct ProdigyIsolatedCoreDefragStep {
+  Container *owner = nullptr;
+  uint16_t from = 0, to = 0, count = 0;
+};
+
+// Packs spans toward the reserved cores, as allocateCores always has: the
+// next span with a gap before it moves left into the gap. An owner fixed(owner)
+// keeps its place and packing resumes after it, as does one whose gap holds a
+// core that is neither free nor its own.
+template <typename ContainerMap, typename Fixed>
+static inline ProdigyIsolatedCoreDefragStep prodigyNextIsolatedCoreDefragStep(const uint16_t *table, uint16_t coreCount, uint16_t reserved,
+                                                                               const ContainerMap& containers, const Container *requester,
+                                                                               Fixed&& fixed)
+{
+  uint16_t holeIndex = reserved;
+  for (uint16_t index = reserved; index < coreCount;)
+  {
+    Container *owner = table[index] == 0 ? nullptr : prodigyIsolatedCoreSpanOwnerAt(containers, index, requester);
+    const uint32_t cores = owner ? owner->plan.logicalCores() : 0;
+    if (owner == nullptr || cores == 0 || cores > 256)
+    {
+      index++;
+      continue;
+    }
+    bool movable = index != holeIndex && fixed(owner) == false;
+    for (uint16_t core = holeIndex; movable && core < index; core++) movable = table[core] == 0;
+    if (movable) return {owner, index, holeIndex, uint16_t(cores)};
+    holeIndex = uint16_t(index + cores);
+    index = uint16_t(index + cores);
+  }
+  return {};
+}
+
+// While a step runs, the table holds the owner's old cores and the free cores
+// it moves into, so nothing else is granted either range.
+static inline void prodigyBeginIsolatedCoreMove(uint16_t *table, const ProdigyIsolatedCoreDefragStep& step)
+{
+  for (uint16_t core = step.to; core < step.from && core < step.to + step.count; core++) table[core] = step.count;
+}
+
+// Books the step's outcome: a move frees the old cores the new range does not
+// cover and renames the owner's span; a failed move frees the gap again.
+static inline void prodigyFinishIsolatedCoreMove(uint16_t *table, const ProdigyIsolatedCoreDefragStep& step, bool moved)
+{
+  if (moved)
+  {
+    for (uint16_t core = std::max<uint16_t>(step.from, uint16_t(step.to + step.count)); core < step.from + step.count; core++) table[core] = 0;
+    for (uint16_t index = 0; index < step.count; index++) step.owner->lcores[index] = uint16_t(step.to + index);
+  }
+  else
+  {
+    for (uint16_t core = step.to; core < step.from && core < step.to + step.count; core++) table[core] = 0;
+  }
 }
 
 // Unit tests point failed-container records below their own private root so a
@@ -5521,7 +5583,7 @@ public:
     }
 
     int status = 0;
-    if (timedOut) (void)kill(pid, SIGKILL);
+    if (timedOut) (void)prodigySignalProcess(pid, SIGKILL);
     const bool succeeded = waitBoundedChild(pid, status, timedOut ? Time::now<TimeResolution::ms>() : deadlineMs);
     if (timedOut || (!succeeded && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL &&
                      Time::now<TimeResolution::ms>() >= deadlineMs))
@@ -11849,7 +11911,7 @@ public:
 
   // The master scheduler should target machines with enough cores; the local
   // neuron still fails closed if its cgroup CPU view or bookkeeping disagrees.
-  static bool allocateCores(Container *container)
+  static ProdigyHostTask<bool> allocateCores(Container *container)
   {
     uint32_t requestedCores = container->plan.logicalCores();
     if (requestedCores == 0 || requestedCores > 256 || thisNeuron->lcoreCount <= nReservedCores || requestedCores > thisNeuron->lcoreCount - nReservedCores)
@@ -11860,101 +11922,26 @@ public:
                    unsigned(thisNeuron->lcoreCount),
                    unsigned(nReservedCores));
       std::fflush(stderr);
-      return false;
+      co_return false;
     }
 
-    if (findAvailableCoreSpan(container) == false) // we need to defrag
+    if (findAvailableCoreSpan(container) == false && co_await defragIsolatedCores(container) == false)
     {
-      uint16_t holeIndex = nReservedCores;
-
-      // compact leftwise
-      for (uint16_t index = nReservedCores; index < thisNeuron->lcoreCount;)
-      {
-        if (thisNeuron->lcores[index] == 0) // hole
-        {
-          // we found our first hole, this is our starting point to compact into
-          index++;
-        }
-        else // has a process into it
-        {
-          // shift the process to the hole index, then reset the new hole index to the new process tail
-
-          Container *owner = prodigyIsolatedCoreSpanOwnerAt(thisNeuron->containers, index, container);
-
-          uint32_t ownerRequestedCores = owner ? owner->plan.logicalCores() : 0;
-          if (owner == nullptr || ownerRequestedCores == 0 || ownerRequestedCores > 256)
-          {
-            index++;
-            continue;
-          }
-
-          uint16_t ownerCores = uint16_t(ownerRequestedCores);
-          if (index != holeIndex)
-          {
-            // Move the owner's cores left into the hole, keeping each of its
-            // pinned threads on the corresponding core. Bookkeeping follows
-            // only a move the kernel accepted.
-            String path;
-            prodigyContainerCgroupSlicePath(owner->name, path);
-            const int slicefd = Filesystem::openDirectoryAt(-1, path);
-            std::string failure = "cannot open the container's cgroup";
-            const bool moved = slicefd >= 0 &&
-                prodigyMoveDedicatedCoresAt(slicefd, index, holeIndex, ownerCores, prodigyTestClusterOvercommitsCPUs() == false, failure);
-            if (slicefd >= 0)
-            {
-              close(slicefd);
-            }
-            if (moved && failure.empty() == false)
-            {
-              std::fprintf(stderr, "allocateCores defrag moved container %s: %s\n", owner->name.c_str(), failure.c_str());
-              std::fflush(stderr);
-            }
-            if (moved == false)
-            {
-              // The owner stays where it was; stop compacting past it. The
-              // allocation below then fails closed if no span is left.
-              std::fprintf(stderr, "allocateCores defrag left container %s on cores %u-%u: %s\n",
-                           owner->name.c_str(), unsigned(index), unsigned(index + ownerCores - 1), failure.c_str());
-              std::fflush(stderr);
-              holeIndex = uint16_t(index + ownerCores);
-              index = uint16_t(index + ownerCores);
-              continue;
-            }
-
-            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-            {
-              thisNeuron->lcores[uint16_t(index + subIndex)] = 0;
-            }
-            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-            {
-              owner->lcores[subIndex] = uint16_t(holeIndex + subIndex);
-              thisNeuron->lcores[uint16_t(holeIndex + subIndex)] = ownerCores;
-            }
-          }
-
-          holeIndex = uint16_t(holeIndex + ownerCores);
-          index = uint16_t(index + ownerCores);
-        }
-      }
-
-      if (findAvailableCoreSpan(container) == false)
-      {
-        std::fprintf(stderr,
-                     "allocateCores rejected request=%u lcoreCount=%u reserved=%u reason=no-contiguous-span lcores[0..7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
-                     unsigned(requestedCores),
-                     unsigned(thisNeuron->lcoreCount),
-                     unsigned(nReservedCores),
-                     unsigned(thisNeuron->lcores[0]),
-                     unsigned(thisNeuron->lcores[1]),
-                     unsigned(thisNeuron->lcores[2]),
-                     unsigned(thisNeuron->lcores[3]),
-                     unsigned(thisNeuron->lcores[4]),
-                     unsigned(thisNeuron->lcores[5]),
-                     unsigned(thisNeuron->lcores[6]),
-                     unsigned(thisNeuron->lcores[7]));
-        std::fflush(stderr);
-        return false;
-      }
+      std::fprintf(stderr,
+                   "allocateCores rejected request=%u lcoreCount=%u reserved=%u reason=no-contiguous-span lcores[0..7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
+                   unsigned(requestedCores),
+                   unsigned(thisNeuron->lcoreCount),
+                   unsigned(nReservedCores),
+                   unsigned(thisNeuron->lcores[0]),
+                   unsigned(thisNeuron->lcores[1]),
+                   unsigned(thisNeuron->lcores[2]),
+                   unsigned(thisNeuron->lcores[3]),
+                   unsigned(thisNeuron->lcores[4]),
+                   unsigned(thisNeuron->lcores[5]),
+                   unsigned(thisNeuron->lcores[6]),
+                   unsigned(thisNeuron->lcores[7]));
+      std::fflush(stderr);
+      co_return false;
     }
 
     for (uint16_t index = 0; index < requestedCores; index++)
@@ -11963,7 +11950,111 @@ public:
     }
     container->isolatedCoresHeld = true;
 
-    return true;
+    co_return true;
+  }
+
+  // One defrag at a time; later requesters wait for it, then look again.
+  static inline bool isolatedCoreDefragRunning = false;
+  static inline std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> isolatedCoreDefragWaiters;
+
+  // Compacts the isolated-core table until the requester's span fits; false
+  // when no owner can move further. Each move freezes the owner's slice and
+  // waits up to a second for the kernel, so it runs on the artifact worker
+  // and Ring only books the table. The mover holds the owner's storage turn,
+  // so a resize grant waits for it; an owner whose turn is busy keeps its
+  // place. A destroy during the move releases the cores when it finishes.
+  static ProdigyHostTask<bool> defragIsolatedCores(Container *requester)
+  {
+    while (isolatedCoreDefragRunning)
+    {
+      auto waiting = std::make_shared<bool>(true);
+      struct Abandon {
+        std::shared_ptr<bool> waiting;
+        ~Abandon() { *waiting = false; }
+      } abandon {waiting};
+      const bool woke = co_await ProdigyHostCompletion<bool>([waiting](auto wake) {
+        isolatedCoreDefragWaiters.emplace_back(waiting, std::move(wake));
+      });
+      if (!woke) co_return false;
+      if (findAvailableCoreSpan(requester)) co_return true;
+    }
+    isolatedCoreDefragRunning = true;
+    struct Finish {
+      ~Finish()
+      {
+        isolatedCoreDefragRunning = false;
+        auto waiters = std::move(isolatedCoreDefragWaiters);
+        for (auto& [waiting, wake] : waiters)
+          if (*waiting) wake(true);
+      }
+    } finish;
+
+    std::vector<const Container *> fixed;
+    auto isFixed = [&](const Container *owner) { return std::find(fixed.begin(), fixed.end(), owner) != fixed.end(); };
+    const bool requirePartition = prodigyTestClusterOvercommitsCPUs() == false;
+    while (findAvailableCoreSpan(requester) == false)
+    {
+      const ProdigyIsolatedCoreDefragStep step = prodigyNextIsolatedCoreDefragStep(
+          thisNeuron->lcores, uint16_t(thisNeuron->lcoreCount), nReservedCores, thisNeuron->containers, requester, isFixed);
+      Container *owner = step.owner;
+      if (owner == nullptr) co_return false;
+      // A resize or storage step holding the owner's turn finishes first;
+      // the table may change meanwhile, so the step is chosen again.
+      StorageTurn turn(owner);
+      if (!tryAcquireStorageTurn(turn))
+      {
+        if (co_await acquireStorageTurn(turn)) turn.release();
+        continue;
+      }
+      // Move the owner's cores left into the gap, keeping each of its pinned
+      // threads on the corresponding core. Bookkeeping follows only a move
+      // the kernel accepted.
+      prodigyBeginIsolatedCoreMove(thisNeuron->lcores, step);
+      owner->isolatedCoresMoving = true;
+      String path;
+      prodigyContainerCgroupSlicePath(owner->name, path);
+      String name = owner->name;
+      String failure;
+      const uint16_t index = step.from, holeIndex = step.to, ownerCores = step.count;
+      const bool moved = co_await runStorageStepOnWorker(
+          [path, index, holeIndex, ownerCores, requirePartition](String *stepFailure) {
+            const int slicefd = Filesystem::openDirectoryAt(-1, path);
+            std::string reason = "cannot open the container's cgroup";
+            const bool ok = slicefd >= 0 &&
+                prodigyMoveDedicatedCoresAt(slicefd, index, holeIndex, ownerCores, requirePartition, reason);
+            if (slicefd >= 0) close(slicefd);
+            stepFailure->assign(reinterpret_cast<const uint8_t *>(reason.data()), reason.size());
+            return ok;
+          },
+          &failure);
+      if (turn.lifetime.expired())
+      {
+        // Gone without a release: nothing else holds either range.
+        for (uint16_t core = holeIndex; core < index + ownerCores; core++) thisNeuron->lcores[core] = 0;
+        continue;
+      }
+      owner->isolatedCoresMoving = false;
+      prodigyFinishIsolatedCoreMove(thisNeuron->lcores, step, moved);
+      if (owner->isolatedCoresReleaseAfterMove)
+      {
+        owner->isolatedCoresReleaseAfterMove = false;
+        releaseIsolatedCores(owner);
+      }
+      if (moved && failure.size() > 0)
+      {
+        std::fprintf(stderr, "allocateCores defrag moved container %s: %s\n", name.c_str(), failure.c_str());
+        std::fflush(stderr);
+      }
+      if (moved == false)
+      {
+        // The owner stays where it was; packing resumes past it.
+        std::fprintf(stderr, "allocateCores defrag left container %s on cores %u-%u: %s\n",
+                     name.c_str(), unsigned(index), unsigned(index + ownerCores - 1), failure.c_str());
+        std::fflush(stderr);
+        fixed.push_back(owner);
+      }
+    }
+    co_return true;
   }
 
   // Returns the span the container holds to the Neuron's core table. A
@@ -11973,6 +12064,11 @@ public:
   static void releaseIsolatedCores(Container *container)
   {
     if (container == nullptr || container->isolatedCoresHeld == false) return;
+    if (container->isolatedCoresMoving)
+    {
+      container->isolatedCoresReleaseAfterMove = true;
+      return;
+    }
     container->isolatedCoresHeld = false;
     if (thisNeuron == nullptr || container->plan.usesIsolatedCPUs() == false) return;
     for (uint16_t index = 0; index < container->plan.logicalCores() && index < 256; index++)
@@ -12019,6 +12115,12 @@ public:
     if (currentCores == targetCores)
     {
       return true;
+    }
+
+    if (container->isolatedCoresMoving)
+    {
+      if (failureReport) failureReport->assign("the container's cores are moving"_ctv);
+      return false;
     }
 
     if (currentCores == 0 || currentCores > 256)
@@ -12959,7 +13061,7 @@ public:
       if (waited < 0 && errno != EINTR) return false;
       if (!killed && Time::now<TimeResolution::ms>() >= deadlineMs)
       {
-        (void)kill(pid, SIGKILL);
+        (void)prodigySignalProcess(pid, SIGKILL);
         killed = true;
       }
       usleep(killed ? 1'000 : 10'000);
@@ -13061,8 +13163,8 @@ public:
     pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     if (problem)
     {
-      if (decompressor > 0) (void)kill(decompressor, SIGKILL);
-      if (receiver > 0) (void)kill(receiver, SIGKILL);
+      if (decompressor > 0) (void)prodigySignalProcess(decompressor, SIGKILL);
+      if (receiver > 0) (void)prodigySignalProcess(receiver, SIGKILL);
     }
     int zstdStatus = 0, receiveStatus = 0;
     const int64_t deadline = Time::now<TimeResolution::ms>() + externalCommandTimeoutMs;
@@ -13676,7 +13778,7 @@ public:
     container->wBuffer.reserve(16_KB);
     if (container->plan.usesIsolatedCPUs())
     {
-      if (allocateCores(container) == false)
+      if (co_await allocateCores(container) == false)
       {
         if (failure)
         {
@@ -14816,7 +14918,7 @@ public:
     {
       return false;
     }
-    return kill(container->pid, signal) == 0;
+    return prodigySignalProcess(container->pid, signal) == 0;
   }
 
   static void queueContainerWaitid(Container *container)
@@ -18132,7 +18234,7 @@ public:
       co_return false;
     }
 
-    if (container->plan.usesIsolatedCPUs() && allocateCores(container) == false)
+    if (container->plan.usesIsolatedCPUs() && co_await allocateCores(container) == false)
     {
       if (failureReport)
       {
@@ -18552,7 +18654,7 @@ public:
 
 #if PRODIGY_DEBUG
     int processAlive = 0;
-    if (container->pid > 0 && kill(container->pid, 0) == 0)
+    if (container->pid > 0 && prodigySignalProcess(container->pid, 0) == 0)
     {
       processAlive = 1;
     }

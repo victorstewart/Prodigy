@@ -115,10 +115,6 @@ for scan in scan_roots:
             continue
         if any(part in ("vendor", "third_party") for part in path.parts):
             continue
-        # The Neuron's container and spawn signals move to the helpers in the
-        # Neuron lane's port of e91ae97bf; that change deletes this exclusion.
-        if root / "prodigy" / "neuron" in path.parents:
-            continue
         in_tests = tests in path.parents
         lines = path.read_text(errors="replace").split("\n")
         for number, line in enumerate(lines, 1):
