@@ -634,56 +634,6 @@ int main(void)
                    !mothershipTestClusterPublicIngressSourcePreservingIPv4Valid("198.18.1.0"_ctv) &&
                    !mothershipTestClusterPublicIngressSourcePreservingIPv4Valid("198.18.1.255"_ctv),
                "test_public_ingress_source_accepts_only_canonical_test_host");
-  {
-    MothershipProdigyClusterRecordV9 written = {}, read = {};
-    written.fakePublicIngressSourcePreservingIPv4.assign("198.18.0.2"_ctv);
-    String bytes = {};
-    suite.expect(BitseryEngine::serialize(bytes, written) && BitseryEngine::deserializeSafe(bytes, read) &&
-                     read.fakePublicIngressSourcePreservingIPv4.equals("198.18.0.2"_ctv),
-                 "test_public_ingress_source_v9_tail_round_trip");
-    read.fakePublicIngressSourcePreservingIPv4.assign("198.19.0.2"_ctv);
-    suite.expect(!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(read.fakePublicIngressSourcePreservingIPv4),
-                 "test_public_ingress_source_rejects_invalid_v9_tail");
-  }
-
-  {
-    // The local membership desired-spec digest is persisted in cleanup
-    // records, so its bytes are pinned: the fixed shape must hash exactly as
-    // the V5 record it replaces did.
-    MothershipProdigyCluster desired = {};
-    desired.name.assign("digest-shape"_ctv);
-    desired.clusterUUID = (uint128_t(0x1234) << 64) | 0x5678;
-    desired.deploymentMode = MothershipClusterDeploymentMode::local;
-    desired.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
-    desired.lastRefreshMs = 99;
-    desired.lastRefreshFailure.assign("observation"_ctv);
-    for (uint32_t index = 0; index < 2; ++index)
-    {
-      MothershipProdigyClusterMachine& machine = desired.machines.emplace_back();
-      machine.uuid = uint128_t(0xa0 + index);
-      machine.rackUUID = 7 + index;
-    }
-    String digest = {}, failure = {};
-    const bool hashed = mothershipLocalMembershipDesiredSpecDigest(desired, digest, failure);
-    MothershipProdigyClusterRecordV5 v5 = {};
-    v5.cluster = desired;
-    v5.cluster.topology = {};
-    v5.cluster.lastRefreshMs = 0;
-    v5.cluster.lastRefreshFailure.clear();
-    v5.internalTransportProfile = desired.internalTransportProfile;
-    for (const auto& machine : desired.machines)
-    {
-      v5.adoptedMachineUUIDs.push_back(machine.uuid);
-      v5.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-    }
-    String v5Bytes = {}, v5Digest = {};
-    BitseryEngine::serialize(v5Bytes, v5);
-    prodigyComputeSHA256Hex(v5Bytes.data(), v5Bytes.size(), v5Digest);
-    basics_log("local_membership_digest=%.*s\n", int(digest.size()), reinterpret_cast<const char *>(digest.data()));
-    suite.expect(hashed && digest.size() == 64 && digest.equals(v5Digest),
-                 "local_membership_digest_shape_hashes_as_the_v5_record");
-  }
-
   std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-registry-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
@@ -2231,57 +2181,23 @@ int main(void)
   }
 
   {
-    constexpr auto v7Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=7\n\n"_ctv;
-    String staticDbPath = {};
-    staticDbPath.snprintf<"{}/static-v7"_ctv>(dbPath);
-    MothershipProdigyClusterRecordV7 staticRecord = {};
-    staticRecord.cluster = storedRemoteVultrBGP;
-    staticRecord.cluster.providerManagedBGP = false;
-    staticRecord.cluster.bgp = localAdopted.bgp;
-    staticRecord.internalTransportProfile = staticRecord.cluster.internalTransportProfile;
-    staticRecord.bgpAuthorizedOriginPrefixes = staticRecord.cluster.bgpAuthorizedOriginPrefixes;
-    for (const auto& machine : staticRecord.cluster.machines)
-    {
-      staticRecord.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-      staticRecord.adoptedMachineUUIDs.push_back(machine.uuid);
-    }
-    String payload = {};
-    BitseryEngine::serialize(payload, staticRecord);
-    String encoded = {};
-    encoded.assign(v7Header);
-    encoded.append(payload);
-    String failure = {};
-    {
-      TidesDB database(staticDbPath);
-      suite.expect(database.write("clusters"_ctv, "static-v7"_ctv, encoded, &failure),
-                   "static_bgp_v7_record_written");
-    }
-    MothershipProdigyCluster loaded = {};
-    suite.expect(MothershipClusterRegistry(staticDbPath).getCluster("static-v7"_ctv, loaded, &failure) &&
-                     !loaded.providerManagedBGP && mothershipClusterBGPEnabled(loaded) &&
-                     mothershipClusterAuthorizesBGPOriginPrefix(loaded, IPPrefix("2602:fac0::", true, 40)),
-                 "static_bgp_v7_remains_explicit_static_configuration");
-  }
-
-  {
-    constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
+    constexpr auto v15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
       TidesDB database(dbPath);
       suite.expect(database.read("clusters"_ctv, remoteVultrBGP.name, encoded, &failure),
-                   "provider_managed_bgp_v8_record_read");
+                   "provider_managed_bgp_record_read");
     }
-    const bool hasV14Header = encoded.size() >= v14Header.size() &&
-        std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "provider_managed_bgp_v15_header");
+    const bool hasV15Header = encoded.size() >= v15Header.size() &&
+        std::memcmp(encoded.data(), v15Header.data(), v15Header.size()) == 0;
+    suite.expect(hasV15Header, "provider_managed_bgp_v15_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
                      equalClusters(storedRemoteVultrBGP, loaded) &&
                      loaded.test.fakePublicIngressSourcePreservingIPv4.empty(),
-                 "provider_managed_bgp_v8_roundtrip");
+                 "provider_managed_bgp_roundtrip");
     suite.expect(mothershipClusterAuthorizesBGPOriginPrefix(
                      loaded, IPPrefix("2602:fac0::", true, 40)),
                  "bgp_origin_policy_authorizes_exact_prefix");
@@ -2296,8 +2212,8 @@ int main(void)
                          loaded, IPPrefix("2602:fac0::", true, 40)),
                  "provider_managed_bgp_authorizes_effective_origin");
 
-    // Management endpoint: V15 round trip (secrets included), V14 decodes
-    // with no endpoint, a partial or mismatched endpoint fails closed.
+    // Management endpoint: V15 round trip (secrets included); a partial or
+    // mismatched endpoint, or a V14 record, fails closed.
     {
       MothershipProdigyCluster withEndpoint = loaded;
       withEndpoint.name.assign("mgmt-endpoint"_ctv);
@@ -2363,15 +2279,16 @@ int main(void)
       suite.expect(writeRaw("mgmt-endpoint"_ctv, mismatched) &&
                        !MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, rejected, &failure),
                    "management_endpoint_mismatched_pending_key_rejected");
-      // V14: the same bytes without the trailing endpoint decode with none.
+      // V14: the same bytes without the trailing endpoint. Mothership reads
+      // only V15, so the older record fails closed and names its version.
       String v14 = {};
       v14.assign(v14HeaderText);
       v14.append(encodedEndpoint.data() + v15Header.size(), encodedEndpoint.size() - v15Header.size() - endpointBytes);
       MothershipProdigyCluster fromV14 = {};
       suite.expect(writeRaw("mgmt-endpoint"_ctv, v14) &&
-                       MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, fromV14, &failure) &&
-                       fromV14.managementEndpoint.empty(),
-                   "management_endpoint_v14_record_decodes_without_endpoint");
+                       !MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, fromV14, &failure) &&
+                       failure.equals("cluster record version 14 is unsupported. Mothership reads version 15 only. Recreate the cluster"_ctv),
+                   "cluster_record_v14_fails_closed_naming_its_version");
       // Upsert refuses a partial endpoint.
       MothershipProdigyCluster partialCluster = reloaded;
       partialCluster.managementEndpoint.psk.fill(0);
@@ -2380,112 +2297,10 @@ int main(void)
       (void)MothershipClusterRegistry(endpointDbPath).removeCluster("mgmt-endpoint"_ctv, &failure);
     }
 
-    String malformedDbPath = {};
-    malformedDbPath.snprintf<"{}/malformed-v8"_ctv>(dbPath);
-    auto writeAndRejectV8 = [&](const String& key, MothershipProdigyClusterRecordV8& record) {
-      String payload = {};
-      BitseryEngine::serialize(payload, record);
-      String value = {};
-      value.assign(v8Header);
-      value.append(payload);
-      {
-        TidesDB database(malformedDbPath);
-        suite.expect(database.write("clusters"_ctv, key, value, &failure),
-                     "provider_managed_bgp_malformed_v8_written");
-      }
-      MothershipProdigyCluster ignored = {};
-      return !MothershipClusterRegistry(malformedDbPath).getCluster(key, ignored, &failure);
-    };
-    auto makeV8 = [&]() {
-      MothershipProdigyClusterRecordV8 record = {};
-      record.cluster = storedRemoteVultrBGP;
-      record.internalTransportProfile = storedRemoteVultrBGP.internalTransportProfile;
-      record.spareMachineCount = storedRemoteVultrBGP.test.spareMachineCount;
-      for (const auto& machine : storedRemoteVultrBGP.machines)
-      {
-        record.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-        record.adoptedMachineUUIDs.push_back(machine.uuid);
-      }
-      record.bgpAuthorizedOriginPrefixes = storedRemoteVultrBGP.bgpAuthorizedOriginPrefixes;
-      record.providerManagedBGP = true;
-      return record;
-    };
-
-    MothershipProdigyClusterRecordV8 duplicate = makeV8();
-    duplicate.bgpAuthorizedOriginPrefixes.push_back(duplicate.bgpAuthorizedOriginPrefixes[0]);
-    suite.expect(writeAndRejectV8("duplicate-prefix-v8"_ctv, duplicate),
-                 "provider_managed_bgp_v8_rejects_duplicate_prefix");
-
-    MothershipProdigyClusterRecordV8 noncanonical = makeV8();
-    noncanonical.bgpAuthorizedOriginPrefixes[0] = IPPrefix("2602:fac0::1", true, 40);
-    suite.expect(writeAndRejectV8("noncanonical-prefix-v8"_ctv, noncanonical),
-                 "provider_managed_bgp_v8_rejects_noncanonical_prefix");
-
-    MothershipProdigyClusterRecordV8 ulaPrefix = makeV8();
-    ulaPrefix.bgpAuthorizedOriginPrefixes[0] = IPPrefix("fd5a:4d53:1::", true, 96);
-    suite.expect(writeAndRejectV8("ula-prefix-v8"_ctv, ulaPrefix),
-                 "provider_managed_bgp_v8_rejects_restored_ula_prefix");
-
-    MothershipProdigyClusterRecordV8 staticBGP = makeV8();
-    staticBGP.cluster.bgp = localAdopted.bgp;
-    suite.expect(writeAndRejectV8("static-bgp-v8"_ctv, staticBGP),
-                 "provider_managed_bgp_v8_rejects_static_bgp");
-
-    MothershipProdigyClusterRecordV8 unsupportedProvider = makeV8();
-    unsupportedProvider.cluster.provider = MothershipClusterProvider::aws;
-    suite.expect(writeAndRejectV8("unsupported-provider-v8"_ctv, unsupportedProvider),
-                 "provider_managed_bgp_v8_rejects_unsupported_provider");
-
-    MothershipProdigyClusterRecordV8 missingPropagation = makeV8();
-    missingPropagation.cluster.propagateProviderCredentialToProdigy = false;
-    suite.expect(writeAndRejectV8("missing-propagation-v8"_ctv, missingPropagation),
-                 "provider_managed_bgp_v8_rejects_missing_propagation");
-
-    MothershipProdigyClusterRecordV8 localDeployment = makeV8();
-    localDeployment.cluster.deploymentMode = MothershipClusterDeploymentMode::local;
-    suite.expect(writeAndRejectV8("local-deployment-v8"_ctv, localDeployment),
-                 "provider_managed_bgp_v8_rejects_local_deployment");
-
-    MothershipProdigyClusterRecordV8 incompatibleEnvironment = makeV8();
-    incompatibleEnvironment.cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
-    suite.expect(writeAndRejectV8("incompatible-environment-v8"_ctv, incompatibleEnvironment),
-                 "provider_managed_bgp_v8_rejects_incompatible_environment");
-
-    MothershipProdigyClusterRecordV8 falseIntent = makeV8();
-    falseIntent.providerManagedBGP = false;
-    suite.expect(writeAndRejectV8("false-intent-v8"_ctv, falseIntent),
-                 "provider_managed_bgp_v8_rejects_false_intent_tail");
-
-    MothershipProdigyClusterRecordV8 invalidSpare = makeV8();
-    invalidSpare.spareMachineCount = 1;
-    suite.expect(writeAndRejectV8("invalid-spare-v8"_ctv, invalidSpare),
-                 "provider_managed_bgp_v8_rejects_invalid_spare_sidecar");
   }
 
   {
-    constexpr auto v9Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=9\n\n"_ctv;
-    String v9Path = {}; v9Path.snprintf<"{}/public-ingress-v9"_ctv>(dbPath);
-    MothershipProdigyClusterRecordV9 record = {};
-    record.cluster = testLocal;
-    record.cluster.name = "test-public-ingress-v9"_ctv;
-    record.cluster.test.workspaceRoot = "/tmp/test-public-ingress-v9"_ctv;
-    record.cluster.test.enableFakeIpv4Boundary = true;
-    record.internalTransportProfile = record.cluster.internalTransportProfile;
-    record.fakePublicIngressSourcePreservingIPv4 = "198.18.0.2"_ctv;
-    String payload = {}, encoded = {}, failure = {};
-    BitseryEngine::serialize(payload, record); encoded.assign(v9Header); encoded.append(payload);
-    { TidesDB database(v9Path); suite.expect(database.write("clusters"_ctv, record.cluster.name, encoded, &failure), "public_ingress_v9_written"); }
-    MothershipProdigyCluster loaded = {};
-    suite.expect(MothershipClusterRegistry(v9Path).getCluster(record.cluster.name, loaded, &failure) &&
-                     loaded.test.fakePublicIngressSourcePreservingIPv4.equals("198.18.0.2"_ctv),
-                 "public_ingress_v9_roundtrip");
-    record.fakePublicIngressSourcePreservingIPv4 = "198.19.0.2"_ctv;
-    payload.clear(); encoded.assign(v9Header); BitseryEngine::serialize(payload, record); encoded.append(payload);
-    { TidesDB database(v9Path); suite.expect(database.write("clusters"_ctv, "invalid-public-ingress-v9"_ctv, encoded, &failure), "public_ingress_invalid_v9_written"); }
-    MothershipProdigyCluster rejected = {};
-    suite.expect(!MothershipClusterRegistry(v9Path).getCluster("invalid-public-ingress-v9"_ctv, rejected, &failure),
-                 "public_ingress_v9_rejects_invalid_address_tail");
-
+    String failure = {};
     String v9UpsertPath = {};
     v9UpsertPath.snprintf<"{}/public-ingress-v9-upsert"_ctv>(dbPath);
     MothershipProdigyCluster desired = testLocal;
@@ -2552,34 +2367,21 @@ int main(void)
                    "public_ingress_v11_unbind_preserves_existing_source");
     }
 
-    // A retained Wizard V10 record contains both public ingress hosts.  The
-    // comma makes this 21 bytes, so this directly guards the former 15-byte
-    // Bitsery bound as well as the record-header dispatch.
-    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
-    String v10Path = {};
-    v10Path.snprintf<"{}/public-ingress-v10-dual"_ctv>(dbPath);
-    MothershipProdigyClusterRecordV10 v10 = {};
-    v10.cluster = testLocal;
-    v10.cluster.name = "test-public-ingress-v10-dual"_ctv;
-    v10.cluster.test.workspaceRoot = "/tmp/test-public-ingress-v10-dual"_ctv;
-    v10.cluster.test.enableFakeIpv4Boundary = true;
-    v10.internalTransportProfile = v10.cluster.internalTransportProfile;
-    v10.fakePublicIngressSourcePreservingIPv4 = "198.18.0.1,198.18.0.2"_ctv;
-    for (const MothershipProdigyClusterMachine& machine : v10.cluster.machines)
-    {
-      v10.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-      v10.adoptedMachineUUIDs.push_back(machine.uuid);
-    }
-    payload.clear(); encoded.assign(v10Header); BitseryEngine::serialize(payload, v10); encoded.append(payload);
-    { TidesDB database(v10Path); suite.expect(database.write("clusters"_ctv, v10.cluster.name, encoded, &failure), "public_ingress_v10_dual_written"); }
-    MothershipProdigyCluster dualIngress = {};
-    suite.expect(MothershipClusterRegistry(v10Path).getCluster(v10.cluster.name, dualIngress, &failure) &&
+    // Both public ingress hosts with the comma make 21 bytes, so this guards
+    // the former 15-byte Bitsery bound.
+    MothershipProdigyCluster dual = desired, dualIngress = {};
+    dual.name = "test-public-ingress-dual"_ctv;
+    dual.test.fakePublicIngressSourcePreservingIPv4 = "198.18.0.1,198.18.0.2"_ctv;
+    String dualPath = {};
+    dualPath.snprintf<"{}/public-ingress-dual"_ctv>(dbPath);
+    MothershipClusterRegistry dualRegistry(dualPath);
+    suite.expect(dualRegistry.upsertCluster(dual, nullptr, &failure) &&
+                     dualRegistry.getCluster(dual.name, dualIngress, &failure) &&
                      dualIngress.test.fakePublicIngressSourcePreservingIPv4.equals("198.18.0.1,198.18.0.2"_ctv),
-                 "public_ingress_v10_dual_roundtrip");
+                 "public_ingress_dual_roundtrip");
   }
 
   {
-    constexpr auto v6Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=6\n\n"_ctv;
     String spareDbPath = {};
     spareDbPath.snprintf<"{}/test-spare-v6"_ctv>(dbPath);
     MothershipProdigyCluster spare = testLocal;
@@ -2595,7 +2397,7 @@ int main(void)
     unsupportedSpare.test.storageDeviceCount = 0;
     unsupportedSpare.test.enableFakeIpv4Boundary = true;
     suite.expect(!MothershipClusterRegistry(spareDbPath).createCluster(unsupportedSpare, nullptr, &failure), "test_spare_rejects_fake_boundary");
-    suite.expect(MothershipClusterRegistry(spareDbPath).createCluster(spare, &storedSpare, &failure), "create_test_spare_v6");
+    suite.expect(MothershipClusterRegistry(spareDbPath).createCluster(spare, &storedSpare, &failure), "create_test_spare");
     suite.expect(storedSpare.test.spareMachineCount == 1, "create_test_spare_preserves_count");
     suite.expect(storedSpare.bootstrapSshUser.equals(defaultMothershipClusterSSHUser()), "create_test_spare_defaults_root_user");
     suite.expect(storedSpare.bootstrapSshPrivateKeyPath.equals(prodigyDefaultBootstrapSSHPrivateKeyPath()), "create_test_spare_defaults_private_path");
@@ -2606,70 +2408,50 @@ int main(void)
     String encoded = {};
     {
       TidesDB database(spareDbPath);
-      suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
+      suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_record_read");
     }
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
-    const bool hasV14Header = encoded.size() >= v14Header.size() && std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "test_spare_v15_header");
+    constexpr auto v15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
+    const bool hasV15Header = encoded.size() >= v15Header.size() && std::memcmp(encoded.data(), v15Header.data(), v15Header.size()) == 0;
+    suite.expect(hasV15Header, "test_spare_v15_header");
     MothershipProdigyCluster loadedSpare = {};
-    suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
-    suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
-    suite.expect(!loadedSpare.providerManagedBGP, "legacy_v6_defaults_provider_managed_bgp_false");
-
-    MothershipProdigyClusterRecordV6 invalidV6 = {};
-    invalidV6.cluster = storedSpare;
-    invalidV6.internalTransportProfile = storedSpare.internalTransportProfile;
-    invalidV6.spareMachineCount = 0;
-    String invalidPayload = {};
-    BitseryEngine::serialize(invalidPayload, invalidV6);
-    String invalidEncoded = {};
-    invalidEncoded.append(v6Header);
-    invalidEncoded.append(invalidPayload);
-    {
-      TidesDB database(spareDbPath);
-      suite.expect(database.write("clusters"_ctv, "invalid-spare-v6"_ctv, invalidEncoded, &failure), "test_spare_v6_invalid_record_written");
-    }
-    MothershipProdigyCluster ignored = {};
-    suite.expect(!MothershipClusterRegistry(spareDbPath).getCluster("invalid-spare-v6"_ctv, ignored, &failure), "test_spare_v6_rejects_zero_tail");
-
-    invalidV6 = {};
-    invalidV6.cluster = storedSpare;
-    invalidV6.cluster.deploymentMode = MothershipClusterDeploymentMode::local;
-    invalidV6.internalTransportProfile = storedSpare.internalTransportProfile;
-    invalidV6.spareMachineCount = 1;
-    BitseryEngine::serialize(invalidPayload, invalidV6);
-    invalidEncoded.assign(v6Header);
-    invalidEncoded.append(invalidPayload);
-    {
-      TidesDB database(spareDbPath);
-      suite.expect(database.write("clusters"_ctv, "invalid-spare-v6-deployment"_ctv, invalidEncoded, &failure), "test_spare_v6_invalid_deployment_written");
-    }
-    suite.expect(!MothershipClusterRegistry(spareDbPath).getCluster("invalid-spare-v6-deployment"_ctv, ignored, &failure), "test_spare_v6_rejects_non_test_deployment");
+    suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_roundtrip");
+    suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_defaults_empty_bgp_origin_policy");
+    suite.expect(!loadedSpare.providerManagedBGP, "test_spare_defaults_provider_managed_bgp_false");
   }
 
   {
-    constexpr auto v3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
-    MothershipProdigyClusterRecordV3 malformedRecord = {};
-    malformedRecord.cluster = storedLocalAdopted;
-    malformedRecord.adoptedMachineRackUUIDs.push_back(storedLocalAdopted.machines[0].rackUUID);
-    String malformedPayload = {};
-    BitseryEngine::serialize(malformedPayload, malformedRecord);
-    String malformedValue = {};
-    malformedValue.assign(v3Header);
-    malformedValue.append(malformedPayload);
+    // A V15 record whose adopted machine rack or UUID list does not match
+    // its machines fails closed.
+    constexpr auto v15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
     String malformedDbPath = {};
-    malformedDbPath.snprintf<"{}/malformed-v3"_ctv>(dbPath);
+    malformedDbPath.snprintf<"{}/malformed-sidecar"_ctv>(dbPath);
     String failure = {};
-    {
-      TidesDB database(malformedDbPath);
-      suite.expect(database.write("clusters"_ctv, "rack-v3-malformed"_ctv, malformedValue, &failure), "rack_v3_malformed_record_written");
-      suite.expect(failure.size() == 0, "rack_v3_malformed_record_write_no_failure");
-    }
-    MothershipClusterRegistry malformedRegistry(malformedDbPath);
-    MothershipProdigyCluster ignored = {};
-    bool decodedMalformed = malformedRegistry.getCluster("rack-v3-malformed"_ctv, ignored, &failure);
-    suite.expect(decodedMalformed == false, "rack_v3_sidecar_length_rejected");
-    suite.expect(failure.equals("cluster record decode failed"_ctv), "rack_v3_sidecar_length_rejection_reason");
+    auto writeAndReject = [&](const String& key, bool shortRacks) {
+      MothershipProdigyClusterRecordV15 record = {};
+      record.cluster = storedLocalAdopted;
+      record.internalTransportProfile = storedLocalAdopted.internalTransportProfile;
+      for (const MothershipProdigyClusterMachine& machine : storedLocalAdopted.machines)
+      {
+        record.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
+        record.adoptedMachineUUIDs.push_back(machine.uuid);
+      }
+      if (shortRacks) record.adoptedMachineRackUUIDs.pop_back();
+      else record.adoptedMachineUUIDs.pop_back();
+      String payload = {}, value = {};
+      BitseryEngine::serialize(payload, record);
+      value.assign(v15Header);
+      value.append(payload);
+      {
+        TidesDB database(malformedDbPath);
+        if (!database.write("clusters"_ctv, key, value, &failure)) return false;
+      }
+      MothershipProdigyCluster ignored = {};
+      failure.clear();
+      return !MothershipClusterRegistry(malformedDbPath).getCluster(key, ignored, &failure) &&
+          failure.equals("cluster record decode failed"_ctv);
+    };
+    suite.expect(writeAndReject("adopted-uuid-malformed"_ctv, false), "adopted_uuid_sidecar_length_rejected");
+    suite.expect(writeAndReject("adopted-rack-malformed"_ctv, true), "adopted_rack_sidecar_length_rejected");
   }
 
   {
@@ -2678,157 +2460,13 @@ int main(void)
     {
       TidesDB database(dbPath);
       bool readV4 = database.read("clusters"_ctv, "local-homelab"_ctv, encodedOriginal, &failure);
-      suite.expect(readV4, "adopted_uuid_v4_record_read");
-      suite.expect(failure.size() == 0, "adopted_uuid_v4_record_read_no_failure");
+      suite.expect(readV4, "adopted_uuid_record_read");
+      suite.expect(failure.size() == 0, "adopted_uuid_record_read_no_failure");
     }
-    constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
-    constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
-    bool hasV14Header = encodedOriginal.size() >= v14Header.size() &&
-                        std::memcmp(encodedOriginal.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "tls_profile_migrates_to_v15_record_header");
-
-    MothershipProdigyClusterRecordV5 aegisRecord = {};
-    aegisRecord.cluster = storedLocalAdopted;
-    aegisRecord.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
-    for (const auto& machine : storedLocalAdopted.machines)
-    {
-      aegisRecord.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-      aegisRecord.adoptedMachineUUIDs.push_back(machine.uuid);
-    }
-    String aegisPayload = {};
-    BitseryEngine::serialize(aegisPayload, aegisRecord);
-    String aegisEncoded = {};
-    aegisEncoded.append(v5Header);
-    aegisEncoded.append(aegisPayload);
-    String profileDbPath;
-    profileDbPath.snprintf<"{}/transport-profile"_ctv>(dbPath);
-    auto writeProfile = [&](const String& encoded) {
-      failure.clear();
-      TidesDB database(profileDbPath);
-      return database.write("clusters"_ctv, "local-homelab"_ctv, encoded, &failure);
-    };
-    auto readProfile = [&](MothershipProdigyCluster& value) {
-      failure.clear();
-      MothershipClusterRegistry registry(profileDbPath);
-      return registry.getCluster("local-homelab"_ctv, value, &failure);
-    };
-    suite.expect(writeProfile(aegisEncoded),
-                 "aegis_profile_v5_record_written");
-    MothershipProdigyCluster aegisLoaded = {};
-    suite.expect(readProfile(aegisLoaded) &&
-                     aegisLoaded.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1,
-                 "aegis_profile_v5_roundtrip");
-    suite.expect(aegisLoaded.bgpAuthorizedOriginPrefixes.empty(),
-                 "aegis_profile_v5_defaults_empty_bgp_origin_policy");
-
-    aegisRecord.internalTransportProfile = MothershipInternalTransportProfile(99);
-    BitseryEngine::serialize(aegisPayload, aegisRecord);
-    aegisEncoded.assign(v5Header);
-    aegisEncoded.append(aegisPayload);
-    suite.expect(writeProfile(aegisEncoded) &&
-                     !readProfile(aegisLoaded),
-                 "aegis_profile_v5_rejects_unknown_profile");
-    MothershipProdigyClusterRecordV4 legacyProfileRecord;
-    legacyProfileRecord.cluster = storedLocalAdopted;
-    legacyProfileRecord.cluster.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
-    legacyProfileRecord.adoptedMachineRackUUIDs = aegisRecord.adoptedMachineRackUUIDs;
-    legacyProfileRecord.adoptedMachineUUIDs = aegisRecord.adoptedMachineUUIDs;
-    BitseryEngine::serialize(aegisPayload, legacyProfileRecord);
-    aegisEncoded.assign(v4Header);
-    aegisEncoded.append(aegisPayload);
-    suite.expect(writeProfile(aegisEncoded) &&
-                     readProfile(aegisLoaded) &&
-                     aegisLoaded.internalTransportProfile == MothershipInternalTransportProfile::tls,
-                 "aegis_profile_v4_defaults_tls");
-    suite.expect(aegisLoaded.bgpAuthorizedOriginPrefixes.empty(),
-                 "aegis_profile_v4_defaults_empty_bgp_origin_policy");
-    failure.clear();
-
-    MothershipProdigyClusterRecordV4 malformedRecord = {};
-    malformedRecord.cluster = storedLocalAdopted;
-    for (const MothershipProdigyClusterMachine& machine : storedLocalAdopted.machines)
-    {
-      malformedRecord.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-    }
-    malformedRecord.adoptedMachineUUIDs.push_back(storedLocalAdopted.machines[0].uuid);
-    String malformedPayload = {};
-    BitseryEngine::serialize(malformedPayload, malformedRecord);
-    String malformedValue = {};
-    malformedValue.assign(v4Header);
-    malformedValue.append(malformedPayload);
-    String malformedDbPath = {};
-    malformedDbPath.snprintf<"{}/malformed-v4"_ctv>(dbPath);
-    {
-      TidesDB database(malformedDbPath);
-      bool wroteMalformed = database.write("clusters"_ctv, "adopted-uuid-v4-malformed"_ctv, malformedValue, &failure);
-      suite.expect(wroteMalformed, "adopted_uuid_v4_malformed_record_written");
-      suite.expect(failure.size() == 0, "adopted_uuid_v4_malformed_record_write_no_failure");
-    }
-    MothershipClusterRegistry malformedRegistry(malformedDbPath);
-    MothershipProdigyCluster ignored = {};
-    bool decodedMalformed = malformedRegistry.getCluster("adopted-uuid-v4-malformed"_ctv, ignored, &failure);
-    suite.expect(decodedMalformed == false, "adopted_uuid_v4_uuid_sidecar_length_rejected");
-    suite.expect(failure.equals("cluster record decode failed"_ctv), "adopted_uuid_v4_uuid_sidecar_length_rejection_reason");
-
-    MothershipProdigyClusterRecordV4 malformedRackRecord = {};
-    malformedRackRecord.cluster = storedLocalAdopted;
-    malformedRackRecord.adoptedMachineRackUUIDs.push_back(storedLocalAdopted.machines[0].rackUUID);
-    for (const MothershipProdigyClusterMachine& machine : storedLocalAdopted.machines)
-    {
-      malformedRackRecord.adoptedMachineUUIDs.push_back(machine.uuid);
-    }
-    malformedPayload.clear();
-    BitseryEngine::serialize(malformedPayload, malformedRackRecord);
-    malformedValue.assign(v4Header);
-    malformedValue.append(malformedPayload);
-    malformedDbPath.snprintf<"{}/malformed-v4-rack"_ctv>(dbPath);
-    failure.clear();
-    {
-      TidesDB database(malformedDbPath);
-      suite.expect(database.write("clusters"_ctv, "adopted-uuid-v4-rack-malformed"_ctv, malformedValue, &failure), "adopted_uuid_v4_rack_malformed_record_written");
-      suite.expect(failure.size() == 0, "adopted_uuid_v4_rack_malformed_record_write_no_failure");
-    }
-    MothershipClusterRegistry malformedRackRegistry(malformedDbPath);
-    failure.clear();
-    bool decodedMalformedRack = malformedRackRegistry.getCluster("adopted-uuid-v4-rack-malformed"_ctv, ignored, &failure);
-    suite.expect(decodedMalformedRack == false, "adopted_uuid_v4_rack_sidecar_length_rejected");
-    suite.expect(failure.equals("cluster record decode failed"_ctv), "adopted_uuid_v4_rack_sidecar_length_rejection_reason");
-  }
-
-  {
-    constexpr auto v3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
-    MothershipProdigyClusterRecordV3 legacyRecord = {};
-    legacyRecord.cluster = storedLocalAdopted;
-    for (uint32_t index = 0; index < legacyRecord.cluster.machines.size(); ++index)
-    {
-      legacyRecord.adoptedMachineRackUUIDs.push_back(legacyRecord.cluster.machines[index].rackUUID);
-      legacyRecord.cluster.machines[index].uuid = 0;
-    }
-    String legacyPayload = {};
-    BitseryEngine::serialize(legacyPayload, legacyRecord);
-    String legacyValue = {};
-    legacyValue.assign(v3Header);
-    legacyValue.append(legacyPayload);
-    String legacyDbPath = {};
-    legacyDbPath.snprintf<"{}/legacy-v3"_ctv>(dbPath);
-    String failure = {};
-    {
-      TidesDB database(legacyDbPath);
-      suite.expect(database.write("clusters"_ctv, "adopted-uuid-v3"_ctv, legacyValue, &failure), "adopted_uuid_v3_fixture_written");
-      suite.expect(failure.size() == 0, "adopted_uuid_v3_fixture_write_no_failure");
-    }
-    MothershipClusterRegistry legacyRegistry(legacyDbPath);
-    MothershipProdigyCluster decoded = {};
-    suite.expect(legacyRegistry.getCluster("adopted-uuid-v3"_ctv, decoded, &failure), "adopted_uuid_v3_fixture_decodes");
-    suite.expect(decoded.machines.size() == storedLocalAdopted.machines.size(), "adopted_uuid_v3_fixture_machine_count");
-    if (decoded.machines.size() == storedLocalAdopted.machines.size())
-    {
-      suite.expect(decoded.machines[0].rackUUID == 101 && decoded.machines[1].rackUUID == 202 && decoded.machines[2].rackUUID == 303,
-                   "adopted_uuid_v3_fixture_preserves_racks");
-      suite.expect(decoded.machines[0].uuid == 0 && decoded.machines[1].uuid == 0 && decoded.machines[2].uuid == 0,
-                   "adopted_uuid_v3_fixture_defaults_uuids_zero");
-    }
+    constexpr auto v15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
+    bool hasV15Header = encodedOriginal.size() >= v15Header.size() &&
+                        std::memcmp(encodedOriginal.data(), v15Header.data(), v15Header.size()) == 0;
+    suite.expect(hasV15Header, "cluster_record_is_written_as_v15");
   }
 
   {
@@ -3129,25 +2767,21 @@ int main(void)
                    "stored_ssh_cluster_with_retired_tunnel_payload_rejected");
     }
 
-    // A version 2 record carries the tunnel-provider kind in its own layout.
+    // A record of a retired version fails closed and names that version,
+    // whatever its payload.
     constexpr auto v2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
-    MothershipProdigyClusterRecordV2 v2Record = {};
-    v2Record.cluster = storedTunnel;
-    v2Record.connectivity.kind = MothershipConnectivityKind::reserved1;
-    String v2Payload = {};
-    BitseryEngine::serialize(v2Payload, v2Record);
     String v2Encoded = {};
     v2Encoded.append(v2Header);
-    v2Encoded.append(v2Payload);
+    v2Encoded.append("retired payload"_ctv);
     {
       TidesDB database(tunnelDbPath);
-      suite.expect(database.write("clusters"_ctv, tunnel.name, v2Encoded, &failure), "stored_v2_tunnel_record_written");
+      suite.expect(database.write("clusters"_ctv, tunnel.name, v2Encoded, &failure), "stored_v2_record_written");
     }
     MothershipProdigyCluster loadedV2 = {};
     failure.clear();
     suite.expect(MothershipClusterRegistry(tunnelDbPath).getCluster(tunnel.name, loadedV2, &failure) == false &&
-                     failure.equals(expectedFailure),
-                 "stored_v2_tunnel_provider_cluster_fails_closed_with_message");
+                     failure.equals("cluster record version 2 is unsupported. Mothership reads version 15 only. Recreate the cluster"_ctv),
+                 "cluster_record_v2_fails_closed_naming_its_version");
   }
 
   {
