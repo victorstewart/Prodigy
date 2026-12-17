@@ -2057,6 +2057,12 @@ public:
   uint32_t brainPeerHeartbeatIntervalMs = prodigyBrainPeerHeartbeatIntervalMs;
   uint32_t brainPeerHeartbeatTimeoutMs = prodigyBrainPeerHeartbeatTimeoutMs;
   int64_t lastBrainPeerHeartbeatTickMs = 0;
+  // Each attempt to obtain one Brain peer's durable blob receipt waits this
+  // long plus the artifact's transfer time at the floor rate below. After the
+  // last attempt expires the master fails the deployment with that reason.
+  uint32_t deploymentReplicationAttemptBaseTimeoutMs = 30'000;
+  uint64_t deploymentReplicationFloorBytesPerSecond = 4ull * 1024ull * 1024ull;
+  uint32_t deploymentReplicationMaxAttempts = 4;
   // This Brain's boot identity. getBrains() assigns it only while it is zero,
   // so an uninitialised value would leak heap garbage into peer registrations.
   int64_t boottimens = 0;
@@ -21224,6 +21230,203 @@ public:
            expectedPeerUUIDs.size() + 1 == expectedBrains;
   }
 
+  // The authoritative remote Brain peers that have not yet durably stored this
+  // deployment's blob. Empty does not imply acknowledgement: the topology may
+  // be unavailable or disagree with nBrains.
+  void collectDeploymentReplicationMissingPeers(const ApplicationDeployment *deployment,
+                                                Vector<uint128_t>& missing) const
+  {
+    missing.clear();
+    ClusterTopology topology = {};
+    const uint128_t localUUID = selfBrainUUID();
+    if (deployment == nullptr || loadAuthoritativeClusterTopology(topology) == false)
+    {
+      return;
+    }
+    for (const ClusterMachine& machine : topology.machines)
+    {
+      if (machine.isBrain == false || machine.uuid == 0 || machine.uuid == localUUID ||
+          deployment->brainBlobEchoPeerKeys.contains(machine.uuid) ||
+          std::find(missing.begin(), missing.end(), machine.uuid) != missing.end())
+      {
+        continue;
+      }
+      missing.push_back(machine.uuid);
+    }
+  }
+
+  int64_t deploymentReplicationAttemptTimeoutMs(const ApplicationDeployment *deployment) const
+  {
+    const uint64_t blobBytes = deployment ? deployment->plan.config.containerBlobBytes : 0;
+    const uint64_t rate = deploymentReplicationFloorBytesPerSecond ? deploymentReplicationFloorBytesPerSecond : 1;
+    return int64_t(deploymentReplicationAttemptBaseTimeoutMs) + int64_t((blobBytes * 1000ull) / rate);
+  }
+
+  static void appendDeploymentReplicationPeerText(String& text, uint128_t uuid, const BrainView *peer)
+  {
+    // peerKey matches the existing stage-blob log line's low 64 bits.
+    text.snprintf_add<"peerKey={itoa}"_ctv>(uint64_t(uuid));
+    if (peer == nullptr)
+    {
+      text.append(" (no live stream)"_ctv);
+      return;
+    }
+    const uint32_t a = peer->private4;
+    text.snprintf_add<" ({itoa}.{itoa}.{itoa}.{itoa})"_ctv>(a & 0xffu, (a >> 8) & 0xffu, (a >> 16) & 0xffu, (a >> 24) & 0xffu);
+  }
+
+  void failDeploymentReplication(ApplicationDeployment *deployment, const String& reason)
+  {
+    if (deployment == nullptr || deployment->state != DeploymentState::none) return;
+    const uint64_t deploymentID = deployment->plan.config.deploymentID();
+    std::fprintf(stderr, "prodigy replicateDeployment failed deploymentID=%llu reason=%.*s\n",
+                 (unsigned long long)deploymentID, int(reason.size()), reinterpret_cast<const char *>(reason.data()));
+    std::fflush(stderr);
+    deploymentsWaitingForDNS.erase(deploymentID);
+    deployment->state = DeploymentState::failed;
+    deployment->stateChangedAtMs = Time::now<TimeResolution::ms>();
+    deployment->brainReplicationWaitStartedMs = 0;
+    deployment->brainReplicationAttempts.clear();
+    DeploymentStatusReport report = deployment->generateReport();
+    FailureReport failure = {};
+    failure.containerUUID = 0;
+    failure.report.assign(reason);
+    failure.approxTimeMs = deployment->stateChangedAtMs;
+    failure.nthCrash = 0;
+    failure.signal = 0;
+    failure.restarted = false;
+    failure.wasCanary = false;
+    report.failureReports.push_back(std::move(failure));
+    deploymentFailed(deployment, deployment->plan.config.applicationID, deploymentID, reason, std::move(report));
+  }
+
+  // Master heartbeat owner for the authoritative-replication gate. A blob
+  // frame or its durable receipt can be lost without a transport close (a
+  // receiver that discards it, a dropped stream turn, a peer whose control
+  // credential is not current). The per-transport store marker would then
+  // suppress every replay on that live stream, so the deployment would wait
+  // forever. Re-stage the exact stored artifact after each bounded attempt
+  // and fail the deployment, with the missing peers named, after the last.
+  // Bounded admission has its own authority deadline and never arms this wait.
+  void driveDeploymentReplicationDeadlines(int64_t nowMs)
+  {
+    if (isActiveMaster() == false || nBrains <= 1 || deploymentReplicationMaxAttempts == 0)
+    {
+      return;
+    }
+
+    Vector<uint64_t> waitingDeploymentIDs = {};
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment != nullptr && deployment->state == DeploymentState::none &&
+          deployment->brainReplicationWaitStartedMs > 0 && deploymentAdmissionPending(deploymentID) == false)
+      {
+        waitingDeploymentIDs.push_back(deploymentID);
+      }
+    }
+
+    Vector<uint128_t> missing = {};
+    for (uint64_t deploymentID : waitingDeploymentIDs)
+    {
+      auto it = deployments.find(deploymentID);
+      if (it == deployments.end() || it->second == nullptr || it->second->state != DeploymentState::none)
+      {
+        continue;
+      }
+      ApplicationDeployment *deployment = it->second;
+      if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
+      {
+        // The remaining DNS or chain gates have their own owners.
+        deployment->brainReplicationWaitStartedMs = 0;
+        deployment->brainReplicationAttempts.clear();
+        continue;
+      }
+
+      const int64_t attemptTimeoutMs = deploymentReplicationAttemptTimeoutMs(deployment);
+      collectDeploymentReplicationMissingPeers(deployment, missing);
+      String exhaustedPeers = {};
+      uint32_t exhausted = 0;
+      for (uint128_t peerUUID : missing)
+      {
+        auto& attempt = deployment->brainReplicationAttempts[peerUUID];
+        if (attempt.attempts == 0)
+        {
+          // Admission (or the first wait observed by this master) is attempt one.
+          attempt.attempts = 1;
+          attempt.lastAttemptMs = deployment->brainReplicationWaitStartedMs;
+        }
+        if (nowMs - attempt.lastAttemptMs < attemptTimeoutMs)
+        {
+          continue;
+        }
+
+        BrainView *peer = findBrainViewByUUID(peerUUID);
+        if (attempt.attempts >= deploymentReplicationMaxAttempts)
+        {
+          if (exhausted++ > 0) exhaustedPeers.append(", "_ctv);
+          appendDeploymentReplicationPeerText(exhaustedPeers, peerUUID, peer);
+          if (deployment->brainBlobQueuedPeerKeys.contains(peerUUID))
+          {
+            exhaustedPeers.append(" stored the plan but never acknowledged the staged blob"_ctv);
+          }
+          else
+          {
+            exhaustedPeers.append(" never acknowledged the deployment frame"_ctv);
+          }
+          continue;
+        }
+
+        bool queued = false;
+        if (peer != nullptr && brains.contains(peer) && peer->canQueueSend())
+        {
+          String serializedPlan = {};
+          BitseryEngine::serialize(serializedPlan, deployment->plan);
+          // The marker records only that this transport was handed a frame.
+          // The receipt never arrived, so permit exactly one fresh store read.
+          peer->queuedStoreArtifactTransportEpochs.erase(deploymentID);
+          queued = deployment->plan.config.containerBlobBytes > 0
+                       ? queueBrainDeploymentReplicationFromStoreToPeer(
+                             peer, serializedPlan, deploymentID, deployment->plan.config.containerBlobBytes)
+                       : queueBrainDeploymentReplicationToPeer(peer, serializedPlan, ""_ctv);
+        }
+        attempt.attempts += 1;
+        attempt.lastAttemptMs = nowMs;
+
+        String peerText = {};
+        appendDeploymentReplicationPeerText(peerText, peerUUID, peer);
+        String progress = {};
+        progress.snprintf<"retrying deployment replication to Brain peer {} (attempt {itoa} of {itoa}, {}): no durable blob receipt within {itoa} ms"_ctv>(
+            peerText, attempt.attempts, deploymentReplicationMaxAttempts,
+            queued ? String("re-staged"_ctv) : String("peer stream unavailable"_ctv), uint64_t(attemptTimeoutMs));
+        std::fprintf(stderr,
+                     "prodigy replicateDeployment stage-blob retry deploymentID=%llu peer=%.*s attempt=%u/%u queued=%d blobBytes=%llu timeoutMs=%lld\n",
+                     (unsigned long long)deploymentID, int(peerText.size()), reinterpret_cast<const char *>(peerText.data()), attempt.attempts,
+                     deploymentReplicationMaxAttempts, int(queued),
+                     (unsigned long long)deployment->plan.config.containerBlobBytes, (long long)attemptTimeoutMs);
+        std::fflush(stderr);
+        pushSpinApplicationProgressToMothership(deployment, progress);
+      }
+
+      const int64_t overallDeadlineMs = deployment->brainReplicationWaitStartedMs +
+                                        attemptTimeoutMs * int64_t(deploymentReplicationMaxAttempts);
+      if (exhausted > 0 || (missing.empty() && nowMs >= overallDeadlineMs))
+      {
+        String reason = {};
+        if (exhausted > 0)
+        {
+          reason.snprintf<"deployment replication failed: Brain peer {} after {itoa} attempts of {itoa} ms; the master requires every Brain to durably store the artifact before scheduling"_ctv>(
+              exhaustedPeers, deploymentReplicationMaxAttempts, uint64_t(attemptTimeoutMs));
+        }
+        else
+        {
+          reason.snprintf<"deployment replication failed: the authoritative Brain topology does not match {itoa} Brains after {itoa} ms"_ctv>(
+              uint32_t(nBrains), uint64_t(nowMs - deployment->brainReplicationWaitStartedMs));
+        }
+        failDeploymentReplication(deployment, reason);
+      }
+    }
+  }
+
   bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const
   {
     if (deployment == nullptr)
@@ -21502,11 +21705,35 @@ public:
 
     if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment) == false)
     {
+      if (deployment->brainReplicationWaitStartedMs == 0)
+      {
+        // driveDeploymentReplicationDeadlines owns this wait from here on.
+        deployment->brainReplicationWaitStartedMs = Time::msSinceBoot();
+#if PRODIGY_DEBUG
+        Vector<uint128_t> missing = {};
+        collectDeploymentReplicationMissingPeers(deployment, missing);
+        String peers = {};
+        for (uint128_t peerUUID : missing)
+        {
+          if (peers.size() > 0) peers.append(","_ctv);
+          appendDeploymentReplicationPeerText(peers, peerUUID, findBrainViewByUUID(peerUUID));
+        }
+        std::fprintf(stderr,
+                     "prodigy replicateDeployment waiting deploymentID=%llu blobBytes=%llu missing=%zu peers=[%.*s] attemptTimeoutMs=%lld maxAttempts=%u\n",
+                     (unsigned long long)deployment->plan.config.deploymentID(),
+                     (unsigned long long)deployment->plan.config.containerBlobBytes, size_t(missing.size()),
+                     int(peers.size()), reinterpret_cast<const char *>(peers.data()),
+                     (long long)deploymentReplicationAttemptTimeoutMs(deployment), deploymentReplicationMaxAttempts);
+        std::fflush(stderr);
+#endif
+      }
       pushSpinApplicationProgressToMothership(
           deployment,
           "waiting for durable deployment replication to authoritative Brain peers"_ctv);
       return false;
     }
+    deployment->brainReplicationWaitStartedMs = 0;
+    deployment->brainReplicationAttempts.clear();
 
     if (deploymentDNSReady(deployment->plan.config.deploymentID()) == false)
     {
@@ -26233,6 +26460,7 @@ public:
     if (weAreMaster)
     {
       for (BrainView *peer : brains) replayUnacknowledgedDeploymentsToRegisteredBrain(peer);
+      driveDeploymentReplicationDeadlines(nowMs);
     }
   }
 
@@ -47556,6 +47784,32 @@ public:
            (failed == failedDeployments.end() || failed->second.hasOperatorCancellation == false);
   }
 
+  // A peer artifact store that outlives its master authority used to end
+  // silently: no durable receipt, no close. The master marks a store-backed
+  // frame as queued for the life of its transport, so that silence stranded
+  // the deployment on a live stream. Report it and, when the same stream is
+  // still open, close it so the master's registration replay resends.
+  void abandonPeerArtifactStore(const std::shared_ptr<PeerArtifactStore>& operation, const char *stage, bool discard)
+  {
+    if (discard) discardPeerArtifactStore(operation);
+    const uint64_t deploymentID = operation->plan.config.deploymentID();
+    auto failed = failedDeployments.find(deploymentID);
+    const bool cancelled = failed != failedDeployments.end() && failed->second.hasOperatorCancellation;
+    const bool sameTransport = operation->peer != nullptr && brains.contains(operation->peer) &&
+                               operation->peer->ioGeneration == operation->transportGeneration &&
+                               operation->peer->uuid == operation->peerUUID &&
+                               operation->peer->boottimens == operation->peerBootTime &&
+                               operation->peer->fslot == operation->peerSlot;
+    std::fprintf(stderr,
+                 "prodigy replicateDeployment peer-store abandoned deploymentID=%llu stage=%s cancelled=%d sameTransport=%d\n",
+                 (unsigned long long)deploymentID, stage ? stage : "unknown", int(cancelled), int(sameTransport));
+    std::fflush(stderr);
+    if (cancelled == false && sameTransport)
+    {
+      queueBrainCloseIfActive(operation->peer, "artifact-store-authority-changed", -EACCES);
+    }
+  }
+
   void discardPeerArtifactStore(const std::shared_ptr<PeerArtifactStore>& operation)
   {
     if (artifactIO && !artifactIO->continueWith(
@@ -47616,12 +47870,12 @@ public:
         },
         [this, operation, failure] {
           if (!operation->success) { failure({}); return; }
-          if (!peerArtifactStoreStillCurrent(*operation)) { discardPeerArtifactStore(operation); return; }
+          if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "prepared", true); return; }
           if (!artifactIO->continueWith(
               [operation] { operation->success = ContainerStore::publishPreparedAppArtifact(operation->prepared, &operation->failure); },
               [this, operation, failure] {
                 if (!operation->success) { failure({}); return; }
-                if (!peerArtifactStoreStillCurrent(*operation)) { discardPeerArtifactStore(operation); return; }
+                if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "published", true); return; }
                 if (!ContainerStore::adoptPreparedAppArtifact(operation->prepared)) { failure({}); return; }
                 releasePeerArtifactStore(operation);
                 const uint64_t deploymentID = operation->plan.config.deploymentID();
@@ -47632,7 +47886,8 @@ public:
                 persistLocalRuntimeStateAsync([this, lifetime, operation, deploymentID](bool durable) {
                   if (!durable)
                   {
-                    if (lifetime.expired() || !peerArtifactStoreStillCurrent(*operation)) return;
+                    if (lifetime.expired()) return;
+                    if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "persistence-backpressure", false); return; }
                     if (!deferPeerArtifactReconciliation(
                             operation->peer, deploymentID, operation->plan.config.containerBlobBytes))
                     {
@@ -47645,8 +47900,13 @@ public:
                     // callback releases its ArtifactIO admission lease.
                     return;
                   }
-                  if (lifetime.expired() || !peerArtifactStoreStillCurrent(*operation)) return;
+                  if (lifetime.expired()) return;
+                  if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "durable", false); return; }
                   if (!completeDeferredPeerArtifactReconciliation(*operation)) return;
+                  PRODIGY_DEBUG_LOG("prodigy replicateDeployment stored private4=%u deploymentID=%llu blobBytes=%llu\n",
+                                    operation->peer->private4, (unsigned long long)deploymentID,
+                                    (unsigned long long)operation->plan.config.containerBlobBytes);
+                  PRODIGY_DEBUG_FLUSH();
                   Message::construct(operation->peer->wBuffer, BrainTopic::replicateDeployment, deploymentID);
                   Ring::queueSend(operation->peer);
                 });
@@ -47734,6 +47994,17 @@ public:
         // startup frames before learning that this replica still needs catchup.
         // Ignore those frames without authority or side effects; keep the
         // authenticated snapshot path open so the two ledgers can converge.
+#if PRODIGY_DEBUG
+        if (incomingTopic == BrainTopic::replicateDeployment)
+        {
+          // The master's replication deadline re-stages this frame; record
+          // that it never reached the deployment owner.
+          std::fprintf(stderr,
+                       "prodigy replicateDeployment dropped during transport credential catchup private4=%u payloadBytes=%u\n",
+                       bv ? bv->private4 : 0u, unsigned(message->payloadSize()));
+          std::fflush(stderr);
+        }
+#endif
         return;
       }
     }
@@ -48056,6 +48327,8 @@ public:
                 }
                 else
                 {
+                  // driveDeploymentReplicationDeadlines re-stages this peer
+                  // after its bounded attempt expires.
                   basics_log(
                       "replicateDeployment stage-blob failed private4=%u deploymentID=%llu peerKey=%llu blobBytes=%llu\n",
                       bv->private4,
@@ -48081,6 +48354,10 @@ public:
                    bv->existingMasterUUID != selfBrainUUID())) break;
               deployment->brainBlobEchoPeerKeys.insert(peerKey);
               deployment->brainEchos += 1;
+              PRODIGY_DEBUG_LOG("prodigy replicateDeployment blob-ack private4=%u deploymentID=%llu peerKey=%llu echos=%u\n",
+                                bv->private4, (unsigned long long)deploymentID, (unsigned long long)peerKey,
+                                deployment->brainEchos);
+              PRODIGY_DEBUG_FLUSH();
               if (admitting)
               {
                 observeAuthorityCommits();
@@ -48115,6 +48392,13 @@ public:
                 peerRepresentsCurrentMaster(bv) == false ||
                 peerHasFreshMasterOwnershipClaim(bv) == false || peerSocketActive(bv) == false)
             {
+              std::fprintf(stderr,
+                           "prodigy replicateDeployment rejected noncurrent master private4=%u weAreMaster=%d noMasterYet=%d consistentMaster=%d representsMaster=%d ownershipClaim=%d\n",
+                           bv ? bv->private4 : 0u, int(weAreMaster), int(noMasterYet),
+                           int(bv != nullptr && consistentMasterUUID != 0 && bv->uuid == consistentMasterUUID),
+                           int(bv != nullptr && peerRepresentsCurrentMaster(bv)),
+                           int(bv != nullptr && brains.contains(bv) && peerHasFreshMasterOwnershipClaim(bv)));
+              std::fflush(stderr);
               queueBrainCloseIfActive(bv, "replicate-deployment-noncurrent-master", -EACCES);
               break;
             }
@@ -48125,6 +48409,9 @@ public:
             DeploymentPlan plan;
             if (BitseryEngine::deserializeSafe(serializedPlan, plan) == false)
             {
+              std::fprintf(stderr, "prodigy replicateDeployment rejected undecodable plan private4=%u planBytes=%llu\n",
+                           bv->private4, (unsigned long long)serializedPlan.size());
+              std::fflush(stderr);
               break;
             }
 

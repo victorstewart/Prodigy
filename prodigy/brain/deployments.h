@@ -10410,6 +10410,15 @@ public:
   uint32_t brainEchos = 0; // we wait until both brains echo that they have the deployment blob when one is required
   bytell_hash_set<uint128_t> brainBlobQueuedPeerKeys = {};
   bytell_hash_set<uint128_t> brainBlobEchoPeerKeys = {};
+  // Master-only and in memory: the bounded wait for every authoritative Brain
+  // peer's durable blob receipt. A new master restarts this wait.
+  class BrainReplicationAttempt {
+  public:
+    int64_t lastAttemptMs = 0;
+    uint32_t attempts = 0;
+  };
+  int64_t brainReplicationWaitStartedMs = 0;
+  bytell_hash_map<uint128_t, BrainReplicationAttempt> brainReplicationAttempts = {};
 
   void cancelDeploymentWork(DeploymentWork *meta)
   {

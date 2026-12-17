@@ -5689,6 +5689,399 @@ static void testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(Tes
 
 }
 
+// Drain both the control buffer and the bulk artifact lane into whole logical
+// frames, so a replay is counted whichever lane the peer stream selected.
+static void materializeReplicationDeadlineFrames(TestSuite& suite, BrainView& peer)
+{
+  ProdigyBulkTransfer receiver;
+  String logical;
+  auto consume = [&](Message *message) {
+    auto result = receiver.consume(message, [&](String&& complete) {
+      logical.append(complete);
+    });
+    suite.expect(result != ProdigyBulkTransfer::ConsumeResult::invalid,
+                 "replication_deadline_reassembled_artifact_is_valid");
+    if (result == ProdigyBulkTransfer::ConsumeResult::notFragment)
+      logical.append(reinterpret_cast<const uint8_t *>(message), message->size);
+  };
+  forEachMessageInBuffer(peer.wBuffer, consume);
+  peer.wBuffer.clear();
+  for (unsigned fragment = 0; fragment < 64 && peer.artifacts.queuedTransfers(); ++fragment)
+  {
+    peer.prepareNextArtifactChunk();
+    forEachMessageInBuffer(peer.wBuffer, consume);
+    peer.wBuffer.clear();
+  }
+  peer.wBuffer.append(logical);
+}
+
+// Full replicateDeployment frames (plan plus blob) addressed to one deployment.
+static uint32_t countReplicationDeadlineFrames(BrainView& peer, uint64_t deploymentID)
+{
+  uint32_t count = 0;
+  forEachMessageInBuffer(peer.wBuffer, [&](Message *frame) {
+    if (BrainTopic(frame->topic) != BrainTopic::replicateDeployment || frame->payloadSize() == sizeof(uint64_t))
+    {
+      return;
+    }
+    uint8_t *args = frame->args;
+    String serializedPlan = {};
+    Message::extractToStringView(args, serializedPlan);
+    DeploymentPlan plan = {};
+    if (BitseryEngine::deserializeSafe(serializedPlan, plan) && plan.config.deploymentID() == deploymentID)
+    {
+      count += 1;
+    }
+  });
+  return count;
+}
+
+class ReplicationDeadlineFixture {
+public:
+  static constexpr uint128_t selfUUID = 0x62'040'01;
+  static constexpr uint128_t followerAUUID = 0x62'040'02;
+  static constexpr uint128_t followerBUUID = 0x62'040'03;
+
+  TestSuite& suite;
+  ScopedAsyncMothershipRing& ring;
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mothership mothership = {};
+  TestNeuron self = {};
+  BrainView followerA = {};
+  BrainView followerB = {};
+  NeuronBase *previousNeuron = nullptr;
+  BrainBase *previousBrain = nullptr;
+  Vector<uint64_t> admitted = {};
+  String echoBuffer = {};
+
+  ReplicationDeadlineFixture(TestSuite& _suite, ScopedAsyncMothershipRing& _ring) : suite(_suite), ring(_ring)
+  {
+    self.uuid = selfUUID;
+    previousNeuron = thisNeuron;
+    previousBrain = thisBrain;
+    thisNeuron = &self;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 3;
+    brain.mothership = &mothership;
+    // Seconds-scale production budgets compress to one second per attempt.
+    brain.deploymentReplicationAttemptBaseTimeoutMs = 1'000;
+    brain.deploymentReplicationFloorBytesPerSecond = 1ull << 40;
+    brain.deploymentReplicationMaxAttempts = 4;
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    suite.expect(brain.activateMothershipConnection(&mothership), "replication_deadline_fixture_activates_mothership");
+    brain.hasAuthoritativeTopology = true;
+    for (uint128_t uuid : {selfUUID, followerAUUID, followerBUUID})
+    {
+      ClusterMachine machine = {};
+      machine.isBrain = true;
+      machine.uuid = uuid;
+      brain.authoritativeTopology.machines.push_back(std::move(machine));
+    }
+    followerA.uuid = followerAUUID;
+    followerA.connected = true;
+    followerA.isFixedFile = true;
+    followerA.fslot = 11;
+    followerA.private4 = 0x0b00000a;
+    followerB.uuid = followerBUUID;
+    followerB.connected = true;
+    followerB.isFixedFile = true;
+    followerB.fslot = 12;
+    followerB.private4 = 0x0c00000a;
+    brain.brains.insert(&followerA);
+    brain.brains.insert(&followerB);
+  }
+
+  ~ReplicationDeadlineFixture()
+  {
+    for (uint64_t deploymentID : admitted)
+    {
+      ContainerStore::destroy(deploymentID);
+      if (auto it = brain.deployments.find(deploymentID); it != brain.deployments.end())
+      {
+        if (it->second && brain.deploymentsByApp.contains(it->second->plan.config.applicationID) &&
+            brain.deploymentsByApp[it->second->plan.config.applicationID] == it->second)
+        {
+          brain.deploymentsByApp.erase(it->second->plan.config.applicationID);
+        }
+        delete it->second;
+        brain.deployments.erase(it);
+      }
+      brain.deploymentPlans.erase(deploymentID);
+      brain.failedDeployments.erase(deploymentID);
+      brain.deploymentsWaitingForDNS.erase(deploymentID);
+    }
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+    if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+  }
+
+  // Store reads and artifact publication finish on the ArtifactIO worker.
+  // Wait for it to drain (and for an optional condition) instead of a fixed
+  // sleep, so a loaded host cannot turn a slow read into a false result.
+  bool settle(const std::function<bool()>& condition = {})
+  {
+    auto idle = [&] {
+      const bool drained = !brain.artifactIO || brain.artifactIO->admissionState(0).retainedJobs == 0;
+      return drained && (!condition || condition());
+    };
+    bool done = false;
+    for (uint32_t round = 0; round < 20 && done == false; ++round)
+    {
+      done = pumpArtifactIOForTest(idle);
+    }
+    ring.runFor(20);
+    return done && idle();
+  }
+
+  ApplicationDeployment *admit(uint16_t applicationID, const char *name)
+  {
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, applicationID);
+    String reserveFailure = {};
+    String applicationName = {};
+    applicationName.assign(name);
+    suite.require(brain.reserveApplicationIDMapping(applicationName, plan.config.applicationID, &reserveFailure),
+                  std::string("replication_deadline_reserves_") + name);
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    String containerBlob = prodigyDiscombobulatorBlobHeaderText();
+    containerBlob.append("replication-deadline-artifact-"_ctv);
+    containerBlob.append(applicationName);
+    ContainerStore::destroy(plan.config.deploymentID());
+    String requestBuffer = {};
+    Message *request = buildMothershipMessage(
+        requestBuffer, MothershipTopic::spinApplication, uint16_t(plan.config.applicationID), serializedPlan, containerBlob);
+    brain.mothershipHandler(&mothership, request);
+    const uint64_t deploymentID = plan.config.deploymentID();
+    (void)settle([&] { return brain.deployments.contains(deploymentID); });
+    admitted.push_back(deploymentID);
+    auto it = brain.deployments.find(plan.config.deploymentID());
+    ApplicationDeployment *deployment = it != brain.deployments.end() ? it->second : nullptr;
+    suite.require(deployment != nullptr, std::string("replication_deadline_admits_") + name);
+    return deployment;
+  }
+
+  void echo(BrainView& follower, uint64_t deploymentID)
+  {
+    brain.brainHandler(&follower, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, deploymentID));
+    (void)settle();
+  }
+
+  // Drives the master deadline owner, then reports the full frames each
+  // follower was handed for this deployment by that turn alone.
+  void drive(int64_t nowMs, uint64_t deploymentID, uint32_t& toA, uint32_t& toB)
+  {
+    materializeReplicationDeadlineFrames(suite, followerA);
+    materializeReplicationDeadlineFrames(suite, followerB);
+    followerA.wBuffer.clear();
+    followerB.wBuffer.clear();
+    brain.driveDeploymentReplicationDeadlines(nowMs);
+    (void)settle();
+    materializeReplicationDeadlineFrames(suite, followerA);
+    materializeReplicationDeadlineFrames(suite, followerB);
+    toA = countReplicationDeadlineFrames(followerA, deploymentID);
+    toB = countReplicationDeadlineFrames(followerB, deploymentID);
+  }
+
+  bool mothershipReceivedFailure(const String& reason)
+  {
+    bool found = false;
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *frame) {
+      if (MothershipTopic(frame->topic) != MothershipTopic::spinApplication) return;
+      uint8_t *args = frame->args;
+      uint8_t responseCode = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, responseCode);
+      if (SpinApplicationResponseCode(responseCode) != SpinApplicationResponseCode::failed || args >= frame->terminal()) return;
+      String message = {};
+      Message::extractToStringView(args, message);
+      found |= message.equals(reason);
+    });
+    return found;
+  }
+};
+
+static bool stringContainsText(const String& haystack, const String& needle)
+{
+  if (needle.size() == 0 || needle.size() > haystack.size()) return needle.size() == 0;
+  for (uint64_t offset = 0; offset + needle.size() <= haystack.size(); ++offset)
+  {
+    if (memcmp(haystack.data() + offset, needle.data(), needle.size()) == 0) return true;
+  }
+  return false;
+}
+
+// cold-sat-3g-3: one Brain peer never acknowledges. The master must re-stage
+// the stored artifact to it on a bounded cadence and then fail the deployment
+// with that peer named, in Mothership's deploy stream and applicationReport.
+static void testDeploymentReplicationRetriesThenFailsSilentPeer(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *deployment = fixture.admit(62'041, "SilentPeerApp");
+  if (deployment == nullptr) return;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  fixture.echo(fixture.followerA, deploymentID);
+  fixture.echo(fixture.followerA, deploymentID);
+  suite.expect(deployment->brainBlobEchoPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   deployment->state == DeploymentState::none && deployment->brainReplicationWaitStartedMs > 0,
+               "replication_deadline_silent_peer_blocks_start_and_arms_wait");
+
+  const int64_t start = deployment->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(deployment);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs - 1, deploymentID, toA, toB);
+  suite.expect(toA == 0 && toB == 0 && deployment->state == DeploymentState::none,
+               "replication_deadline_silent_peer_waits_out_the_first_attempt");
+
+  for (uint32_t attempt = 2; attempt <= fixture.brain.deploymentReplicationMaxAttempts; ++attempt)
+  {
+    fixture.drive(start + attemptMs * int64_t(attempt - 1), deploymentID, toA, toB);
+    suite.expect(toB == 1 && toA == 0 && deployment->state == DeploymentState::none,
+                 "replication_deadline_silent_peer_restages_stored_artifact_attempt_" + std::to_string(attempt));
+  }
+
+  fixture.drive(start + attemptMs * int64_t(fixture.brain.deploymentReplicationMaxAttempts), deploymentID, toA, toB);
+  auto failed = fixture.brain.failedDeployments.find(deploymentID);
+  const bool recorded = failed != fixture.brain.failedDeployments.end();
+  String peerText = {};
+  peerText.snprintf<"peerKey={itoa}"_ctv>(uint64_t(ReplicationDeadlineFixture::followerBUUID));
+  suite.expect(deployment->state == DeploymentState::failed && recorded && toB == 0,
+               "replication_deadline_silent_peer_fails_after_last_attempt");
+  suite.expect(recorded && stringContainsText(failed->second.reason, peerText) &&
+                   stringContainsText(failed->second.reason, "never acknowledged"_ctv),
+               "replication_deadline_silent_peer_failure_names_the_peer");
+  suite.expect(recorded && failed->second.hasTerminalReport &&
+                   failed->second.terminalReport.state == DeploymentState::failed &&
+                   failed->second.terminalReport.failureReports.empty() == false &&
+                   failed->second.terminalReport.failureReports.back().report.equals(failed->second.reason),
+               "replication_deadline_silent_peer_failure_reaches_application_report");
+  suite.expect(recorded && fixture.mothershipReceivedFailure(failed->second.reason),
+               "replication_deadline_silent_peer_failure_reaches_deploy_stream");
+
+  // A receipt that arrives after the verdict cannot resurrect the deployment.
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerB, deploymentID);
+  suite.expect(deployment->state == DeploymentState::failed,
+               "replication_deadline_silent_peer_late_receipt_does_not_start_failed_deployment");
+}
+
+// The follower stored the plan (first echo) but the staged blob frame was
+// lost on a live stream. The per-transport store marker suppresses every
+// heartbeat replay, so only the bounded deadline can re-stage it.
+static void testDeploymentReplicationRestagesDroppedBlobFrame(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *deployment = fixture.admit(62'042, "DroppedFrameApp");
+  if (deployment == nullptr) return;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerA, deploymentID);
+  materializeReplicationDeadlineFrames(suite, fixture.followerA);
+  suite.expect(deployment->brainBlobQueuedPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   fixture.followerA.queuedStoreArtifactTransportEpochs.contains(deploymentID) &&
+                   countReplicationDeadlineFrames(fixture.followerA, deploymentID) >= 1,
+               "replication_deadline_dropped_frame_first_echo_stages_blob");
+  // Drop it: the stream stays up, the receipt never arrives.
+  fixture.followerA.wBuffer.clear();
+  fixture.followerA.artifacts.reset();
+  // The pre-existing recovery owner is the master's heartbeat replay. It is
+  // eligible to run for this registered peer, yet the per-transport store
+  // marker turns it into a no-op on the same live stream: the stall.
+  fixture.followerA.registrationFresh = true;
+  fixture.followerA.boottimens = 62'040;
+  fixture.followerA.existingMasterUUID = ReplicationDeadlineFixture::selfUUID;
+  suite.expect(fixture.brain.peerHasFreshExistingMasterClaim(&fixture.followerA),
+               "replication_deadline_dropped_frame_peer_is_eligible_for_heartbeat_replay");
+  fixture.brain.replayUnacknowledgedDeploymentsToRegisteredBrain(&fixture.followerA);
+  (void)fixture.settle();
+  materializeReplicationDeadlineFrames(suite, fixture.followerA);
+  suite.expect(countReplicationDeadlineFrames(fixture.followerA, deploymentID) == 0,
+               "replication_deadline_dropped_frame_heartbeat_replay_is_suppressed_by_store_marker");
+  fixture.followerA.wBuffer.clear();
+
+  const int64_t start = deployment->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(deployment);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs - 1, deploymentID, toA, toB);
+  suite.expect(toA == 0 && deployment->state == DeploymentState::none,
+               "replication_deadline_dropped_frame_waits_out_the_first_attempt");
+  fixture.drive(start + attemptMs, deploymentID, toA, toB);
+  suite.expect(toA == 1 && toB == 0,
+               "replication_deadline_dropped_frame_restages_on_the_same_live_stream");
+
+  fixture.echo(fixture.followerA, deploymentID);
+  suite.expect(deployment->brainBlobEchoPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   deployment->state != DeploymentState::none && deployment->state != DeploymentState::failed,
+               "replication_deadline_dropped_frame_receipt_starts_deployment");
+  suite.expect(deployment->brainReplicationWaitStartedMs == 0 && deployment->brainReplicationAttempts.empty(),
+               "replication_deadline_dropped_frame_clears_wait_after_start");
+}
+
+// Two deployments stage to the same follower at once. Each wait is owned per
+// deployment and per peer: one acknowledged staging cannot satisfy, extend or
+// fail the other, and only the missing one is re-staged.
+static void testDeploymentReplicationConcurrentStagingsToOnePeer(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *first = fixture.admit(62'043, "ConcurrentFirstApp");
+  ApplicationDeployment *second = fixture.admit(62'044, "ConcurrentSecondApp");
+  if (first == nullptr || second == nullptr) return;
+  const uint64_t firstID = first->plan.config.deploymentID();
+  const uint64_t secondID = second->plan.config.deploymentID();
+  for (uint64_t deploymentID : {firstID, secondID})
+  {
+    fixture.echo(fixture.followerA, deploymentID);
+    fixture.echo(fixture.followerA, deploymentID);
+  }
+  materializeReplicationDeadlineFrames(suite, fixture.followerB);
+  fixture.followerB.wBuffer.clear();
+  // Both first echoes land before either store read completes.
+  String firstEcho = {}, secondEcho = {};
+  fixture.brain.brainHandler(&fixture.followerB, buildBrainMessage(firstEcho, BrainTopic::replicateDeployment, firstID));
+  fixture.brain.brainHandler(&fixture.followerB, buildBrainMessage(secondEcho, BrainTopic::replicateDeployment, secondID));
+  (void)fixture.settle();
+  materializeReplicationDeadlineFrames(suite, fixture.followerB);
+  suite.expect(countReplicationDeadlineFrames(fixture.followerB, firstID) == 1 &&
+                   countReplicationDeadlineFrames(fixture.followerB, secondID) == 1,
+               "replication_deadline_concurrent_stagings_queue_both_blobs_to_one_peer");
+
+  // The first staged blob is acknowledged; the second frame is lost.
+  fixture.followerB.wBuffer.clear();
+  fixture.followerB.artifacts.reset();
+  fixture.echo(fixture.followerB, firstID);
+  suite.expect(first->state != DeploymentState::none && first->state != DeploymentState::failed &&
+                   second->state == DeploymentState::none,
+               "replication_deadline_concurrent_first_receipt_starts_only_first");
+
+  const int64_t start = std::max(first->brainReplicationWaitStartedMs, second->brainReplicationWaitStartedMs);
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(second);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs, secondID, toA, toB);
+  const uint32_t firstReplays = countReplicationDeadlineFrames(fixture.followerB, firstID);
+  suite.expect(toB == 1 && toA == 0 && firstReplays == 0,
+               "replication_deadline_concurrent_restages_only_the_unacknowledged_deployment");
+
+  for (uint32_t attempt = 3; attempt <= fixture.brain.deploymentReplicationMaxAttempts + 1; ++attempt)
+  {
+    fixture.drive(start + attemptMs * int64_t(attempt - 1), secondID, toA, toB);
+  }
+  suite.expect(second->state == DeploymentState::failed &&
+                   fixture.brain.failedDeployments.contains(secondID) &&
+                   stringContainsText(fixture.brain.failedDeployments[secondID].reason,
+                                      "stored the plan but never acknowledged the staged blob"_ctv),
+               "replication_deadline_concurrent_fails_only_the_unacknowledged_deployment");
+  suite.expect(first->state != DeploymentState::failed && fixture.brain.failedDeployments.contains(firstID) == false,
+               "replication_deadline_concurrent_failure_does_not_touch_acknowledged_deployment");
+}
+
 static void testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(TestSuite& suite)
 {
   ScopedRing ring;
@@ -6302,6 +6695,7 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
   authorizeMasterPeerForTest(follower, master, masterSlot, uint128_t(0x62'030'01), 62'030);
   // Keep any attempted control frame in the fixture outbox.
   master.pendingSend = true;
+  master.transportEpoch = 7;
   follower.brains.insert(&master);
   if (suite.require(follower.ensureArtifactIO(), "replicated_artifact_conflict_starts_worker") == false) return;
 
@@ -6349,6 +6743,7 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
   authorizeMasterPeerForTest(
       follower, conflictingPeer, conflictingSlot, uint128_t(0x62'030'02), 62'031);
   conflictingPeer.pendingSend = true;
+  conflictingPeer.transportEpoch = 9;
   follower.brains.insert(&conflictingPeer);
 
   // This sentinel is queued behind the artifact preparation. Its completion
@@ -6373,6 +6768,11 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
                    follower.deployments.contains(plan.config.deploymentID()) == false &&
                    master.wBuffer.empty() && conflictingPeer.wBuffer.empty(),
                "replicated_artifact_inflight_master_conflict_suppresses_apply_persist_and_ack");
+  // Silence would leave the master's per-transport store marker set with no
+  // receipt coming; close the same live stream so its replay owner resends.
+  suite.expect(master.queuedCloseTransportEpoch == master.transportEpoch &&
+                   conflictingPeer.queuedCloseTransportEpoch != conflictingPeer.transportEpoch,
+               "replicated_artifact_inflight_master_conflict_closes_live_master_stream");
 
   if (follower.artifactIO)
   {
@@ -54468,6 +54868,7 @@ int main(void)
         "authority-majority",
         "authority-replies",
         "async-recovery",
+        "deployment-replication-bound",
         "owed-recovery-redrive",
         "recovered-indexed-successor",
         "async-request",
@@ -55193,6 +55594,15 @@ int main(void)
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "deployment-replication-bound") == 0)
+  {
+    testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+    testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+    testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
+    testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(suite);
+    std::printf("DEPLOYMENT_REPLICATION_BOUND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-retirement") == 0)
   {
     testAsyncMachineRetirementJournalDurability(suite);
@@ -55252,6 +55662,9 @@ int main(void)
     testOwnedArtifactStagesRetiredOnTeardown(suite);
     testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
     testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
+    testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+    testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+    testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
     testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
     testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(suite);
@@ -55940,6 +56353,9 @@ int main(void)
   testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
   testContainerStoreRootIsHonoured(suite);
   testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
+  testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+  testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+  testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
   testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
   testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(suite);
