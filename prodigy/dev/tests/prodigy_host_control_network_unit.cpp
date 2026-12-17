@@ -184,8 +184,7 @@ public:
    }
 };
 
-template <size_t Size>
-static bool writeHostsFile(char (&path)[Size])
+static bool writeHostsFile(char *path)
 {
    const int fd = mkstemp(path);
    if (fd < 0)
