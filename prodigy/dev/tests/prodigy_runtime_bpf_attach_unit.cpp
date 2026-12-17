@@ -6,7 +6,9 @@
 // programs on a netkit pair. Every hook moves from its predecessor to its
 // successor by compare-and-swap, a stale expectation changes nothing, and
 // recovery under the source bundle puts every predecessor back. Marked
-// frames show which program ran after each step.
+// frames show which program ran after each step. A retained map's state is
+// then converted under concurrent predecessor writes and caught up after the
+// swap without losing a write of either generation.
 //
 // Privileged: run only in a disposable guest, inside a private network
 // namespace with a private bpffs (prodigy_runtime_bpf_attach_unit.sh).
@@ -18,6 +20,10 @@
 #include <networking/netlink.h>
 #include <prodigy/neuron/neuron.h>
 #include <switchboard/runtime.bpf.attach.h>
+#include <prodigy/runtime.bpf.map.copy.h>
+
+#include <atomic>
+#include <thread>
 
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
@@ -71,6 +77,118 @@ uint32_t markedFrameDelta(int counterFD, uint32_t ifindexFrom, uint32_t ifindexT
   ::usleep(50'000);
   (void)bpf_map_lookup_elem(counterFD, &key, &after);
   return after - before;
+}
+
+struct FlowV0 {
+  uint32_t packets;
+  int32_t delta;
+  uint32_t ring, generation;
+  uint32_t retired;
+};
+
+struct FlowV1 {
+  uint64_t packets;
+  int64_t delta;
+  uint32_t ring, generation;
+  uint32_t weight;
+  uint32_t fresh;
+};
+
+struct Key {
+  uint32_t address;
+  uint16_t port, pad;
+};
+
+// A predecessor writes the old map throughout the copy; after the swap a
+// successor writes the new one. No write of either may be lost.
+void testStateCopyUnderLoad(const char *v0, const char *v1)
+{
+  std::vector<ProdigyBPFMapLayout> from, to;
+  std::string failure;
+  if (!prodigyReadBPFObjectMapLayouts(v0, from, failure) || !prodigyReadBPFObjectMapLayouts(v1, to, failure))
+  {
+    expect(false, "state_copy_reads_fixture_layouts");
+    return;
+  }
+  auto layout = [](const std::vector<ProdigyBPFMapLayout>& layouts) {
+    return *std::find_if(layouts.begin(), layouts.end(), [](const auto& each) { return each.name == "fixture_flows"; });
+  };
+  const ProdigyBPFMapLayout oldLayout = layout(from), newLayout = layout(to);
+  ProdigyBPFMapConversion conversion;
+  const bool planned = prodigyPlanBPFMapConversion(oldLayout, newLayout, conversion, failure) == ProdigyBPFMapChange::convertible;
+  const int oldFD = bpf_map_create(BPF_MAP_TYPE_HASH, "old_flows", sizeof(Key), sizeof(FlowV0), oldLayout.maxEntries, nullptr);
+  const int newFD = bpf_map_create(BPF_MAP_TYPE_HASH, "new_flows", sizeof(Key), sizeof(FlowV1), newLayout.maxEntries, nullptr);
+  if (!planned || oldFD < 0 || newFD < 0)
+  {
+    expect(false, "state_copy_creates_both_generations");
+    return;
+  }
+  constexpr uint32_t keys = 1000;
+  std::vector<uint32_t> lastOld(keys, 0); // the last packets value the predecessor wrote, 0 for none
+  for (uint32_t address = 0; address < keys / 2; ++address)
+  {
+    Key key = {address, 80, 0};
+    FlowV0 value = {address + 1, -int32_t(address), address % 7, 1, 0};
+    (void)bpf_map_update_elem(oldFD, &key, &value, BPF_ANY);
+    lastOld[address] = value.packets;
+  }
+  std::atomic<bool> predecessorRuns {true};
+  std::atomic<uint64_t> writes {0};
+  std::thread predecessor([&] {
+    uint32_t round = 1;
+    while (predecessorRuns.load())
+    {
+      for (uint32_t address = 0; address < keys && predecessorRuns.load(); address += 3)
+      {
+        Key key = {address, 80, 0};
+        FlowV0 value = {round * 100'000 + address, -int32_t(round), address % 7, round, 0};
+        if (bpf_map_update_elem(oldFD, &key, &value, BPF_ANY) == 0) lastOld[address] = value.packets;
+        writes.fetch_add(1);
+      }
+      ++round;
+    }
+  });
+  while (writes.load() < 2'000) std::this_thread::yield();
+  ProdigyBPFMapCopy copy;
+  const bool copied = prodigyCopyBPFMap(oldFD, oldLayout, newFD, newLayout, conversion, copy, failure);
+  while (writes.load() < 6'000) std::this_thread::yield(); // more writes after the copy, before the swap
+  predecessorRuns.store(false); // the swap: the predecessor stops writing
+  predecessor.join();
+
+  // The successor writes some keys before the catch-up.
+  std::vector<uint64_t> successorWrote(keys, 0);
+  for (uint32_t address = 1; address < keys; address += 5)
+  {
+    Key key = {address, 80, 0};
+    FlowV1 value = {9'000'000ull + address, 0, 0, 0, 7, 1};
+    (void)bpf_map_update_elem(newFD, &key, &value, BPF_ANY);
+    successorWrote[address] = value.packets;
+  }
+  const bool caught = copied && prodigyCatchUpBPFMap(oldFD, oldLayout, newFD, newLayout, conversion, copy, failure);
+  uint32_t lostPredecessor = 0, lostSuccessor = 0, missing = 0;
+  for (uint32_t address = 0; address < keys; ++address)
+  {
+    Key key = {address, 80, 0};
+    FlowV1 value = {};
+    const bool present = bpf_map_lookup_elem(newFD, &key, &value) == 0;
+    if (successorWrote[address] != 0)
+    {
+      if (!present || value.packets != successorWrote[address]) ++lostSuccessor;
+    }
+    else if (lastOld[address] != 0)
+    {
+      if (!present) ++missing;
+      else if (value.packets != lastOld[address] || value.weight != 7) ++lostPredecessor;
+    }
+  }
+  std::printf("  state copy: predecessor writes=%llu copied=%llu inserted=%llu recopied=%llu kept successor=%llu\n",
+              (unsigned long long)writes.load(), (unsigned long long)copy.copied, (unsigned long long)copy.inserted,
+              (unsigned long long)copy.recopied, (unsigned long long)copy.keptSuccessorWrites);
+  expect(caught && copy.recopied + copy.inserted > 0, "writes_during_the_copy_are_caught_up");
+  expect(caught && lostPredecessor == 0 && missing == 0, "no_predecessor_write_is_lost");
+  expect(caught && lostSuccessor == 0, "no_successor_write_is_overwritten");
+  ::close(oldFD);
+  ::close(newFD);
 }
 
 } // namespace
@@ -167,6 +285,10 @@ int main(void)
 
   bpf_link__destroy(egress);
   bpf_link__destroy(ingress);
+
+  const auto fixtures = path.parent_path();
+  testStateCopyUnderLoad((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),
+                         (fixtures / "runtime_bpf_layout_fixture.v1.ebpf.o").c_str());
   std::printf("failures=%u\n", failures);
   return failures == 0 ? 0 : 1;
 }
