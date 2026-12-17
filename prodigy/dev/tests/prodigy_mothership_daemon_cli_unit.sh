@@ -22,8 +22,7 @@ failures=0
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 check() { local name="$1"; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
-# grep -c prints 0 and fails when nothing matches; a missing log is 0 too.
-starts() { local count; count="$(grep -c '^start pid=' "$daemon_log" 2>/dev/null)"; echo "${count:-0}"; }
+starts() { grep -c '^start pid=' "$daemon_log" 2>/dev/null || echo 0; }
 daemon_pid() { cat "$root/daemon/daemon.pid" 2>/dev/null || true; }
 alive() { [ -n "$1" ] && [ -d "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
 
@@ -104,12 +103,7 @@ check "stop without a daemon reports none running" grep -q 'stop success=1 runni
 
 if [ "$failures" -ne 0 ]; then
   echo "--- daemon.log" >&2
-  cat "$daemon_log" >&2 2>/dev/null || echo "(no daemon log)" >&2
-  echo "--- last command stderr" >&2
-  cat "$root/err" >&2 2>/dev/null || true
-  # A full shared /tmp looks like a daemon that never started.
-  echo "--- scratch filesystem" >&2
-  df -h "$root" >&2 2>/dev/null || true
+  cat "$daemon_log" >&2 2>/dev/null || true
   echo "FAILURES: $failures" >&2
   exit 1
 fi
