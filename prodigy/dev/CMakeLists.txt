@@ -738,6 +738,8 @@ add_executable(prodigy_switchboard_whitehole_unit ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_executable(prodigy_container_whitehole_source_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_whitehole_source_unit.cpp)
 # Explicit guest-only kernel target; it is not registered in ordinary CTest.
 add_executable(prodigy_switchboard_host_tcx_retention_unit EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_host_tcx_retention_unit.cpp)
+add_executable(prodigy_runtime_bpf_attach_unit EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_attach_unit.cpp)
+add_executable(prodigy_runtime_bpf_map_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_map_layout_unit.cpp)
 add_executable(prodigy_quic_cid_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_quic_cid_unit.cpp)
 add_executable(prodigy_cluster_bootstrap_concurrency_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_bootstrap_concurrency_unit.cpp)
 add_executable(prodigy_brain_reachability_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_reachability_unit.cpp)
@@ -885,6 +887,8 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_switchboard_whitehole_unit
    prodigy_container_whitehole_source_unit
    prodigy_switchboard_host_tcx_retention_unit
+   prodigy_runtime_bpf_attach_unit
+   prodigy_runtime_bpf_map_layout_unit
    prodigy_quic_cid_unit
    prodigy_cluster_bootstrap_concurrency_unit
    prodigy_brain_reachability_unit
@@ -1311,6 +1315,7 @@ add_custom_command(OUTPUT "${TCX_HANDOFF_FIXTURE}"
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c)
 add_custom_target(tcx_handoff_fixture DEPENDS "${TCX_HANDOFF_FIXTURE}")
 add_dependencies(prodigy_switchboard_host_tcx_retention_unit tcx_handoff_fixture)
+add_dependencies(prodigy_runtime_bpf_attach_unit tcx_handoff_fixture)
 
 set(RUNTIME_BPF_LAYOUT_FIXTURES)
 foreach(LAYOUT_VARIANT 0 1 2 3)
@@ -1323,8 +1328,6 @@ foreach(LAYOUT_VARIANT 0 1 2 3)
    list(APPEND RUNTIME_BPF_LAYOUT_FIXTURES "${LAYOUT_FIXTURE}")
 endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
-add_executable(prodigy_runtime_bpf_map_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_map_layout_unit.cpp)
-target_link_libraries(prodigy_runtime_bpf_map_layout_unit PRIVATE libbpf::libbpf)
 add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
 if(PROJECT_ENABLE_TESTS)
    add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})

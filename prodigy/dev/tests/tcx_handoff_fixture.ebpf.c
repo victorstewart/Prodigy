@@ -26,6 +26,12 @@ static __always_inline int count_marker(struct __sk_buff *packet, __u32 incremen
 
 SEC("tcx/ingress") int before(struct __sk_buff *packet) { return count_marker(packet, 1); }
 SEC("tcx/ingress") int after(struct __sk_buff *packet) { return count_marker(packet, 2); }
+SEC("tcx/egress") int egress_before(struct __sk_buff *packet) { return count_marker(packet, 100); }
+SEC("tcx/egress") int egress_after(struct __sk_buff *packet) { return count_marker(packet, 200); }
+SEC("netkit/primary") int primary_before(struct __sk_buff *packet) { (void)count_marker(packet, 1000); return TCX_NEXT; } // NETKIT_NEXT == TCX_NEXT == -1
+SEC("netkit/primary") int primary_after(struct __sk_buff *packet) { (void)count_marker(packet, 2000); return TCX_NEXT; } // NETKIT_NEXT == TCX_NEXT == -1
+SEC("netkit/peer") int peer_before(struct __sk_buff *packet) { (void)count_marker(packet, 10000); return TCX_NEXT; } // NETKIT_NEXT == TCX_NEXT == -1
+SEC("netkit/peer") int peer_after(struct __sk_buff *packet) { (void)count_marker(packet, 20000); return TCX_NEXT; } // NETKIT_NEXT == TCX_NEXT == -1
 
 static __always_inline int count_xdp_marker(struct xdp_md *packet, __u32 increment)
 {
