@@ -54,12 +54,8 @@ ALLOWED = {
 # Mothership learns every application ID from the cluster's reservations and
 # compiles none: it may not look a name up in a compiled name-to-ID table.
 COMPILED_ID_TABLE = re.compile(r'MeshRegistry::(?:applicationIDMappings|serviceMappings)\b')
-# Mentions still allowed, per path, until plans that name services by
-# "MeshRegistry::App::role" strings move to ${service:App/role}. This count
-# may only shrink.
-COMPILED_ID_TABLE_ALLOWED = {
-    "prodigy/mothership/mothership.cpp": 4,  # two lookups in resolveServiceName
-}
+# No exception: plans name every application's service as ${service:App/role}.
+COMPILED_ID_TABLE_ALLOWED = {}
 
 
 def is_mothership_code(relative):
