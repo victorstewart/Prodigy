@@ -4494,7 +4494,7 @@ static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
 
   if (killed)
   {
-    (void)prodigySignalProcessGroup(pid, SIGKILL);
+    (void)::kill(-pid, SIGKILL);
   }
 
   int status = -1;
@@ -4517,7 +4517,7 @@ static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
   if (killed)
   {
     // Reap nothing else, but make sure no grandchild outlives the cap.
-    (void)prodigySignalProcessGroup(pid, SIGKILL);
+    (void)::kill(-pid, SIGKILL);
     output.clear();
     return false;
   }
