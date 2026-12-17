@@ -405,9 +405,13 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
                                        migration), "the TidesDB migration admits a retired retained-recovery schema")
         # A Neuron launch carries no retained storage source.
         validation = (ROOT / "prodigy/ingress.validation.h").read_text()
-        spin = validation[validation.index("case NeuronTopic::spinContainer:"):]
-        spin = spin[:spin.index("return (cursor == terminal);")]
-        self.assertEqual(spin.count("consumeVariable("), 1, "spinContainer admits a trailing retained storage source")
+        case = validation[validation.index("case NeuronTopic::spinContainer:"):]
+        case = case[:case.index("case NeuronTopic::", len("case NeuronTopic::spinContainer:"))]
+        self.assertIn("return decodeSpinContainer(", case, "spinContainer validation left the shared decoder")
+        spin = validation[validation.index("static bool decodeSpinContainer("):]
+        spin = spin[:spin.index("\n}\n")]
+        self.assertEqual(len(re.findall(r'extractVariable\w*\(|consumeVariable\(', spin)), 1,
+                         "spinContainer admits a trailing retained storage source")
 
     def test_materialized_recovery_and_retained_rearm_topics_stay_reserved(self):
         enums = (ROOT / "enums/datacenter.h").read_text()

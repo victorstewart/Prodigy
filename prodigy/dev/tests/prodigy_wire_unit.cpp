@@ -1184,7 +1184,7 @@ static void testContainerLaunchedWire(TestSuite& suite)
                    check(false, uuid, uint64_t(0)) && check(false, uuid, operation, uint8_t(1)),
                "container_launched_wire_rejects_missing_identity_or_trailing_bytes");
 
-  String bootstrap("bootstrap"_ctv); // unaligned end, followed by fixed argument padding
+  const String bootstrap("bootstrap"_ctv); // unaligned end, followed by fixed argument padding
   uint128_t replacement = 0;
   uint64_t decodedOperation = 0;
   String view;
