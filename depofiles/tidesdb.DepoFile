@@ -1,19 +1,21 @@
-# Published qualified TidesDB 10.2.1 recovery foundation.
+# TidesDB 10.3.0 with value-log reclaim protection.
 NAME tidesdb
-VERSION 10.2.1.20261105.213722
+VERSION 10.3.0.20261217.175807
 SYSTEM_LIBS ALLOW
-# Upstream master at the merge of tidesdb/tidesdb#703.
+# Upstream 0a02953 includes the value-log reclaim fence (5cccfc3).
+# The fork adds one build option so root-owned services can open their stores.
 DEPENDS zstd VERSION 1.5.7
 DEPENDS snappy VERSION 1.2.2
 DEPENDS lz4 VERSION 1.10.0
-SOURCE URL https://github.com/tidesdb/tidesdb/archive/3f2ca62fa943c444f206cb5b151f4e2090ba1c2f.tar.gz
-SHA256 b53c39e852901a6724034a692bfd204b56437f310c24da43037d3074a63398ab
+SOURCE URL https://github.com/victorstewart/tidesdb/archive/c958a26b6a979df0695d1efa60f8c040c028c23b.tar.gz
+SHA256 f879a6bf8ae461b9251607e4bd06297f0be49e6ae214fc03d93dd04b3348658b
 BUILD_SYSTEM CMAKE
 CMAKE_ARG "-DCMAKE_PREFIX_PATH=${dep:zstd};${dep:snappy};${dep:lz4}"
 CMAKE_ARG "-DCMAKE_C_FLAGS=-I${dep:zstd}/include -I${dep:snappy}/include -I${dep:lz4}/include"
 CMAKE_DEFINE CMAKE_C_COMPILER=clang
 CMAKE_DEFINE BUILD_SHARED_LIBS=OFF
 CMAKE_DEFINE TIDESDB_BUILD_TESTS=OFF
+CMAKE_DEFINE TIDESDB_ALLOW_ROOT=ON
 CMAKE_DEFINE TIDESDB_WITH_SANITIZER=OFF
 CMAKE_DEFINE TIDESDB_WITH_MIMALLOC=OFF
 CMAKE_DEFINE TIDESDB_WITH_TCMALLOC=OFF

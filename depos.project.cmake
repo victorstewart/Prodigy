@@ -224,21 +224,21 @@ set(
 )
 set(
   PRODIGY_BASICS_RELEASE_VERSION
-  "0.4.14-rc.8"
+  "0.4.14-rc.9"
   CACHE STRING
   "Pinned Basics release version consumed through the published detached DepoFile asset"
   FORCE
 )
 set(
   PRODIGY_BASICS_RELEASE_DEPOFILE_URL
-  "https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.8/basics.DepoFile"
+  "https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.9/basics.DepoFile"
   CACHE STRING
   "Published Basics detached DepoFile asset URL"
   FORCE
 )
 set(
   PRODIGY_BASICS_RELEASE_DEPOFILE_SHA256
-  "661915c6a71bfe9d7ad69d25268610482c1c0d6333bb74f75d48f355dd8b3125"
+  "7021a196c51f0e2703861d7bfae3c73f1fabbee6258e25bf65320e381160afdb"
   CACHE STRING
   "SHA256 for the published Basics detached DepoFile asset"
   FORCE
@@ -252,7 +252,7 @@ set(
 )
 set(
   PRODIGY_BASICS_TIDESDB_DEPENDENCY_VERSION
-  "10.2.1.20261105.213722"
+  "10.3.0.20261217.175807"
   CACHE STRING
   "Pinned TidesDB package version used when deriving the Basics-with-TidesDB release DepoFile variant"
   FORCE
