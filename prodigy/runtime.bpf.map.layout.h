@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 
@@ -386,4 +387,37 @@ inline bool prodigyClassifyRuntimeBPFObjectChange(const std::vector<ProdigyBPFMa
     change.maps.push_back(std::move(map));
   }
   return true;
+}
+
+// The layout of a live map, from the kernel's copy of its BTF. After an exec
+// the predecessor's object file is gone; its maps still describe themselves.
+inline bool prodigyReadKernelBPFMapLayout(int mapFD, ProdigyBPFMapLayout& layout, std::string& failure)
+{
+  layout = {};
+  struct bpf_map_info info = {};
+  __u32 length = sizeof(info);
+  if (mapFD < 0 || bpf_map_get_info_by_fd(mapFD, &info, &length) != 0)
+  {
+    failure = "cannot read a live map's info";
+    return false;
+  }
+  layout.name = info.name;
+  layout.type = info.type;
+  layout.keySize = info.key_size;
+  layout.valueSize = info.value_size;
+  layout.maxEntries = info.max_entries;
+  layout.flags = info.map_flags;
+  struct btf *btf = info.btf_id ? btf__load_from_kernel_by_id(info.btf_id) : nullptr;
+  if (info.btf_id && (!btf || libbpf_get_error(btf)))
+  {
+    failure = "cannot load the BTF of live map " + layout.name;
+    return false;
+  }
+  std::string reason;
+  const ProdigyBPFLayoutDetail::Defaults none;
+  const bool described = ProdigyBPFLayoutDetail::describe(btf, none, info.btf_key_type_id, layout.keySize, layout.key, reason) &&
+                         ProdigyBPFLayoutDetail::describe(btf, none, info.btf_value_type_id, layout.valueSize, layout.value, reason);
+  if (btf) btf__free(btf);
+  if (!described) failure = "live map " + layout.name + ": " + reason;
+  return described;
 }

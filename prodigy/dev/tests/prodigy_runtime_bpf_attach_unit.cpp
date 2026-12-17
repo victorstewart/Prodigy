@@ -20,7 +20,7 @@
 #include <networking/netlink.h>
 #include <prodigy/neuron/neuron.h>
 #include <switchboard/runtime.bpf.attach.h>
-#include <prodigy/runtime.bpf.map.copy.h>
+#include <switchboard/runtime.bpf.successor.h>
 
 #include <atomic>
 #include <thread>
@@ -191,12 +191,81 @@ void testStateCopyUnderLoad(const char *v0, const char *v1)
   ::close(newFD);
 }
 
+// A successor loaded against a live predecessor: the unchanged map is the
+// predecessor's own, the changed one is converted from it, and a layout
+// change to a shared map is refused before anything loads.
+void testSuccessorFromLivePredecessor(const char *v0, const char *v1)
+{
+  BPFProgram predecessor;
+  if (!predecessor.load(String(v0), String("fixture_program")))
+  {
+    expect(false, "successor_test_loads_the_predecessor");
+    return;
+  }
+  int flowsFD = -1, configFD = -1;
+  predecessor.openMap(String("fixture_flows"), [&](int fd) { flowsFD = fd; });
+  predecessor.openMap(String("fixture_config"), [&](int fd) { configFD = fd; });
+  for (uint32_t address = 0; address < 100; ++address)
+  {
+    Key key = {address, 0, 0};
+    FlowV0 value = {address * 3, -int32_t(address), 1, 2, 99};
+    (void)bpf_map_update_elem(flowsFD, &key, &value, BPF_ANY);
+  }
+  uint32_t zero = 0;
+  uint64_t config = 0xfeed;
+  (void)bpf_map_update_elem(configFD, &zero, &config, BPF_ANY);
+
+  static constexpr const char *flowsShared[] = {"fixture_flows"};
+  SwitchboardRuntimeBPFSuccessor refused;
+  std::string failure;
+  expect(!switchboardLoadRuntimeBPFSuccessor(String(v1), String("fixture_program"), predecessor.prog_fd, flowsShared, refused, failure) &&
+             failure.find("shared map fixture_flows") != std::string::npos && refused.programID() == 0,
+         "a_shared_map_layout_change_is_refused_before_loading");
+
+  static constexpr const char *noneShared[] = {"unrelated"};
+  SwitchboardRuntimeBPFSuccessor successor;
+  failure.clear();
+  const bool loaded = switchboardLoadRuntimeBPFSuccessor(String(v1), String("fixture_program"), predecessor.prog_fd, noneShared, successor, failure);
+  if (!loaded) std::printf("  successor failure: %s\n", failure.c_str());
+  expect(loaded && successor.programID() != 0 && successor.converted.size() == 1 && successor.converted[0].name == "fixture_flows",
+         "the_successor_loads_and_converts_only_the_changed_map");
+  if (!loaded) return;
+
+  // A write after the copy, before the swap, is caught up.
+  Key late = {7, 0, 0};
+  FlowV0 lateValue = {123456, -5, 1, 2, 0};
+  (void)bpf_map_update_elem(flowsFD, &late, &lateValue, BPF_ANY);
+  expect(successor.catchUp(failure), "the_successor_catches_up");
+
+  int newFlowsFD = -1, newConfigFD = -1;
+  successor.program->openMap(String("fixture_flows"), [&](int fd) { newFlowsFD = fd; });
+  successor.program->openMap(String("fixture_config"), [&](int fd) { newConfigFD = fd; });
+  auto mapID = [](int fd) {
+    bpf_map_info info = {};
+    __u32 length = sizeof(info);
+    return fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &length) == 0 ? info.id : 0u;
+  };
+  expect(mapID(newConfigFD) != 0 && mapID(newConfigFD) == mapID(configFD), "an_unchanged_map_is_the_predecessors_own");
+  expect(mapID(newFlowsFD) != 0 && mapID(newFlowsFD) != mapID(flowsFD), "a_changed_map_is_new");
+  uint32_t wrong = 0;
+  for (uint32_t address = 0; address < 100; ++address)
+  {
+    Key key = {address, 0, 0};
+    FlowV1 value = {};
+    const uint64_t expected = address == 7 ? 123456 : address * 3;
+    if (bpf_map_lookup_elem(newFlowsFD, &key, &value) != 0 || value.packets != expected || value.weight != 7 || value.fresh != 0 ||
+        value.ring != 1 || value.generation != 2)
+      ++wrong;
+  }
+  expect(wrong == 0, "every_entry_converts_with_late_writes_and_defaults");
+}
+
 } // namespace
 
 int main(void)
 {
   if (std::system("set -e; ip link set lo up; ip link add rb0 type veth peer name rb1; ip link set rb0 up; ip link set rb1 up; "
-                  "ip link add nk0 type netkit; ip link set nk0 up") != 0)
+                  "ip link add nk0 type netkit peer name nk1; ip link set nk0 up; ip link set nk1 up") != 0)
   {
     std::printf("FAIL: private devices\n");
     return 1;
@@ -289,6 +358,8 @@ int main(void)
   const auto fixtures = path.parent_path();
   testStateCopyUnderLoad((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),
                          (fixtures / "runtime_bpf_layout_fixture.v1.ebpf.o").c_str());
+  testSuccessorFromLivePredecessor((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),
+                                   (fixtures / "runtime_bpf_layout_fixture.v1.ebpf.o").c_str());
   std::printf("failures=%u\n", failures);
   return failures == 0 ? 0 : 1;
 }
