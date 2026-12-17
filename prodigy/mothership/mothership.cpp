@@ -1,3 +1,4 @@
+#include <prodigy/child.process.signal.h>
 #include <arpa/inet.h>
 #include <chrono>
 #include <prodigy/container.retirement.h>
@@ -3704,7 +3705,7 @@ static bool mothershipCaptureVirtualDatacenterProviderOutput(
   auto stopChild = [&]() {
     if (!childKilled && (!exited || killProcessGroup))
     {
-      (void)::kill(killProcessGroup ? -pid : pid, SIGKILL);
+      (void)(killProcessGroup ? prodigySignalProcessGroup(pid, SIGKILL) : prodigySignalProcess(pid, SIGKILL));
       childKilled = true;
     }
   };
@@ -4332,7 +4333,7 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
   }
   if (finished == false)
   {
-    (void)::kill(child, SIGKILL);
+    (void)prodigySignalProcess(child, SIGKILL);
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return reject("authenticated local checkpoint capture timed out");
   }
@@ -7961,7 +7962,7 @@ private:
 
     if (tunnelPID > 0)
     {
-      (void)::kill(tunnelPID, SIGKILL);
+      (void)prodigySignalProcess(tunnelPID, SIGKILL);
       (void)::waitpid(tunnelPID, nullptr, 0);
     }
 
