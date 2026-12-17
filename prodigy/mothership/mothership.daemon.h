@@ -1247,7 +1247,11 @@ private:
   // Until an answer arrives the daemon counts as owning resources (it stays
   // up), which is the safe side; an answer later than resourceCheckDeadlineMs
   // is logged once per occurrence so an operator can see why it stays up.
-  bool checkLiveResources(int64_t now)
+  //
+  // An answer is about the state when the check started. A client that
+  // connected after that may have created resources, so such an answer is
+  // discarded and the next idle tick asks again.
+  bool checkLiveResources(int64_t now, int64_t lastActivity)
   {
     if (!resourceCheckRunning)
     {
@@ -1266,6 +1270,11 @@ private:
     {
       resourceThread.join();
       resourceCheckRunning = false;
+      if (lastActivity >= resourceCheckStartedMs)
+      {
+        nextResourceCheckMs = now;
+        return true;
+      }
       nextResourceCheckMs = now + 5'000;
       return resourceCheckAnswer.load();
     }
@@ -1405,7 +1414,7 @@ public:
       if (!stateStillPresent()) return shutdown("state directory removed");
       if (!socketStillOurs()) return shutdown("socket removed");
       if (now - idleSince < idleMs()) continue;
-      if (hooks.ownsLiveResources && now >= nextResourceCheckMs) ownsResources = checkLiveResources(now);
+      if (hooks.ownsLiveResources && now >= nextResourceCheckMs) ownsResources = checkLiveResources(now, idleSince);
       if (!ownsResources) return shutdown("idle");
     }
   }
