@@ -605,10 +605,7 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   // A recovery pass held only for the retirement authority receipts resumes
   // on the final one: a quiet recovered fleet has no later inventory event to
   // wake that owner.
-  const bool recoveryAwaitingReceipts = recoveryAwaitingRetirementAuthorityAck &&
-      recoveryAwaitingRetirementAuthorityAckEpoch == masterAuthorityEpoch;
-  if (recoveryAwaitingReceipts && containerRetirementAuthorityAcknowledged())
-    recoverDeploymentsAfterNeuronState();
+  resumeRecoveryHeldForRetirementReceipts();
   observeAuthorityCommits();
 }
 
