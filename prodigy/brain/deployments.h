@@ -4057,6 +4057,39 @@ public:
     if (!pendingReplacementGroups.empty())
       basics_log("recovered pending replacements deploymentID=%llu slots=%u: waiting for capacity or a seed source\n",
                  (unsigned long long)plan.config.deploymentID(), unsigned(pendingReplacementGroups.size()));
+    reportSeedlessPendingReplacements();
+  }
+
+  // Groups whose missing members wait on a seed source, each told to
+  // Mothership once while it waits. A group that lost every member stays
+  // here until one returns: nothing creates an empty store where data may
+  // have been served.
+  bytell_hash_set<uint32_t> seedlessPendingGroupsReported;
+
+  void reportSeedlessPendingReplacements(void)
+  {
+    bytell_hash_set<uint32_t> waiting;
+    for (uint32_t group : pendingReplacementGroups)
+      if (group < nShardGroups && !statefulSeedSourceAvailable(group) &&
+          (!previous || !previous->statefulSeedSourceAvailable(group))) waiting.insert(group);
+    bytell_hash_set<uint32_t> reported;
+    for (uint32_t group : seedlessPendingGroupsReported)
+      if (waiting.contains(group)) reported.insert(group);
+    seedlessPendingGroupsReported = std::move(reported);
+    if (thisBrain == nullptr) return;
+    for (uint32_t group : waiting)
+    {
+      if (seedlessPendingGroupsReported.contains(group)) continue;
+      seedlessPendingGroupsReported.insert(group);
+      const uint32_t missing = uint32_t(std::count(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), group));
+      const uint32_t present = uint32_t(containersByShardGroup.countEntriesFor(group));
+      String message;
+      message.snprintf<"shard group {itoa} has {itoa} missing members and {itoa} present: they wait for a healthy member of the group to seed them, and none is created empty"_ctv>(
+          group, missing, present);
+      basics_log("placePendingReplacements seedless deploymentID=%llu shardGroup=%u missing=%u present=%u\n",
+                 (unsigned long long)plan.config.deploymentID(), unsigned(group), unsigned(missing), unsigned(present));
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
   }
 
   bool recoveryNeedsSeed() const
@@ -4096,6 +4129,7 @@ public:
       groups.push_back(group);
       return true;
     });
+    reportSeedlessPendingReplacements();
     if (groups.empty()) co_return;
     basics_log("placePendingReplacements deploymentID=%llu slots=%u: ready to seed\n",
                (unsigned long long)plan.config.deploymentID(), unsigned(groups.size()));

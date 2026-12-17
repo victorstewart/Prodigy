@@ -46988,6 +46988,19 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
     suite.expect(deployment.pendingReplacementGroups.size() == 3 && deployment.containers.empty(),
                  "empty_group_machine_arrival_without_a_seed_never_creates_empty_stores");
+    // The wait is visible to the operator, once per group while it lasts.
+    auto seedlessReports = [&] {
+      uint32_t count = 0;
+      for (const String& message : brain.spinApplicationProgressMessages)
+        if (std::string_view(reinterpret_cast<const char *>(message.data()), message.size()).find(
+                "shard group 0 has 3 missing members and 0 present") != std::string_view::npos) ++count;
+      return count;
+    };
+    suite.expect(seedlessReports() == 1, "empty_group_without_a_seed_is_reported_to_mothership");
+    brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
+    brain.placePendingReplacements();
+    suite.expect(seedlessReports() == 1 && deployment.pendingReplacementGroups.size() == 3,
+                 "empty_group_without_a_seed_is_reported_once");
     brain.servedDeploymentHistoryKnown = true;
     brain.servedDeploymentIDs.insert(deployment.plan.config.deploymentID());
     deployment.recoverAfterReboot();
