@@ -33377,6 +33377,22 @@ public:
     observingAuthorityCommits = false;
     auto abandoned = std::move(authorityCommitWaiters);
     authorityCommitWaiters.clear();
+    // A live Neuron control stream keeps the projection capability it proved
+    // at registration for its I/O generation, but a promotion preserves the
+    // stream and never makes it register again. Rebind it to this epoch and
+    // drop the earlier epoch's nonce and acknowledgement. Otherwise the peer
+    // projection is never sent to it and its Brain never becomes durable.
+    for (Machine *machine : machines)
+    {
+      if (machine == nullptr) continue;
+      NeuronView& neuron = machine->neuron;
+      if (!neuron.transportPeerProjectionCapable ||
+          neuron.transportPeerProjectionIOGeneration != neuron.ioGeneration) continue;
+      neuron.transportPeerProjectionAuthorityEpoch = masterAuthorityEpoch;
+      neuron.transportPeerProjectionNonce = 0;
+      neuron.transportPeerProjectionFingerprint.clear();
+      neuron.transportPeerProjectionAcknowledgedFingerprint.clear();
+    }
     pendingPeerMasterElectionPersistence = {};
     pendingLateLaunchHealthGraceProgress.clear();
     // Detached fragment candidates belong to the exact authority epoch that

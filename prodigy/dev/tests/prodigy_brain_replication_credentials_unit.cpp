@@ -52583,6 +52583,22 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(machine.neuron.transportPeerProjectionNonce == 0x9a3207 &&
                      machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
                  "transport_credential_projection_ack_rejects_missing_capability");
+
+    // Promotion (or a forfeit and re-promotion) advances the master epoch but
+    // preserves a live Neuron control stream, which never registers again.
+    // That stream must stay eligible for the peer projection once the new
+    // epoch's authority qualifies; before the rebind the authorization gate
+    // skipped it forever and its Brain never became projection-durable.
+    armProjectionAck(0x9a3208, revision, "acknowledged-under-earlier-epoch"_ctv);
+    machine.neuron.transportPeerProjectionAcknowledgedFingerprint.assign("acknowledged-under-earlier-epoch"_ctv);
+    projectionBrain.advanceMasterAuthorityEpoch();
+    suite.expect(projectionBrain.transportPeerProjectionNeuronAuthorized(&machine.neuron) &&
+                     machine.neuron.transportPeerProjectionNonce == 0 &&
+                     machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
+                 "transport_peer_projection_promotion_rebinds_preserved_neuron_stream");
+    projectionBrain.acknowledgeTransportCredentialPeerProjection(&machine.neuron, 0x9a3208, revision, true);
+    suite.expect(machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
+                 "transport_peer_projection_promotion_rejects_earlier_epoch_ack");
   }
 
   Vector<uint128_t> voters = {selfUUID, peerAUUID, peerBUUID};
