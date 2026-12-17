@@ -1025,8 +1025,6 @@ valid_workspace() { [[ "$1" == "$workspace" ]]; }
 provider_process() { [[ "$1" == 44 && "$2" == "$workspace" ]]; }
 runtime_identity_for_workspace() { printf '44\n'; }
 validate_machine_indices() { [[ "$1" == 1 && "$2" == 1 ]]; }
-# The fake machine 1 is runtime pid 777; the issuer must prove it before the kill.
-provider_machine_process() { [[ "$1" == 777 && "$2" == 1 ]]; }
 command() { return 0; }
 kill() {
   if [[ "$1" == -0 && "$2" == 888 && "$#" == 2 ]]; then return 0; fi
