@@ -1587,9 +1587,40 @@ public:
     return UpdateSelfPersistenceAdmission::rejected;
   }
 
+  // A completion is a durable receipt. A writer that is merely busy is not a
+  // failure: the write waits for capacity through the shared bounded owner
+  // and completes false only if it is refused, fails, is unconfirmed, or the
+  // writer stalls. Owners that run their own retry use
+  // persistLocalRuntimeStateWithResultAsync and see backpressured directly.
   void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
   {
-    persistLocalRuntimeStateWithResultAsync(requireConfirmedSnapshot(std::move(completion)));
+    if (!completion)
+    {
+      persistLocalRuntimeStateWithResultAsync({});
+      return;
+    }
+    persistLocalRuntimeStateWaitingForCapacity(0, std::move(completion));
+  }
+
+  void persistLocalRuntimeStateWaitingForCapacity(int64_t firstRefusalMs, PersistenceCompletion completion)
+  {
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, firstRefusalMs,
+                                            completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+      if (result == RuntimePersistenceResult::backpressured && !lifetime.expired())
+      {
+        auto shared = std::make_shared<PersistenceCompletion>(std::move(completion));
+        const int64_t first = firstRefusalMs ? firstRefusalMs : Time::msSinceBoot();
+        if (waitForPersistenceCapacity(first,
+                [this, first, shared] { persistLocalRuntimeStateWaitingForCapacity(first, std::move(*shared)); },
+                [this, shared](int64_t waitedMs) {
+                  reportStalledPersistence("runtime snapshot", masterAuthorityRuntimeState.generation, waitedMs);
+                  (*shared)(false);
+                })) return;
+        completion = std::move(*shared);
+      }
+      completion(result == RuntimePersistenceResult::durable);
+    });
   }
 
   void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
@@ -1621,8 +1652,10 @@ public:
       std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected by writer\n");
     if (completion)
     {
-      // Callers that own a retry (for example a pending ACME lineage import)
-      // need to distinguish transient writer backpressure from rejection.
+      // Callers that own a retry (the authority commit owner, the bool
+      // receipt path and bundle exec, all through waitForPersistenceCapacity,
+      // or a pending ACME lineage import) need to distinguish transient
+      // writer backpressure from rejection.
       completion(result == UpdateSelfPersistenceAdmission::backpressured
                      ? RuntimePersistenceResult::backpressured : RuntimePersistenceResult::failed);
       return;
@@ -1663,29 +1696,31 @@ public:
   // The final exec persistence is two ordered writes. The writer refuses one
   // synchronously while another local mutation or a full job queue holds its
   // capacity; nothing reached storage, so retry the same write once capacity
-  // returns (bounded, as for the bundle-exec recovery checkpoint). An admitted
-  // write that fails, or any other refusal, stays terminal.
-  bool deferBundleExecPersistence(uint32_t deferral, std::function<void()> retry)
+  // returns, through the shared bounded capacity wait. An admitted write that
+  // fails, any other refusal, or a stalled writer stays terminal.
+  bool deferBundleExecPersistence(int64_t firstRefusalMs, std::shared_ptr<ExecPersistenceState> state,
+                                  std::function<void(bool, String)> finish, std::function<void()> retry)
   {
-    if (deferral > maximumUpdateSelfPersistenceBackpressureDeferrals) return false;
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    return deferPersistenceBackpressureContinuation([lifetime, retry = std::move(retry)] {
-      if (!lifetime.expired()) retry();
+    return waitForPersistenceCapacity(firstRefusalMs, std::move(retry), [state, finish](int64_t waitedMs) mutable {
+      reportStalledPersistence("bundle exec persistence", 0, waitedMs);
+      state->failure.assign("final persistence stalled waiting for snapshot writer capacity"_ctv);
+      finish(false, state->failure);
     });
   }
 
   void persistBundleExecRuntimeSnapshot(std::shared_ptr<ExecPersistenceState> state,
-                                        std::function<void(bool, String)> finish, uint32_t deferrals)
+                                        std::function<void(bool, String)> finish, int64_t firstRefusalMs)
   {
-    persistLocalRuntimeStateWithResultAsync([this, state, finish, next = deferrals + 1](RuntimePersistenceResult result) mutable {
+    persistLocalRuntimeStateWithResultAsync([this, state, finish, firstRefusalMs](RuntimePersistenceResult result) mutable {
       if (result == RuntimePersistenceResult::durable)
       {
         persistBundleExecLocalState(state, finish, 0);
         return;
       }
+      const int64_t first = firstRefusalMs ? firstRefusalMs : Time::msSinceBoot();
       if (result == RuntimePersistenceResult::backpressured &&
-          deferBundleExecPersistence(next, [this, state, finish, next] {
-            persistBundleExecRuntimeSnapshot(state, finish, next);
+          deferBundleExecPersistence(first, state, finish, [this, state, finish, first] {
+            persistBundleExecRuntimeSnapshot(state, finish, first);
           })) return;
       if (result == RuntimePersistenceResult::indeterminate)
         state->failure.assign("final runtime snapshot committed but boot state unconfirmed"_ctv);
@@ -1696,7 +1731,7 @@ public:
   }
 
   void persistBundleExecLocalState(std::shared_ptr<ExecPersistenceState> state,
-                                   std::function<void(bool, String)> finish, uint32_t deferrals)
+                                   std::function<void(bool, String)> finish, int64_t firstRefusalMs)
   {
     const ProdigyArtifactIO::Admission admission = persistentWriter
         ? persistentWriter->submitLocalBrainMutationWithAdmission(persistentLocalBrainState,
@@ -1710,9 +1745,10 @@ public:
     if (admission == ProdigyArtifactIO::Admission::admitted) return;
     if ((admission == ProdigyArtifactIO::Admission::jobCapacity ||
          admission == ProdigyArtifactIO::Admission::byteCapacity) &&
-        deferBundleExecPersistence(deferrals + 1, [this, state, finish, next = deferrals + 1] {
-          persistBundleExecLocalState(state, finish, next);
-        })) return;
+        deferBundleExecPersistence(firstRefusalMs ? firstRefusalMs : Time::msSinceBoot(), state, finish,
+            [this, state, finish, first = firstRefusalMs ? firstRefusalMs : Time::msSinceBoot()] {
+              persistBundleExecLocalState(state, finish, first);
+            })) return;
     state->failure.assign("final local state persistence admission rejected"_ctv);
     finish(false, state->failure);
   }

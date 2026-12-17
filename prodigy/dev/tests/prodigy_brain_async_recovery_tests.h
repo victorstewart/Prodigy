@@ -1038,14 +1038,24 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
     acknowledgement.transitionDigest.assign(authorityDigest);
     brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
   };
+  // The superseded ticket is an admitted write of an older generation that
+  // covers one request; settling it is the writer's durable receipt.
+  auto admitSupersededTicket = [&](uint64_t writeEpoch) {
+    Brain::MasterAuthorityCommitRequest request = {};
+    request.epoch = writeEpoch;
+    request.generation = brain.masterAuthorityRuntimeState.generation - 1;
+    brain.masterAuthorityCommitCovers.push_back(std::move(request));
+    brain.masterAuthorityCommitInFlight = true;
+    ++brain.masterAuthorityPersistencePending;
+  };
   auto drainSupersededTicket = [&](uint64_t writeEpoch) {
-    brain.settleMasterAuthorityCommit(writeEpoch, brain.masterAuthorityRuntimeState.generation - 1, false,
-                                      BrainBase::RuntimePersistenceResult::durable, {});
+    brain.settleMasterAuthorityCommit(writeEpoch, brain.masterAuthorityRuntimeState.generation - 1,
+                                      BrainBase::RuntimePersistenceResult::durable);
   };
   if (ticket != RetirementReceiptTicket::none)
   {
     const uint64_t writeEpoch = brain.masterAuthorityEpoch;
-    ++brain.masterAuthorityPersistencePending;
+    admitSupersededTicket(writeEpoch);
     acknowledge(peers[0]);
     if (ticket == RetirementReceiptTicket::drainsBeforeFinalReceipt)
     {

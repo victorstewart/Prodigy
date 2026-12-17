@@ -21285,7 +21285,9 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   brain.holdRuntimePersistence = true;
   brain.mothershipHandler(&mothership, message);
   brain.commitMasterAuthorityStateChangeAsync({});
-  suite.expect(brain.pendingRuntimePersistence.size() == 2 && mothership.wBuffer.empty(),
+  // The newer revision queues behind the registration's write.
+  suite.expect(brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1 &&
+                   mothership.wBuffer.empty(),
                "routable_prefix_overlap_registration_and_newer_revision_in_flight");
 
   brain.finishRuntimePersistence(true);
@@ -21366,7 +21368,9 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   String newerBuffer = {};
   registerPrefix(ownBuffer, "overlap-own"_ctv, "198.18.0.4");
   registerPrefix(newerBuffer, "overlap-newer"_ctv, "198.18.0.5");
-  suite.expect(brain.pendingRuntimePersistence.size() == 2, "routable_prefix_overlap_two_registrations_in_flight");
+  // The newer registration's revision queues behind the first write.
+  suite.expect(brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1,
+               "routable_prefix_overlap_two_registrations_in_flight");
   brain.finishRuntimePersistence(false);
   suite.expect(mothership.wBuffer.empty(), "routable_prefix_overlap_failed_own_write_waits_for_newer_write");
   brain.finishRuntimePersistence(true);
@@ -22289,9 +22293,13 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
                    failures.size() == 4 && failures[2].find("writer stalled") != std::string::npos &&
                    failures[3].find("indeterminate") != std::string::npos,
                "majority_authority_stall_steps_down_and_fails_bounded_waits");
-  brain.finishRuntimePersistence(true);
-  suite.expect(!brain.localBrainEligibleForMasterElection() && brain.masterAuthorityPersistencePending == 1,
-               "majority_authority_first_late_receipt_cannot_unfence_a_busy_writer");
+  // Coalescing admits one authority write at a time: the stalled write is the
+  // writer's only outstanding receipt, and the newer request still queued
+  // behind it can never be written in this epoch. Until that write drains,
+  // re-election stays barred.
+  suite.expect(!brain.localBrainEligibleForMasterElection() && brain.masterAuthorityPersistencePending == 2 &&
+                   brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1,
+               "majority_authority_stalled_write_keeps_the_writer_fenced_until_it_drains");
   brain.finishRuntimePersistence(true);
   suite.expect(brain.localBrainEligibleForMasterElection() && !brain.weAreMaster &&
                    !brain.masterAuthorityPersistencePending && !brain.committedAuthorityGeneration &&
@@ -23363,15 +23371,18 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
   const uint64_t firstGeneration = noted.masterAuthorityRuntimeState.generation;
   noted.noteMasterAuthorityRuntimeStateChanged();
   const uint64_t newestGeneration = noted.masterAuthorityRuntimeState.generation;
+  // Authority commits coalesce: the second change waits behind the one
+  // write in flight and is carried by the next write.
   suite.require(firstGeneration == 42 && newestGeneration == 43 &&
                     noted.masterAuthorityPersistencePending == 2 &&
-                    noted.pendingRuntimePersistence.size() == 2 &&
+                    noted.pendingRuntimePersistence.size() == 1 &&
+                    noted.masterAuthorityCommitQueue.size() == 1 &&
                     authorityFrames(peer) == 0,
                 "authority_persistence_note_changes_stay_unpublished_until_receipts");
 
   noted.retryMasterAuthorityRuntimeStatePersistence();
-  suite.expect(noted.persistCalls == 2 && noted.masterAuthorityPersistencePending == 2 &&
-                   noted.pendingRuntimePersistence.size() == 2,
+  suite.expect(noted.persistCalls == 1 && noted.masterAuthorityPersistencePending == 2 &&
+                   noted.pendingRuntimePersistence.size() == 1,
                "authority_persistence_pending_notes_coalesce_retry");
   noted.finishRuntimePersistence(false);
   noted.retryMasterAuthorityRuntimeStatePersistence();
@@ -23432,10 +23443,12 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
       tlsPlan, tlsPlan.wormholes[0], 1'700'300'000'000, true, &tlsFailure);
   const uint64_t stagedGeneration = stagedSnapshot ? stagedSnapshot->generation : 0;
   suite.require(stagedSnapshot != nullptr && tlsFailure.empty() &&
-                    tlsRetry.pendingRuntimePersistence.size() == 2 && tlsMachine.neuron.wBuffer.empty(),
+                    tlsRetry.pendingRuntimePersistence.size() == 1 &&
+                    tlsRetry.masterAuthorityCommitQueue.size() == 1 && tlsMachine.neuron.wBuffer.empty(),
                 "authority_persistence_tls_rollout_holds_live_publication_for_receipt");
   // Snapshot creation first persists the changed authority state; the rollout
-  // then adds its own durable-publication completion. Reject both receipts.
+  // then adds its own durable-publication completion, which waits behind
+  // that write and is carried by the next one. Reject both writes.
   tlsRetry.finishRuntimePersistence(false);
   tlsRetry.finishRuntimePersistence(false);
   suite.expect(tlsRetry.masterAuthorityRuntimeStateDurable == false && tlsMachine.neuron.wBuffer.empty(),
