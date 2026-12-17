@@ -90,7 +90,14 @@ case "$(uname -s)" in
       # Apple `container exec` cannot forward signals to its guest process, so the guest command
       # records its process group here and an interrupt is delivered inside the guest instead.
       guest_process_group_file=/run/prodigy-dev-test-cluster.pgid
-      guest_command_prefix=(bash -c 'printf "%s\n" "$$" > "$0" && exec "$@"' "${guest_process_group_file}")
+      # It also opens the guest init's /proc/1 directory as descriptor 9 while
+      # it still sees the guest's own procfs. A battery that later runs inside
+      # a private PID namespace proves the Apple Container through that
+      # descriptor (exe, ns/pid, environ and status as the kernel reports
+      # them); PRODIGY_DEV_APPLE_CONTAINER_INIT_FD names it and claims nothing
+      # by itself.
+      guest_command_prefix=(bash -c 'printf "%s\n" "$$" > "$0" && exec 9</proc/1 &&
+         PRODIGY_DEV_APPLE_CONTAINER_INIT_FD=9 exec "$@"' "${guest_process_group_file}")
       guest_interrupt_grace_seconds="${PRODIGY_DEV_APPLE_INTERRUPT_GRACE_SECONDS:-180}"
       [[ "${guest_interrupt_grace_seconds}" =~ ^[1-9][0-9]*$ ]] ||
          fail "PRODIGY_DEV_APPLE_INTERRUPT_GRACE_SECONDS must be a positive integer"
