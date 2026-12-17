@@ -7,9 +7,9 @@ import { randomBytes } from "node:crypto"
 import process from "node:process"
 import { aegis128l } from "aegis-ts/aegis128l.js"
 
-export const SDK_VERSION = "1.0.0"
-export const WIRE_SERIES = "WIRE_V2"
-export const WIRE_PROTOCOL_VERSION = 5
+export const SDK_VERSION = "2.0.0"
+export const WIRE_SERIES = "WIRE_V3"
+export const WIRE_PROTOCOL_VERSION = 6
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -18,7 +18,7 @@ export const AEGIS_NONCE_BYTES = 16
 export const AEGIS_PAIRING_HASH_SEED = 0x4d595df4d0f33173n
 export const AEGIS_TAG_BYTES = 16
 
-const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR03", "ascii")
+const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR04", "ascii")
 const CREDENTIAL_BUNDLE_MAGIC = Buffer.from("PRDBUN01", "ascii")
 const CREDENTIAL_DELTA_MAGIC = Buffer.from("PRDDEL01", "ascii")
 const FRAME_HEADER_SIZE = 8
@@ -42,7 +42,7 @@ const WIRE_API_CREDENTIAL_MIN_BYTES = 48 // 3 strings, u64, 3 i64, map
 const WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73 // u64, u8, 16, 32, 2 i64
 const WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16 // u64, string, array
 const WIRE_OWN_SERVICE_MIN_BYTES = 7 // u8, u32, u16
-const WIRE_STARTUP_PAIRING_MIN_BYTES = 54 // pairing tail with a 1-byte name
+const WIRE_STARTUP_PAIRING_MIN_BYTES = 46 // pairing tail with a 1-byte name
 const WIRE_FLAG_MIN_BYTES = 8 // u64
 
 export class ProtocolError extends Error
@@ -182,9 +182,6 @@ export interface Pairing
    secret: U128
    // The peer container's address.
    address: U128
-   // Transitional and opaque: Prodigy removes it in a later wire version.
-   // Applications must not read it; AegisSession uses it for the pairing hash.
-   pairingToken: bigint
    peerApplicationName: string
 }
 
@@ -397,33 +394,28 @@ export interface AegisFrameHeader
 export class AegisSession
 {
    readonly secret: U128
-   readonly pairingToken: bigint
    readonly role: AegisRole
 
-   constructor(secret: U128, pairingToken: bigint, role: AegisRole = AegisRole.None)
+   constructor(secret: U128, role: AegisRole = AegisRole.None)
    {
       this.secret = secret
-      this.pairingToken = pairingToken
       this.role = role
    }
 
    static fromAdvertisement(pairing: AdvertisementPairing): AegisSession
    {
-      return new AegisSession(pairing.secret, pairing.pairingToken, AegisRole.Advertiser)
+      return new AegisSession(pairing.secret, AegisRole.Advertiser)
    }
 
    static fromSubscription(pairing: SubscriptionPairing): AegisSession
    {
-      return new AegisSession(pairing.secret, pairing.pairingToken, AegisRole.Subscriber)
+      return new AegisSession(pairing.secret, AegisRole.Subscriber)
    }
 
-   // gxhash64(secret[16] || pairingToken[8], AEGIS_PAIRING_HASH_SEED)
+   // gxhash64(secret[16], AEGIS_PAIRING_HASH_SEED)
    pairingHash(): bigint
    {
-      const input = Buffer.allocUnsafe(24)
-      input.set(this.secret.bytes, 0)
-      input.writeBigUInt64LE(this.pairingToken, 16)
-      return gxhash24(input)
+      return gxhash16(this.secret.bytes)
    }
 
    buildTFOData(aux: Uint8Array = Buffer.alloc(0)): Buffer
@@ -943,7 +935,7 @@ export function decodeCredentialDelta(data: Uint8Array): CredentialDelta
 
 // The pairing body from `role` onward, as the startup parameters carry it:
 // role u8, reserved u8 (0), serviceShardGroup u32, peerShardGroup u32, port u16,
-// secret u128, address u128, pairingToken u64, nameLength u8, name.
+// secret u128, address u128, nameLength u8, name.
 function decodePairingTail(reader: Reader, activate: boolean): Pairing
 {
    const role = reader.u8()
@@ -953,7 +945,6 @@ function decodePairingTail(reader: Reader, activate: boolean): Pairing
    const port = reader.u16()
    const secret = reader.u128()
    const address = reader.u128()
-   const pairingToken = reader.u64()
    const name = reader.raw(reader.u8())
    if (reserved !== 0)
    {
@@ -976,7 +967,6 @@ function decodePairingTail(reader: Reader, activate: boolean): Pairing
       port,
       secret,
       address,
-      pairingToken,
       peerApplicationName: name.toString("latin1")
    }
 }
@@ -1601,10 +1591,10 @@ export function decodeMetricPairs(payload: Uint8Array): MetricPair[]
    return metrics
 }
 
-export const PAIRING_FRAME_VERSION = 1
-export const PAIRING_FRAME_FIXED_BYTES = 55
+export const PAIRING_FRAME_VERSION = 2
+export const PAIRING_FRAME_FIXED_BYTES = 47
 
-// Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid peer
+// Strict: version 2, activate 0 or 1, a role of 1-5, reserved 0, a valid peer
 // name of 1-96 bytes, and no byte beyond the name.
 export function decodePairingPayload(payload: Uint8Array): Pairing
 {
@@ -1652,7 +1642,6 @@ export function encodePairingPayload(pairing: Pairing): Buffer
    writer.u16(pairing.port)
    writer.raw(pairing.secret.bytes)
    writer.raw(pairing.address.bytes)
-   writer.u64(BigInt.asUintN(64, pairing.pairingToken))
    writer.u8(name.length)
    writer.raw(name)
    return writer.finish()
@@ -2666,23 +2655,16 @@ const AES_SBOX = Uint8Array.of(
    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 )
 
-function gxhash24(input: Buffer): bigint
+function gxhash16(input: Uint8Array): bigint
 {
-   const partial = new Uint8Array(16)
-   partial.set(input.subarray(0, 8))
-   for (let index = 0; index < partial.length; index += 1)
-   {
-      partial[index] = (partial[index] + 8) & 0xff
-   }
-
-   const v0 = Uint8Array.from(input.subarray(8, 24))
+   // gxhash adds the input length to each byte for a single vector.
+   const partial = Uint8Array.from(input, (byte) => byte + 16)
    const key0 = loadAegisPairingHashKey(0)
    const key4 = loadAegisPairingHashKey(4)
    const key8 = loadAegisPairingHashKey(8)
    const seedVector = packRepeatedI64(AEGIS_PAIRING_HASH_SEED)
 
-   let hash = aesEncryptLast(partial, aesEncrypt(aesEncrypt(v0, key0), key4))
-   hash = aesEncrypt(hash, seedVector)
+   let hash = aesEncrypt(partial, seedVector)
    hash = aesEncrypt(hash, key0)
    hash = aesEncrypt(hash, key4)
    hash = aesEncryptLast(hash, key8)

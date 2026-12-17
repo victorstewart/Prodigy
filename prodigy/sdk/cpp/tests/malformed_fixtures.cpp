@@ -39,7 +39,7 @@ bool compactStartupHeaders()
   if (bytes.size() < 8 || decodeContainerParameters(bytes, parameters) != Result::ok ||
       parameters.backgroundChildCgroup != 8)
     return false;
-  for (const char *magic : {"PRDPAR01", "PRDPAR02", "PRDPBF01", "PRDPBF02", "PRDPBF03"})
+  for (const char *magic : {"PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF01", "PRDPBF02", "PRDPBF03", "PRDPBF04"})
   {
     std::memcpy(bytes.data(), magic, 8);
     if (decodeContainerParameters(bytes, parameters) != Result::protocol) return false;

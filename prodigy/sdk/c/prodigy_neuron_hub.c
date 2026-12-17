@@ -48,7 +48,7 @@ typedef struct prodigy_reader {
   const uint8_t *terminal;
 } prodigy_reader;
 
-static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
+static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '4'};
 static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 
 /* Smallest wire encoding of one element of each decoded collection. */
@@ -60,8 +60,8 @@ static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', '
 #define PRODIGY_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES 73u /* u64, u8, 16, 32, 2 i64 */
 #define PRODIGY_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES 16u  /* u64, string, array */
 #define PRODIGY_WIRE_OWN_SERVICE_MIN_BYTES 7u              /* u8, u32, u16 */
-#define PRODIGY_WIRE_PAIRING_TAIL_FIXED_BYTES 53u           /* pairing body from role */
-#define PRODIGY_WIRE_PAIRING_TAIL_MIN_BYTES 54u             /* fixed tail, 1-byte name */
+#define PRODIGY_WIRE_PAIRING_TAIL_FIXED_BYTES 45u           /* pairing body from role */
+#define PRODIGY_WIRE_PAIRING_TAIL_MIN_BYTES 46u             /* fixed tail, 1-byte name */
 #define PRODIGY_WIRE_FLAG_MIN_BYTES 8u                      /* u64 */
 
 extern uint64_t gxhash64(const void *buf, size_t len, int64_t seed);
@@ -189,7 +189,6 @@ prodigy_aegis_session prodigy_aegis_session_from_advertisement(
   }
 
   session.secret = pairing->secret;
-  session.pairing_token = pairing->pairing_token;
   session.side = PRODIGY_PAIRING_SIDE_ADVERTISER;
   return session;
 }
@@ -206,23 +205,18 @@ prodigy_aegis_session prodigy_aegis_session_from_subscription(
   }
 
   session.secret = pairing->secret;
-  session.pairing_token = pairing->pairing_token;
   session.side = PRODIGY_PAIRING_SIDE_SUBSCRIBER;
   return session;
 }
 
 uint64_t prodigy_aegis_pairing_hash(const prodigy_aegis_session *session)
 {
-  uint8_t input[24];
-
   if (session == NULL)
   {
     return 0;
   }
 
-  memcpy(input, session->secret.bytes, sizeof(session->secret.bytes));
-  prodigy_write_u64_le(input + sizeof(session->secret.bytes), session->pairing_token);
-  return gxhash64(input, sizeof(input), PRODIGY_AEGIS_PAIRING_HASH_SEED);
+  return gxhash64(session->secret.bytes, sizeof(session->secret.bytes), PRODIGY_AEGIS_PAIRING_HASH_SEED);
 }
 
 prodigy_result prodigy_aegis_build_tfo_data(
@@ -970,8 +964,7 @@ static prodigy_result prodigy_read_pairing_tail(prodigy_reader *reader, prodigy_
       prodigy_read_u32(reader, &pairing->peer_shard_group) != PRODIGY_RESULT_OK ||
       prodigy_read_u16(reader, &pairing->port) != PRODIGY_RESULT_OK ||
       prodigy_read_u128(reader, &pairing->secret) != PRODIGY_RESULT_OK ||
-      prodigy_read_u128(reader, &pairing->address) != PRODIGY_RESULT_OK ||
-      prodigy_read_u64(reader, &pairing->pairing_token) != PRODIGY_RESULT_OK)
+      prodigy_read_u128(reader, &pairing->address) != PRODIGY_RESULT_OK)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }

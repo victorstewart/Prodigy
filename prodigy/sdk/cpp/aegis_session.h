@@ -45,15 +45,12 @@ public:
   constexpr static std::size_t tagBytes = 16;
 
   U128 secret {};
-  // The pairing's transitional token; the hash below still covers it.
-  std::uint64_t pairingToken = 0;
   PairingSide side = PairingSide::none;
 
   static AegisSession fromPairing(const Pairing& pairing, PairingSide side)
   {
     AegisSession session;
     session.secret = pairing.secret;
-    session.pairingToken = pairing.pairingToken;
     session.side = side;
     return session;
   }
@@ -74,13 +71,9 @@ public:
     return roundUpToAlignment(headerBytes + encryptedDataBytes);
   }
 
-  // gxhash64(secret[16] || pairingToken[8], pairingHashSeed).
   std::uint64_t pairingHash(void) const
   {
-    std::array<std::uint8_t, 24> input {};
-    std::memcpy(input.data(), secret.data(), secret.size());
-    writeU64LE(input.data() + secret.size(), pairingToken);
-    return gxhash64(input.data(), input.size(), pairingHashSeed);
+    return gxhash64(secret.data(), secret.size(), pairingHashSeed);
   }
 
   Bytes buildTFOData(std::span<const std::uint8_t> aux = {}) const

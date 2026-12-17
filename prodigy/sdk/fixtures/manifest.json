@@ -1,9 +1,9 @@
 {
    "manifestVersion": 2,
-   "wireSeries": "WIRE_V2",
-   "wireProtocolVersion": 5,
-   "fixtureCorpusVersion": 7,
-   "containerParametersMagic": "PRDPAR03",
+   "wireSeries": "WIRE_V3",
+   "wireProtocolVersion": 6,
+   "fixtureCorpusVersion": 8,
+   "containerParametersMagic": "PRDPAR04",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
    "policy": {
@@ -18,8 +18,8 @@
          "file": "frame.advertisement_pairing.activate.bin",
          "kind": "frame",
          "name": "frame.advertisement_pairing.activate",
-         "sha256": "cb597328462e4e8f1e787a5eace2aefb736465bf0ae72798b20e715ae54f6eea",
-         "size": 80,
+         "sha256": "3f659f92b53e82a3bcfa9b135081cbc67001af2a2cfb18ef52e024750435b494",
+         "size": 64,
          "topic": "advertisementPairing"
       },
       {
@@ -171,8 +171,8 @@
          "file": "frame.subscription_pairing.activate.bin",
          "kind": "frame",
          "name": "frame.subscription_pairing.activate",
-         "sha256": "b548ef30429f5b9140588c265ead7ca14535d7bf2d291e714b042d2fb43f59e5",
-         "size": 80,
+         "sha256": "d26969550deb7957b2c38535eb3cbaf6d8574319d0e2ecc2b08456123b9ec122",
+         "size": 64,
          "topic": "subscriptionPairing"
       },
       {
@@ -180,8 +180,8 @@
          "file": "payload.advertisement_pairing.activate.bin",
          "kind": "payload",
          "name": "payload.advertisement_pairing.activate",
-         "sha256": "ec4c608f26a90d0a1e1c871d5f2fde2f1049df42c63f8b6461a52b4c99f09093",
-         "size": 62,
+         "sha256": "1b7293ffe0074400b575f6546844d8462f279b4771272c3130459afe48bd1883",
+         "size": 54,
          "topic": "advertisementPairing"
       },
       {
@@ -324,8 +324,8 @@
          "file": "payload.subscription_pairing.activate.bin",
          "kind": "payload",
          "name": "payload.subscription_pairing.activate",
-         "sha256": "faf73bdc832e6bf8f146a0613525b9b5676f2c7287cacd8f74ca4e58353a1215",
-         "size": 64,
+         "sha256": "ba4d4d8fbbd25e093b0236787e8cd2d903f17fa57d41889c7e6e2bcd6a436155",
+         "size": 56,
          "topic": "subscriptionPairing"
       },
       {
@@ -333,8 +333,8 @@
          "file": "startup.container_parameters.full.bin",
          "kind": "startup",
          "name": "startup.container_parameters.full",
-         "sha256": "9fd7ef1c03a27b35053229807adb2e84d0bddd2fe84b4f2cc71d0d78c6da673f",
-         "size": 852
+         "sha256": "8de15b9afabba6ecf49d228a285a2395550cb44d345fb21036d2d9b58572614e",
+         "size": 836
       },
       {
          "description": "Standalone CredentialBundle fixture",
@@ -359,88 +359,88 @@
          "file": "malformed/pairing.activate_2.bin",
          "name": "pairing.activate_2",
          "reason": "activate is 2, not 0 or 1",
-         "sha256": "8a1369e983527409e6c147e8f3552db7c35d76a796c8cdead672653aefa662b1",
-         "size": 64
+         "sha256": "1eac40ae6b711f8c8b6bb447577631c01235e5233cea5549fb1f78403860686c",
+         "size": 56
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.name_byte_invalid.bin",
          "name": "pairing.name_byte_invalid",
          "reason": "peer name byte '@' is outside [A-Za-z0-9_.-]",
-         "sha256": "f9652dd9b9454eeacf4f4fcf34637e432a29141014f11018a5404e9cffc99f2c",
-         "size": 64
+         "sha256": "14f350bf82f20026b9b42c8130b30473ba65c15630968c997d3758228a568ce2",
+         "size": 56
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.name_digit_first.bin",
          "name": "pairing.name_digit_first",
          "reason": "peer name 9lives starts with a digit",
-         "sha256": "78c0279b1b2b3489e51e1616b0ccf0f91a1ee8bfc3a58b822740c15142647d8c",
-         "size": 61
+         "sha256": "10079b11380fe6a997294f20ecc8fc6aa5d0ebfe34cdd3286c4aa726dc870460",
+         "size": 53
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.name_length_0.bin",
          "name": "pairing.name_length_0",
-         "reason": "peer name is empty (55 bytes)",
-         "sha256": "c0e9e399226a3e370d4d64852ba12f488bbedc4a1515309592c1d5bc61871358",
-         "size": 55
+         "reason": "peer name is empty (47 bytes)",
+         "sha256": "ba0bf34a4187e84653059eff53e0737655b28d6fc7fbce1d4a22f915deaaa789",
+         "size": 47
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.name_length_97.bin",
          "name": "pairing.name_length_97",
          "reason": "peer name is 97 bytes, above 96",
-         "sha256": "95d2bca9de32e4602ba1e98cd9e730244e8b174a1f389eb62fba6801a9301406",
-         "size": 152
+         "sha256": "98df4ae04678df845e48eab30587d49c19644d707a4a460681b8f3f02db06ce6",
+         "size": 144
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.reserved_1.bin",
          "name": "pairing.reserved_1",
          "reason": "reserved byte is 1, not 0",
-         "sha256": "9d7b5c8e4e48a099a037eb15bc4d83fb97385813573ef54c5d4d2a3a9b3952ba",
-         "size": 64
+         "sha256": "33bf79d923a9180c20610777fcf5267c79b320997e16874dea67339347d56e12",
+         "size": 56
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.role_0.bin",
          "name": "pairing.role_0",
          "reason": "role is 0, below clients",
-         "sha256": "87fdd0a306f9f488eda491181008bc1b356b32690707ad7490f28753b3864f13",
-         "size": 64
+         "sha256": "3642a1c8155e99a073abde8e2177b76611bddd5ed2aff8b402ab5fe1bd46eebe",
+         "size": 56
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.role_6.bin",
          "name": "pairing.role_6",
          "reason": "role is 6, above sharding",
-         "sha256": "70e2c4bef690686671871d25019b887fb84cbbddce2b95b40f8900a544b1b5f3",
-         "size": 64
+         "sha256": "24f1a9338418ef41ca83dca537ee788d473c86b3c01cdba13035ee9e4ae83b9d",
+         "size": 56
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.trailing_byte.bin",
          "name": "pairing.trailing_byte",
          "reason": "one byte follows the name",
-         "sha256": "4b9fd32162fe261d1fa7adda0888e630b71eb4473f9bdb9964b9eb8b37c24c7d",
-         "size": 65
+         "sha256": "8f84c81e3bb1ce713d38e94777adffaac933186f9c7adc20e00c46e6ddd160dd",
+         "size": 57
       },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.truncated.bin",
          "name": "pairing.truncated",
-         "reason": "one byte short of 55 + n",
-         "sha256": "91d21448fed95a5caaa85492801fcf76531b77b01dd6324354c7a50d87e0ec09",
-         "size": 63
+         "reason": "one byte short of 47 + n",
+         "sha256": "5ad9c9721f6b5eb7326dc85991357b1a005d62902fc754bd238e3a7537d0bff3",
+         "size": 55
       },
       {
          "decoder": "pairingPayload",
-         "file": "malformed/pairing.version_2.bin",
-         "name": "pairing.version_2",
-         "reason": "version is 2, not 1",
-         "sha256": "83321c5108012340236b938cda8728d8663c77351290837903421767a65818cf",
-         "size": 64
+         "file": "malformed/pairing.version_1.bin",
+         "name": "pairing.version_1",
+         "reason": "retired version 1",
+         "sha256": "5208b31f0161d76d3b3613b654663cd07863a36ae2a3cf9a8d345605cf1cd1de",
+         "size": 56
       },
       {
          "decoder": "singleHolderNotice",
@@ -463,72 +463,80 @@
          "file": "malformed/startup.background_child_cgroup_2.bin",
          "name": "startup.background_child_cgroup_2",
          "reason": "background_child_cgroup is 2, neither -1 nor at least 3",
-         "sha256": "5cd6f1a3f6bbe7f8acbf48b6f68330ec84367968df35554d067affbfa3de2a82",
-         "size": 852
+         "sha256": "5975a8d4b52efa30fc7a7fc7d9b37a4d0ee35ba1150a89562274fdf56642819c",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.background_child_cgroup_minus_2.bin",
          "name": "startup.background_child_cgroup_minus_2",
          "reason": "background child descriptor is below -1",
-         "sha256": "f84c0d96da8d5dc6a0dea4fce0925f9eff029f2701483c9c49414db691c85033",
-         "size": 852
+         "sha256": "e54d5ef06b9c15dca8e60e48b48080feb3e345cadc9535f59765ea98a20ea273",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.isolated_child_cgroup_2.bin",
          "name": "startup.isolated_child_cgroup_2",
          "reason": "isolated child descriptor is below 3",
-         "sha256": "0bd24c6cb21810a884c7ca181b656afad15d1e031c14e212485d6b27adcea3dc",
-         "size": 852
+         "sha256": "b7672d3e3ab942ca245c854f77932a6c5915da8734bb86c70cf5baf5cd1a74d0",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.isolated_child_cgroup_minus_1.bin",
          "name": "startup.isolated_child_cgroup_minus_1",
          "reason": "isolated child descriptor cannot use the background sentinel",
-         "sha256": "883cc26cb8f05f1868946e6a0d36d460cc87c559bc56a40a6b73cafc083c449b",
-         "size": 852
+         "sha256": "867b0bc90cb83acc78fa871dc283bcd06a11181569d7c510703f625ac9678254",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.isolated_child_cgroups_65.bin",
          "name": "startup.isolated_child_cgroups_65",
          "reason": "65 complete isolated child descriptors exceed the limit of 64",
-         "sha256": "005ec6d9c596219f17569b53d8575b2726f493f07b416c2ad22e179bc22e55fd",
-         "size": 1108
+         "sha256": "8f4824f4064f9cf0ce78bfe2140ca0cf5f8f5c5c6018ad1cd2b0a9b0d97584e8",
+         "size": 1092
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.magic_prdpar01.bin",
          "name": "startup.magic_prdpar01",
          "reason": "retired PRDPAR01 magic",
-         "sha256": "40c30a82bc88c1ebca764793a90767c9afd4ed8dedbffa7c62ac5fff1ff6296d",
-         "size": 852
+         "sha256": "c424c331e00356ad2f8d854b08e6d649bda48619023e6f0fc71aa53f29315af3",
+         "size": 836
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.magic_prdpar03.bin",
+         "name": "startup.magic_prdpar03",
+         "reason": "retired PRDPAR03 magic",
+         "sha256": "d6ee344cbe49c7ba49da01bfb2c7ec370d1e0e0e9fde19f157bd6dea6995be6a",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.pairing_role_6.bin",
          "name": "startup.pairing_role_6",
          "reason": "subscription pairing tail role is 6",
-         "sha256": "b4ac7b34d735b729907b0fae1b459f3b84a7440560aafdb9fc16dc2fa31006ab",
-         "size": 852
+         "sha256": "46c8e7bb0037598e3e0abd958b29d5b3d3520d09002d5852add457cda5e7c4db",
+         "size": 836
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.trailing_byte.bin",
          "name": "startup.trailing_byte",
          "reason": "one byte follows task_attempt_number",
-         "sha256": "522cc538ae5d9d2608f1079c534d19db022a766d1b4b4a96aeff37b5187cf10e",
-         "size": 853
+         "sha256": "31efd7a94a655b98a43a0bb0cee2a86c1b3a07c034358d0db10b201460ae1d3d",
+         "size": 837
       },
       {
          "decoder": "containerParameters",
          "file": "malformed/startup.truncated.bin",
          "name": "startup.truncated",
          "reason": "one byte short of task_attempt_number",
-         "sha256": "14918439f8f5a2fa53c2821cc3439d2bcac52bece6af57e67bb4fb887c964b9b",
-         "size": 851
+         "sha256": "9ec77245aa427fe1f3bbdfa2ab093bb8822607dfeb70bbf61584e4a28fd5332f",
+         "size": 835
       },
       {
          "decoder": "statefulMemberRetiredNotice",

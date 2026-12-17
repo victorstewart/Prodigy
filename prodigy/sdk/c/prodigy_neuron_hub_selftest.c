@@ -440,7 +440,6 @@ static void append_pairing_tail(
     uint16_t port,
     uint8_t secret_start,
     uint8_t address_start,
-    uint64_t pairing_token,
     const char *name)
 {
   append_u8(buffer, role);
@@ -450,7 +449,6 @@ static void append_pairing_tail(
   append_u16(buffer, port);
   append_sequence(buffer, secret_start);
   append_sequence(buffer, address_start);
-  append_u64(buffer, pairing_token);
   append_u8(buffer, (uint8_t)strlen(name));
   append_bytes(buffer, (const uint8_t *)name, strlen(name));
 }
@@ -469,7 +467,6 @@ static void expect_canonical_pairing(
   expect_true(pairing->port == 3210u, message);
   expect_u128_sequence(&pairing->secret, 0x00u, message);
   expect_u128_sequence(&pairing->address, 0x20u, message);
-  expect_true(pairing->pairing_token == UINT64_C(0x0003010000000003), message);
   expect_name(pairing->peer_application_name, pairing->peer_application_name_length, peer, message);
 }
 
@@ -687,14 +684,14 @@ typedef struct limit_collection {
 
 /* role clients, shard group 0, port 0. */
 static const uint8_t limit_own_service[7] = {1u};
-/* role clients, zero groups, port, secret, address and token, name "A". */
-static const uint8_t limit_pairing_tail[54] = {1u, [52] = 1u, [53] = 'A'};
+/* role clients, zero groups, port, secret, address, name "A". */
+static const uint8_t limit_pairing_tail[46] = {1u, [44] = 1u, [45] = 'A'};
 
 /* Every decoded collection with its minimum encoded element size. */
 static const limit_collection limit_collections[] = {
     {"own_services", 7u, limit_own_service},
-    {"subscription_pairings", 54u, limit_pairing_tail},
-    {"advertisement_pairings", 54u, limit_pairing_tail},
+    {"subscription_pairings", 46u, limit_pairing_tail},
+    {"advertisement_pairings", 46u, limit_pairing_tail},
     {"flags", 8u, NULL},
     {"tls_identities", 52u, NULL},
     {"dns_sans", 4u, NULL},
@@ -793,7 +790,7 @@ static limit_buffer encode_limit_container_parameters(const char *target, uint32
   static const uint8_t bundle_present = 1u;
   limit_buffer buffer = {NULL, 0u, 0u};
 
-  limit_append(&buffer, "PRDPAR03", 8u);
+  limit_append(&buffer, "PRDPAR04", 8u);
   limit_zeros(&buffer, 16u);
   limit_append(&buffer, scalars, sizeof(scalars));
   limit_append(&buffer, identity, sizeof(identity));
@@ -1123,7 +1120,7 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   char fd_text[32];
   char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
 
-  append_magic(&parameters, "PRDPAR03");
+  append_magic(&parameters, "PRDPAR04");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
@@ -1566,9 +1563,9 @@ static void test_single_holder(void)
       fixture_payload_size,
       "single holder frame payload mismatch");
 
-  /* PRDPAR03 startup parameters advertising group 2's `clients` and
+  /* PRDPAR04 startup parameters advertising group 2's `clients` and
    * `siblings`. */
-  append_magic(&parameters, "PRDPAR03");
+  append_magic(&parameters, "PRDPAR04");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
@@ -1814,7 +1811,7 @@ static void test_pairings(prodigy_neuron_hub *hub, callback_state *state)
       prodigy_decode_pairing_payload(bad.bytes, subscription_size, &pairing) == PRODIGY_RESULT_OK && pairing.activate == 0u,
       "revoking pairing rejected");
 
-  /* Every truncation, a trailing byte, version 0 or 2, activate 2, reserved
+  /* Every truncation, a trailing byte, version 0 or retired version 1, activate 2, reserved
    * 1, role 0, 6 or 255, name length 0, 97 or past the end, and a name byte
    * outside the alphabet. */
   for (index = 0; index < subscription_size; index += 1)
@@ -1835,7 +1832,7 @@ static void test_pairings(prodigy_neuron_hub *hub, callback_state *state)
         bad.bytes[0] = 0u;
         break;
       case 2:
-        bad.bytes[0] = 2u;
+        bad.bytes[0] = 1u;
         break;
       case 3:
         bad.bytes[1] = 2u;
@@ -1853,32 +1850,32 @@ static void test_pairings(prodigy_neuron_hub *hub, callback_state *state)
         bad.bytes[2] = 255u;
         break;
       case 8:
-        bad.bytes[54] = 0u;
-        size = 55u;
+        bad.bytes[46] = 0u;
+        size = 47u;
         break;
       case 9:
-        bad.bytes[54] = 97u;
-        memset(bad.bytes + 55, 'a', 97u);
-        size = 55u + 97u;
+        bad.bytes[46] = 97u;
+        memset(bad.bytes + 47, 'a', 97u);
+        size = 47u + 97u;
         break;
       case 10:
-        bad.bytes[54] = 10u;
+        bad.bytes[46] = 10u;
         break;
       case 11:
-        bad.bytes[55] = ' ';
+        bad.bytes[47] = ' ';
         break;
       default:
-        bad.bytes[63] = '/';
+        bad.bytes[55] = '/';
         break;
     }
     expect_pairing_rejected(hub, bad.bytes, size, "malformed pairing accepted");
   }
   /* The longest name, 96 bytes, decodes. */
-  memcpy(bad.bytes, subscription, 54u);
-  bad.bytes[54] = 96u;
-  memset(bad.bytes + 55, 'z', 96u);
+  memcpy(bad.bytes, subscription, 46u);
+  bad.bytes[46] = 96u;
+  memset(bad.bytes + 47, 'z', 96u);
   expect_true(
-      prodigy_decode_pairing_payload(bad.bytes, 55u + 96u, &pairing) == PRODIGY_RESULT_OK &&
+      prodigy_decode_pairing_payload(bad.bytes, 47u + 96u, &pairing) == PRODIGY_RESULT_OK &&
           pairing.peer_application_name_length == 96u && pairing.peer_application_name[96] == '\0',
       "96-byte peer name rejected");
   expect_true(
@@ -2069,7 +2066,7 @@ int main(void)
   append_u32(&credential_delta, 0);
 
   /* A stateless member with one service and one pairing each way. */
-  append_magic(&bootstrap, "PRDPAR03");
+  append_magic(&bootstrap, "PRDPAR04");
   append_sequence(&bootstrap, 0);
   append_u32(&bootstrap, 1024);
   append_u32(&bootstrap, 2048);
@@ -2091,9 +2088,9 @@ int main(void)
   append_u32(&bootstrap, PRODIGY_NO_SHARD_GROUP);
   append_u16(&bootstrap, 19111);
   append_u32(&bootstrap, 1);
-  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_SHARDING, 1u, 1u, 3210u, 16u, 32u, 0x1234000000000001ULL, "Inventory");
+  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_SHARDING, 1u, 1u, 3210u, 16u, 32u, "Inventory");
   append_u32(&bootstrap, 1);
-  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_CLIENTS, PRODIGY_NO_SHARD_GROUP, PRODIGY_NO_SHARD_GROUP, 19111u, 48u, 64u, 0x5678000000000002ULL, "Edge-1.a_b");
+  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_CLIENTS, PRODIGY_NO_SHARD_GROUP, PRODIGY_NO_SHARD_GROUP, 19111u, 48u, 64u, "Edge-1.a_b");
   append_ip_prefix(&bootstrap, private6, 64);
   append_u8(&bootstrap, 0);
   append_u8(&bootstrap, 17);
@@ -2156,7 +2153,7 @@ int main(void)
       "container parameters with a trailing byte accepted");
   bootstrap.size -= 1u;
   {
-    static const char *const rejected[] = {"PRDPAR01", "PRDPAR02", "PRDPBF01", "PRDPBF02", "PRDPBF03"};
+    static const char *const rejected[] = {"PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF01", "PRDPBF02", "PRDPBF03", "PRDPBF04"};
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i)
     {
       memcpy(bootstrap.bytes, rejected[i], 8u);
@@ -2164,7 +2161,7 @@ int main(void)
           prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
           "retired or native container parameters accepted");
     }
-    memcpy(bootstrap.bytes, "PRDPAR03", 8u);
+    memcpy(bootstrap.bytes, "PRDPAR04", 8u);
   }
 
   expect_true(
@@ -2252,9 +2249,6 @@ int main(void)
 
   memcpy(aegis_pairing.secret.bytes, aegis_secret, sizeof(aegis_secret));
   memcpy(aegis_pairing.address.bytes, aegis_address, sizeof(aegis_address));
-  /* The Aegis vectors predate names: the hash covers the secret and the
-   * transitional pairing token, which keeps the demo's value. */
-  aegis_pairing.pairing_token = 0x2233000000001001ULL;
   aegis_pairing.port = 3210u;
   aegis_pairing.role = PRODIGY_SERVICE_ROLE_CLIENTS;
   aegis_pairing.service_shard_group = PRODIGY_NO_SHARD_GROUP;

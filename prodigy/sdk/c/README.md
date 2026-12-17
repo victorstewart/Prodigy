@@ -1,10 +1,10 @@
 # C SDK
 
-Rebuild the application and library together for C ABI 11. The startup record always includes the background child descriptor, with `-1` when absent.
+Rebuild the application and library together for C ABI 12. Pairing bodies use version 2. The eight-byte Aegis pairing hash covers only the 16-byte secret. The startup record always includes the background child descriptor, with `-1` when absent.
 
 `prodigy_neuron_hub.h` is the full C SDK surface. It covers:
 
-- transport-neutral startup decode (`PRDPAR03`) and control-frame handling
+- transport-neutral startup decode (`PRDPAR04`) and control-frame handling
 - pairings by name and role: each `prodigy_pairing` names the peer application
   (`peer_application_name`), the paired service's role
   (`prodigy_service_role`: clients, siblings, cousins, seeding, sharding) and

@@ -19,9 +19,9 @@ from typing import Any, Awaitable, Iterable
 from gxhash import GxHash64
 from pyaegis import Aegis128L
 
-SDK_VERSION = "1.0.0"
-WIRE_SERIES = "WIRE_V2"
-WIRE_PROTOCOL_VERSION = 5
+SDK_VERSION = "2.0.0"
+WIRE_SERIES = "WIRE_V3"
+WIRE_PROTOCOL_VERSION = 6
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -121,10 +121,6 @@ class Pairing:
    peer is the advertiser. In an advertiser's pairing the peer is the
    subscriber, and role/service_shard_group say which of this container's own
    services it is for.
-
-   pairing_token is transitional and opaque: Prodigy removes it in a later wire
-   version. Applications must not read it; AegisSession uses it for the
-   pairing hash.
    """
 
    activate: bool
@@ -138,7 +134,6 @@ class Pairing:
    secret: U128
    # The peer container's address.
    address: U128
-   pairing_token: int
    peer_application_name: str
 
    def ipv6_addr(self) -> ipaddress.IPv6Address:
@@ -358,21 +353,19 @@ class AegisFrameHeader:
 @dataclass(frozen=True)
 class AegisSession:
    secret: U128
-   pairing_token: int
    role: AegisRole = AegisRole.NONE
 
    @classmethod
    def from_advertisement(cls, pairing: AdvertisementPairing) -> "AegisSession":
-      return cls(secret=pairing.secret, pairing_token=pairing.pairing_token, role=AegisRole.ADVERTISER)
+      return cls(secret=pairing.secret, role=AegisRole.ADVERTISER)
 
    @classmethod
    def from_subscription(cls, pairing: SubscriptionPairing) -> "AegisSession":
-      return cls(secret=pairing.secret, pairing_token=pairing.pairing_token, role=AegisRole.SUBSCRIBER)
+      return cls(secret=pairing.secret, role=AegisRole.SUBSCRIBER)
 
    def pairing_hash(self) -> int:
-      """gxhash64(secret[16] || pairing_token[8], AEGIS_PAIRING_HASH_SEED)."""
-      data = self.secret.bytes + struct.pack("<Q", self.pairing_token)
-      return GxHash64(seed=AEGIS_PAIRING_HASH_SEED).hash(data)
+      """gxhash64(secret[16], AEGIS_PAIRING_HASH_SEED)."""
+      return GxHash64(seed=AEGIS_PAIRING_HASH_SEED).hash(self.secret.bytes)
 
    def build_tfo_data(self, aux: bytes = b"") -> bytes:
       return struct.pack("<Q", self.pairing_hash()) + aux
@@ -469,7 +462,7 @@ class ContainerTopic(IntEnum):
    CONDITIONAL_HANDOFF = 41
 
 
-_CONTAINER_PARAMETERS_MAGIC = b"PRDPAR03"
+_CONTAINER_PARAMETERS_MAGIC = b"PRDPAR04"
 _CREDENTIAL_BUNDLE_MAGIC = b"PRDBUN01"
 _CREDENTIAL_DELTA_MAGIC = b"PRDDEL01"
 _FRAME_HEADER = struct.Struct("<I H B B")
@@ -484,7 +477,7 @@ _WIRE_API_CREDENTIAL_MIN_BYTES = 48  # 3 strings, u64, 3 i64, map
 _WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73  # u64, u8, 16, 32, 2 i64
 _WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16  # u64, string, array
 _WIRE_OWN_SERVICE_MIN_BYTES = 7  # u8, u32, u16
-_WIRE_STARTUP_PAIRING_MIN_BYTES = 54  # pairing tail with a 1-byte name
+_WIRE_STARTUP_PAIRING_MIN_BYTES = 46  # pairing tail with a 1-byte name
 _WIRE_FLAG_MIN_BYTES = 8  # u64
 _AEGIS_128L = Aegis128L(AEGIS_TAG_BYTES)
 
@@ -715,7 +708,7 @@ def _decode_pairing_tail(reader: _Reader, activate: bool) -> Pairing:
    """Decodes the pairing body from `role` onward, as the startup parameters
    carry it: role u8, reserved u8 (0), service_shard_group u32,
    peer_shard_group u32, port u16, secret u128, address u128,
-   pairing_token u64, name_length u8, name."""
+   name_length u8, name."""
    role = reader.u8()
    reserved = reader.u8()
    service_shard_group = reader.u32()
@@ -723,7 +716,6 @@ def _decode_pairing_tail(reader: _Reader, activate: bool) -> Pairing:
    port = reader.u16()
    secret = reader.u128()
    address = reader.u128()
-   pairing_token = reader.u64()
    name = reader.raw(reader.u8())
    if reserved != 0:
       raise ProtocolError("pairing reserved byte is not zero")
@@ -739,7 +731,6 @@ def _decode_pairing_tail(reader: _Reader, activate: bool) -> Pairing:
       port=port,
       secret=secret,
       address=address,
-      pairing_token=pairing_token,
       peer_application_name=name.decode("ascii"),
    )
 
@@ -1216,12 +1207,12 @@ def _decode_metric_pairs(payload: bytes) -> list[MetricPair]:
    ]
 
 
-PAIRING_FRAME_VERSION = 1
-PAIRING_FRAME_FIXED_BYTES = 55
+PAIRING_FRAME_VERSION = 2
+PAIRING_FRAME_FIXED_BYTES = 47
 
 
 def decode_pairing_payload(payload: bytes) -> Pairing:
-   """Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid
+   """Strict: version 2, activate 0 or 1, a role of 1-5, reserved 0, a valid
    peer name of 1-96 bytes, and no byte beyond the name."""
    if len(payload) < PAIRING_FRAME_FIXED_BYTES:
       raise ProtocolError("pairing is truncated")
@@ -1251,7 +1242,6 @@ def encode_pairing_payload(pairing: Pairing) -> bytes:
    writer.u16(pairing.port)
    writer.raw(pairing.secret.bytes)
    writer.raw(pairing.address.bytes)
-   writer.u64(pairing.pairing_token)
    writer.u8(len(name))
    writer.raw(name)
    return writer.finish()

@@ -14,24 +14,14 @@ private:
    std::unique_ptr<NeuronHub> neuron;
    std::unique_ptr<Service> service;
 
-   // Each subscriber is told to the resolver as a pairing of its own
-   // ("DNS", clients) service; the token is the Aegis service binding.
-   static bool resolverPairing(const ProdigyPairingFrame& pairing, uint64_t service)
-   {
-      return pairing.secret != 0 && pairing.address != 0 && pairing.pairingToken == service &&
-             pairing.role == prodigyPairingServiceRole(service) &&
-             pairing.serviceShardGroup == prodigyPairingServiceShardGroup(service);
-   }
-
    bool loadInitialPairings(void)
    {
       for (const ProdigyPairingFrame& pairing : neuron->parameters.advertisementPairings)
       {
-         if (resolverPairing(pairing, MeshRegistry::DNS::resolver) == false)
+         if (!pairing.activate || !service->advertisementPairing(pairing))
          {
             return false;
          }
-         service->pairing(pairing.secret, pairing.pairingToken, true);
       }
       return true;
    }
@@ -78,11 +68,10 @@ public:
 
    void advertisementPairing(const ProdigyPairingFrame& pairing) override
    {
-      if (service == nullptr || pairing.address == 0 || resolverPairing(pairing, MeshRegistry::DNS::resolver) == false)
+      if (service)
       {
-         return;
+         (void)service->advertisementPairing(pairing);
       }
-      service->pairing(pairing.secret, pairing.pairingToken, pairing.activate);
    }
 
    void credentialsRefresh(const CredentialDelta&) override

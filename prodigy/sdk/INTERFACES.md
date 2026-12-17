@@ -4,8 +4,8 @@ Canonical SDK contract and implementer guide for writing Prodigy runtimes in any
 
 ## Status
 
-- Document version: `4`
-- Wire series: `WIRE_V2`
+- Document version: `5`
+- Wire series: `WIRE_V3`
 - [Wire protocol version](./versioning.json) (`wireProtocolVersion`)
 
 Latest writer and launcher references:
@@ -157,7 +157,7 @@ Field order:
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR03`. Readers reject all other tags.
+Magic: `PRDPAR04`. Readers reject all other tags.
 
 Bootstrap acquisition precedence:
 
@@ -198,7 +198,7 @@ The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_gr
 
 Startup pairing rules:
 
-- a startup pairing is the [pairing body](#pairings) from `role` onward (53 + n bytes): no `version`, no `activate`
+- a startup pairing is the [pairing body](#pairings) from `role` onward (45 + n bytes): no `version`, no `activate`
 - bootstrap pairings imply `activate = true` and decode into the same record type as live pairings
 - every startup pairing is validated exactly like a live one
 
@@ -212,7 +212,7 @@ Startup state rules:
 
 Current scope note:
 
-- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer (prefixed `PRDPBF03`), rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
+- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer (prefixed `PRDPBF04`), rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
 
 Compatibility note:
 
@@ -388,7 +388,7 @@ Each SDK exposes the notice as a no-op-by-default event plus a getter keyed by `
 
 Each SDK also exports a strict decoder for the 16-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
-The C SDK's callback table, pairing record, container parameters (`deployment_id` was removed), resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `10`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
+The C pairing record changed layout. `PRODIGY_NEURON_HUB_ABI_VERSION` is `12`. The hub rejects binaries built against an older ABI at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -428,9 +428,9 @@ The answers are `adoptResourceDelta(delta_id, logical_cores, cpu_millis, memory_
 
 Topics `4` (`advertisementPairing`) and `5` (`subscriptionPairing`) carry one body; the direction supplies the meaning. The reference encoder and decoder is [`../pairing.wire.h`](../pairing.wire.h).
 
-Field order (55 + n bytes, at most 151):
+Field order (47 + n bytes, at most 143):
 
-1. `version: u8`, always `1`
+1. `version: u8`, always `2`
 2. `activate: u8`, `0` revoke, `1` add or refresh
 3. `role: u8`, `ServiceRole` of the paired service
 4. `reserved: u8`, always `0`
@@ -439,10 +439,9 @@ Field order (55 + n bytes, at most 151):
 7. `port: u16`, the advertiser's port
 8. `secret: u128`
 9. `address: u128`, the peer container's address
-10. `pairing_token: u64`, transitional and opaque
-11. `peer_application_name: name`
+10. `peer_application_name: name`
 
-Readers reject the frame for a wrong length, trailing bytes, `version != 1`, `activate > 1`, `reserved != 0`, a role outside `1`-`5`, a name length of `0` or above `96`, a name byte outside `[A-Za-z0-9_.-]`, or a name starting with a digit.
+Readers reject the frame for a wrong length, trailing bytes, `version != 2`, `activate > 1`, `reserved != 0`, a role outside `1`-`5`, a name length of `0` or above `96`, a name byte outside `[A-Za-z0-9_.-]`, or a name starting with a digit.
 
 Meaning in each direction:
 
@@ -461,7 +460,7 @@ The one role enum, with the same values in every language:
 
 `NoShardGroup` is `0xFFFFFFFF`. `0` and `6`-`255` are invalid roles on the wire.
 
-Every SDK delivers both directions as one record with the fields `activate`, `role`, `service_shard_group`, `peer_shard_group`, `port`, `secret`, `address`, `pairing_token` and `peer_application_name` (in the language's naming convention). There is no `service` and no `application_id`.
+Every SDK delivers both directions as one record with the fields `activate`, `role`, `service_shard_group`, `peer_shard_group`, `port`, `secret`, `address` and `peer_application_name` (in the language's naming convention). There is no `service` and no `application_id`.
 
 | SDK | Record | Role enum | No group |
 | --- | --- | --- | --- |
@@ -478,7 +477,7 @@ Identifying a peer:
 - the DNS resolver is the peer named `"DNS"` with role `clients`
 - applications must not compute or compare internal service numbers
 
-`pairing_token` is Prodigy's internal service number. It exists only for the transition: Prodigy will remove it, bump the body to version `2`, and change the Aegis hash to the secret alone. Applications must not read it; SDKs keep it only to feed the Aegis pairing hash.
+Version 2 removes the internal service number. The [Aegis pairing hash](./AEGIS.md#pairing-hash) uses only the 16-byte secret.
 
 ### `datacenterUniqueTag`
 
@@ -555,7 +554,7 @@ This is the intended order for a clean-room SDK implementation.
 1. Implement the primitive readers and writers from [`WIRE.md`](./WIRE.md).
 2. Implement the `ServiceRole` enum (`clients = 1` through `sharding = 5`), `NoShardGroup = 0xFFFFFFFF`, and the application-name check (1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit).
 3. Implement the strict pairing-body decoder and its tail form, producing one pairing record for both directions.
-4. Implement `PRDPAR03` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
+4. Implement `PRDPAR04` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
 5. Implement startup loading with the exact precedence:
    - `PRODIGY_PARAMS_FD`
    - `argv[1]`
@@ -588,21 +587,15 @@ Pairing events are not sufficient by themselves. For paired-service traffic, the
 
 ### Pairing Semantics
 
-- `advertisementPairing` authorizes the advertiser side for `(secret, pairing_token)`
-- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `(secret, pairing_token)`
-- an Aegis session is built from the pairing record itself; applications never pass the token by hand
+- `advertisementPairing` authorizes the advertiser side for `secret`
+- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `secret`
+- an Aegis session is built from the pairing record itself
 - `activate = true` means add or refresh the pairing
 - `activate = false` means revoke the pairing
 
 ### Pairing Hash
 
-Derive the pairing hash from:
-
-1. `secret` as 16 little-endian bytes
-2. `pairing_token` as 8 little-endian bytes (the same bytes the retired `service` field carried)
-3. `gxhash64(input[24], seed=0x4d595df4d0f33173)`
-
-This hash must be stable across processes and languages.
+Compute `gxhash64(secret[16], seed=0x4d595df4d0f33173)` over the 16 little-endian bytes of `secret` alone. Encode the 64-bit result as eight little-endian bytes.
 
 ### TCP Fast Open Data
 

@@ -11,13 +11,13 @@
 extern "C" {
 #endif
 
-#define PRODIGY_NEURON_HUB_SDK_VERSION_MAJOR 1u
+#define PRODIGY_NEURON_HUB_SDK_VERSION_MAJOR 2u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_MINOR 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
-#define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
-#define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V2"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 5u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 11u
+#define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "2.0.0"
+#define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V3"
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 6u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 12u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -35,12 +35,12 @@ extern "C" {
 /* Application names are 1-96 bytes of [A-Za-z0-9_.-]. */
 #define PRODIGY_MAX_APPLICATION_NAME_BYTES 96u
 #define PRODIGY_MAX_ISOLATED_CHILD_CGROUPS 64u
-/* The pairing body (topics 4 and 5): version u8 (1), activate u8 (0/1),
+/* The pairing body (topics 4 and 5): version u8 (2), activate u8 (0/1),
  * role u8 (1-5), reserved u8 (0), service_shard_group u32,
  * peer_shard_group u32, port u16, secret u128, address u128,
- * pairing_token u64, name_length u8 (1-96), peer_application_name. */
-#define PRODIGY_PAIRING_FRAME_VERSION 1u
-#define PRODIGY_PAIRING_FRAME_FIXED_BYTES 55u
+ * name_length u8 (1-96), peer_application_name. */
+#define PRODIGY_PAIRING_FRAME_VERSION 2u
+#define PRODIGY_PAIRING_FRAME_FIXED_BYTES 47u
 #define PRODIGY_AEGIS_ALIGNMENT 16u
 #define PRODIGY_AEGIS_HEADER_BYTES 24u
 #define PRODIGY_AEGIS_MAX_FRAME_BYTES (2u * 1024u * 1024u)
@@ -157,10 +157,7 @@ typedef struct prodigy_own_service {
  * advertisement pairing the peer is the subscriber's application; role and
  * service_shard_group say which of this container's own services it is for,
  * and peer_shard_group is the subscriber's own group. Both directions use this
- * one record; startup pairings have activate 1.
- *
- * pairing_token is transitional and opaque. Only the Aegis pairing hash reads
- * it; applications must not, and it will be removed. */
+ * one record; startup pairings have activate 1. */
 typedef struct prodigy_pairing {
   uint8_t activate;
   prodigy_service_role role;
@@ -169,7 +166,6 @@ typedef struct prodigy_pairing {
   uint16_t port;
   prodigy_u128 secret;
   prodigy_u128 address;
-  uint64_t pairing_token;
   uint8_t peer_application_name_length;
   /* NUL-terminated for convenience; the length is authoritative. */
   char peer_application_name[PRODIGY_MAX_APPLICATION_NAME_BYTES + 1u];
@@ -193,7 +189,6 @@ typedef struct prodigy_aegis_frame_header {
 
 typedef struct prodigy_aegis_session {
   prodigy_u128 secret;
-  uint64_t pairing_token;
   prodigy_pairing_side side;
 } prodigy_aegis_session;
 
@@ -621,7 +616,7 @@ int prodigy_service_role_valid(uint32_t role);
 /* Nonzero when `name` is 1-96 bytes of [A-Za-z0-9_.-] not starting with a digit. */
 int prodigy_application_name_valid(const uint8_t *name, size_t size);
 
-/* Strict pairing body decode (topics 4 and 5): version 1, activate 0 or 1, a
+/* Strict pairing body decode (topics 4 and 5): version 2, activate 0 or 1, a
  * role of 1-5, reserved 0, a valid peer name, and no trailing byte; otherwise
  * PRODIGY_RESULT_PROTOCOL and `pairing` is zeroed. */
 prodigy_result prodigy_decode_pairing_payload(

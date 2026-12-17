@@ -7,8 +7,8 @@
 // is the advertiser; in an advertiser's frame the peer is the subscriber, and
 // role/serviceShardGroup say which of the advertiser's own services it is.
 //
-// Body, little-endian, packed, 55 + n bytes:
-//   0   version            u8   1
+// Body, little-endian, packed, 47 + n bytes:
+//   0   version            u8   2
 //   1   activate           u8   0 revoke, 1 add or refresh
 //   2   role               u8   ProdigySDK::ServiceRole (1-5)
 //   3   reserved           u8   0
@@ -17,10 +17,8 @@
 //   12  port               u16  the advertiser's port
 //   14  secret             u128
 //   30  address            u128 the peer container's address
-//   46  pairingToken       u64  transitional: the internal service number,
-//                               removed once no application reads it
-//   54  nameLength         u8   1-96
-//   55  peerApplicationName     n bytes of [A-Za-z0-9_.-]
+//   46  nameLength         u8   1-96
+//   47  peerApplicationName     n bytes of [A-Za-z0-9_.-]
 //
 // Inside Prodigy a service is a 64-bit number: application ID in the top 16
 // bits, the role's slot in the next 8, and the shard group (+1, or all ones
@@ -34,14 +32,14 @@
 
 #include <prodigy/sdk/cpp/prodigy_service_role.h>
 
-constexpr static uint8_t prodigyPairingFrameVersion = 1;
-constexpr static uint32_t prodigyPairingFrameFixedBytes = 55;
+constexpr static uint8_t prodigyPairingFrameVersion = 2;
+constexpr static uint32_t prodigyPairingFrameFixedBytes = 47;
 constexpr static uint32_t prodigyPairingFrameMaxBytes =
     prodigyPairingFrameFixedBytes + uint32_t(ProdigySDK::MaxApplicationNameBytes);
 // The body without version and activate, as the startup parameters carry it.
 constexpr static uint32_t prodigyStartupPairingFixedBytes = prodigyPairingFrameFixedBytes - 2;
 // The most pairings a container holds in each direction, and the most own
-// services it declares: the startup forms (PRDPAR03 and PRDPBF03) refuse a
+// services it declares: the startup forms (PRDPAR04 and PRDPBF04) refuse a
 // longer array, and the Neuron refuses an activation that would pass it.
 // Equal to the SDKs' MaxWireCollectionElements.
 constexpr static uint32_t prodigyContainerPairingsMax = 16u * 1024u;
@@ -54,7 +52,6 @@ struct ProdigyPairingFrame {
   uint16_t port = 0;
   __uint128_t secret = 0;
   __uint128_t address = 0;
-  uint64_t pairingToken = 0;
   uint8_t nameLength = 0;
   std::array<uint8_t, ProdigySDK::MaxApplicationNameBytes> peerApplicationName = {};
 
@@ -62,7 +59,7 @@ struct ProdigyPairingFrame {
   {
     return activate == other.activate && role == other.role && serviceShardGroup == other.serviceShardGroup &&
         peerShardGroup == other.peerShardGroup && port == other.port && secret == other.secret &&
-        address == other.address && pairingToken == other.pairingToken && nameLength == other.nameLength &&
+        address == other.address && nameLength == other.nameLength &&
         std::memcmp(peerApplicationName.data(), other.peerApplicationName.data(), nameLength) == 0;
   }
 
@@ -124,7 +121,6 @@ static inline uint32_t prodigyEncodePairingTail(const ProdigyPairingFrame& frame
   put(cursor, frame.port, 2);
   put(cursor, frame.secret, 16);
   put(cursor, frame.address, 16);
-  put(cursor, frame.pairingToken, 8);
   put(cursor, frame.nameLength, 1);
   std::memcpy(cursor, frame.peerApplicationName.data(), frame.nameLength);
   cursor += frame.nameLength;
@@ -167,7 +163,6 @@ static inline bool prodigyDecodePairingTail(const uint8_t *body, uint64_t size, 
   frame.port = get<uint16_t>(cursor, 2);
   frame.secret = get<__uint128_t>(cursor, 16);
   frame.address = get<__uint128_t>(cursor, 16);
-  frame.pairingToken = get<uint64_t>(cursor, 8);
   frame.nameLength = get<uint8_t>(cursor, 1);
   const uint64_t total = prodigyStartupPairingFixedBytes + frame.nameLength;
   if (reserved != 0 || ProdigySDK::serviceRoleValid(frame.role) == false || size < total || (exact && size != total) ||
@@ -181,7 +176,7 @@ static inline bool prodigyDecodePairingTail(const uint8_t *body, uint64_t size, 
   return true;
 }
 
-// Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid name
+// Strict: version 2, activate 0 or 1, a role of 1-5, reserved 0, a valid name
 // of 1-96 bytes, and no byte beyond the name.
 static inline bool prodigyDecodePairingFrame(const uint8_t *body, uint64_t size, ProdigyPairingFrame& frame)
 {

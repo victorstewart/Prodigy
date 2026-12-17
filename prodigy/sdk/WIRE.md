@@ -1,8 +1,8 @@
 # Prodigy Wire
 
-Document version: `5`
+Document version: `6`
 
-Wire series: `WIRE_V2`
+Wire series: `WIRE_V3`
 
 This document defines the packed wire format native C, C++, Rust, Go, Python, and TypeScript runtimes should target.
 
@@ -51,12 +51,12 @@ Decoder limits (identical in every SDK, exported as `MaxMessageFrameBytes` /
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR03`
+Magic: `PRDPAR04`
 
-Public SDKs accept only `PRDPAR03`. The native full serializer uses `PRDPBF03`.
+Public SDKs accept only `PRDPAR04`. The native full serializer uses `PRDPBF04`.
 Both forms include the signed background child descriptor before the Neuron
 descriptor. Readers reject every other tag. Build each launcher and its
-consumers from the same wire definitions; C consumers use ABI 11.
+consumers from the same wire definitions; C consumers use ABI 12.
 
 `low_cpu` and `high_cpu` are the cores a dedicated-CPU container launched on, or -1 for a shared-CPU container. The Neuron may move a dedicated container's cores while it runs: a defrag shifts them, and an in-place step extends them. The Neuron moves each pinned thread to the same index in the new range. A container that pins a thread later reads its current cores from the kernel at that moment, never from these launch values. It does this with a short-lived thread that asks for every CPU and reads back the affinity the kernel grants, which is the container's cpuset. It then pins, reads the range again, and pins again if the range changed. Prodigy's C++ hub exposes this as `NeuronHub::currentCPURange` and `NeuronHub::pinThisThreadToCPUIndex` (`prodigy/container.cpu.range.h`). The SDKs expose the same pair on Linux: C `prodigy_container_current_cpu_range` and `prodigy_pin_this_thread_to_container_cpu_index`; C++ `ProdigySDK::NeuronHub::currentCPURange` and `pinThisThreadToCPUIndex`; Rust `container_current_cpu_range` and `pin_this_thread_to_container_cpu_index`; Go `CurrentContainerCPURange` and `PinThisThreadToContainerCPUIndex` (after `runtime.LockOSThread`); Python `current_container_cpu_range` and `pin_this_thread_to_container_cpu_index`. Node.js has no thread-affinity interface, so the TypeScript SDK offers neither.
 
@@ -100,15 +100,15 @@ Bootstrap pairing rules:
 
 - a startup pairing is the pairing body (see `advertisementPairing` and `subscriptionPairing`)
   from `role` onward: `role`, `reserved`, `service_shard_group`, `peer_shard_group`, `port`,
-  `secret`, `address`, `pairing_token`, `peer_application_name`, so 53 + n bytes
+  `secret`, `address`, `peer_application_name`, so 45 + n bytes
 - it carries no `version` and no `activate`; startup pairings imply `activate = true`
 - it is validated exactly like a live pairing body
 
 Current writer boundary:
 
-- The compact startup path is serialized as `PRDPAR03`.
-- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF03`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR03` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
-- In `PRDPBF03` each pairing element is exactly the startup pairing above (53 + n bytes, `reserved` = 0, then n name bytes); the native reader rejects a nonzero `reserved` byte and a name length of 0 or above 96.
+- The compact startup path is serialized as `PRDPAR04`.
+- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF04`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR04` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
+- In `PRDPBF04` each pairing element is exactly the startup pairing above (45 + n bytes, `reserved` = 0, then n name bytes); the native reader rejects a nonzero `reserved` byte and a name length of 0 or above 96.
 - Both forms carry at most 16384 own services and 16384 pairings in each direction. The Neuron refuses a pairing activation that would give a container more, and reports the refusal to the Brain, so a container's startup parameters can always be written.
 
 Compatibility note:
@@ -294,7 +294,7 @@ direction supplies the meaning. The reference encoder and decoder is
 
 Payload:
 
-1. `version: u8`, always `1`
+1. `version: u8`, always `2`
 2. `activate: u8`, `0` revoke, `1` add or refresh
 3. `role: u8`, the paired service's role: `clients = 1`, `siblings = 2`, `cousins = 3`,
    `seeding = 4`, `sharding = 5`
@@ -305,10 +305,9 @@ Payload:
 7. `port: u16`, the advertiser's port (in the advertiser's own frame, its own port)
 8. `secret: u128`
 9. `address: u128`, the peer container's address
-10. `pairing_token: u64`, transitional and opaque (see below)
-11. `peer_application_name: name`
+10. `peer_application_name: name`
 
-Packed payload length: 55 + n bytes, at most 151
+Packed payload length: 47 + n bytes, at most 143
 
 Meaning in each direction:
 
@@ -320,25 +319,22 @@ Meaning in each direction:
 
 Decode is strict. A reader rejects the whole frame, with no event, when:
 
-- the payload is shorter than 55 bytes, or any byte follows the name
-- `version != 1`
+- the payload is shorter than 48 bytes, or any byte follows the name
+- `version != 2`
 - `activate > 1`
 - `role` is `0` or above `5`
 - `reserved != 0`
 - the name length is `0` or above `96`, a name byte is outside `[A-Za-z0-9_.-]`, or the name starts with a digit
 
-`pairing_token` is Prodigy's internal service number. It exists only for the transition and will
-be removed in a later frame version. Applications must not read it; SDKs keep it only to feed the
-Aegis pairing hash ([`AEGIS.md`](./AEGIS.md)).
+Version 2 removes the internal service number. The [Aegis pairing hash](./AEGIS.md#pairing-hash) uses only the 16-byte secret.
 
 Fixtures:
 
-- `payload.subscription_pairing.activate.bin` (64 bytes): `activate = 1`, `clients`,
+- `payload.subscription_pairing.activate.bin` (56 bytes): `activate = 1`, `clients`,
   `service_shard_group = 2`, `peer_shard_group = 2`, port `3210`, peer `"Inventory"`
-- `payload.advertisement_pairing.activate.bin` (62 bytes): `activate = 1`, `clients`,
+- `payload.advertisement_pairing.activate.bin` (54 bytes): `activate = 1`, `clients`,
   `service_shard_group = 2`, `peer_shard_group = NoShardGroup`, port `3210`, peer `"Gateway"`
-- both: `secret` bytes `0x00..0x0f`, `address` bytes `0x20..0x2f`,
-  `pairing_token = 0x0003010000000003`
+- both: `secret` bytes `0x00..0x0f`, `address` bytes `0x20..0x2f`
 
 #### `datacenterUniqueTag`
 
@@ -467,10 +463,10 @@ These checks should be enforced even in high-performance implementations.
 - frames above 256 MiB and collection counts above 16384 (or above what the remaining bytes can
   encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
-- `advertisementPairing` and `subscriptionPairing` payloads must be exactly 55 + n bytes with
-  `version == 1`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
+- `advertisementPairing` and `subscriptionPairing` payloads must be exactly 47 + n bytes with
+  `version == 2`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
   1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit; startup pairing tails follow the same rules
-- `ContainerParameters` must start with `PRDPAR03`, carry at most 64 isolated child cgroup FDs of at
+- `ContainerParameters` must start with `PRDPAR04`, carry at most 64 isolated child cgroup FDs of at
   least 3, a `background_child_cgroup` of `-1` or at least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
   `1`-`5`, and end exactly after `task_attempt_number`
 - `singleHolder` payload length must be exactly 16 bytes, with `version == 2`, a `role` of `1`-`5`, `is_holder` of `0` or `1`, `reserved == 0`, and a nonzero `generation`

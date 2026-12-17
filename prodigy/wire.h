@@ -13,11 +13,11 @@
 #include <services/memfd.h>
 
 namespace ProdigyWire {
-// Startup 03 requires the background child descriptor in both forms.
-constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
+// Startup 04 retains the background child descriptor and uses named pairing tails.
+constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '4'};
 // The full (Bitsery) startup parameters, for wormholes, whiteholes and
 // stateful topology.  Each reader rejects the other's magic.
-constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '3'};
+constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '4'};
 constexpr static uint8_t credentialBundleMagic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static uint8_t credentialDeltaMagic[8] = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 // The one container credential acknowledgement: TLS identity results, then
@@ -1210,7 +1210,6 @@ static bool containerPairingFrameFor(uint64_t service, uint32_t peerShardGroup, 
   frame.port = port;
   frame.secret = secret;
   frame.address = address;
-  frame.pairingToken = service;
   return frame.role != 0 && frame.setPeerApplicationName(peerApplicationName.data(), peerApplicationName.size());
 }
 
@@ -1348,7 +1347,7 @@ static bool extractStartupPairings(Reader& reader, Vector<ProdigyPairingFrame>& 
   return true;
 }
 
-// PRDPAR03, field by field as the SDK contract (WIRE.md) lists it.
+// PRDPAR04, field by field as the SDK contract (WIRE.md) lists it.
 static bool serializeContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
@@ -1572,7 +1571,7 @@ static bool startupConditionalSlotValid(const ContainerParameters& parameters)
        topology.shardGroup == parameters.shardGroup);
 }
 
-// PRDPBF03 then the Bitsery ContainerParameters.
+// PRDPBF04 then the Bitsery ContainerParameters.
 static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();

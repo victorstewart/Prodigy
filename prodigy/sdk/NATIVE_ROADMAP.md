@@ -15,7 +15,7 @@ Complete.
 
 Complete for the currently defined container-facing topics.
 
-Switch neuron control-topic payloads to packed `WIRE_V2` encoding in C++:
+Switch neuron control-topic payloads to packed `WIRE_V3` encoding in C++:
 
 1. `resourceDelta` complete
 2. `advertisementPairing` complete
@@ -93,7 +93,7 @@ Deliverables:
 We are done when:
 
 - all six transport-agnostic language runtimes can parse `ContainerParameters`
-- all six can receive and emit every control topic defined in `WIRE_V2`
+- all six can receive and emit every control topic defined in `WIRE_V3`
 - all six pass the same fixture corpus
 - the legacy Ring-backed C++ implementation is verified against the same bytes
 - no language implementation depends on reproducing C++ alignment behavior

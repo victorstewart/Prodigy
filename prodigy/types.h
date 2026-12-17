@@ -15096,7 +15096,6 @@ static void serialize(S&& serializer, ProdigyPairingFrame& frame)
   serializer.value2b(frame.port);
   serializer.value16b(frame.secret);
   serializer.value16b(frame.address);
-  serializer.value8b(frame.pairingToken);
   serializer.value1b(frame.nameLength);
   if constexpr (reader)
   {

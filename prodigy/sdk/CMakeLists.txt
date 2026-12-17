@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(ProdigySDK VERSION 1.0.0 LANGUAGES C CXX)
+project(ProdigySDK VERSION 2.0.0 LANGUAGES C CXX)
 
 get_filename_component(PRODIGY_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 

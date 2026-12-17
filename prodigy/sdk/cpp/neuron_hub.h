@@ -24,9 +24,9 @@
 #include "prodigy_service_role.h"
 
 namespace ProdigySDK {
-constexpr inline char SDKVersion[] = "1.0.0";
-constexpr inline char WireSeries[] = "WIRE_V2";
-constexpr inline std::uint32_t WireProtocolVersion = 5;
+constexpr inline char SDKVersion[] = "2.0.0";
+constexpr inline char WireSeries[] = "WIRE_V3";
+constexpr inline std::uint32_t WireProtocolVersion = 6;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -221,9 +221,6 @@ struct Pairing {
   std::uint16_t port = 0;
   U128 secret {};
   U128 address {};
-  // Transitional and opaque. Only the Aegis pairing hash reads it;
-  // applications must not, and it will be removed.
-  std::uint64_t pairingToken = 0;
   std::string peerApplicationName;
 
   bool peerIs(std::string_view name, ServiceRole peerRole) const
@@ -610,7 +607,7 @@ constexpr static std::size_t wireTlsResumptionKeyEpochMinBytes = 73;       // u6
 constexpr static std::size_t wireTlsResumptionSnapshotMinBytes = 16;       // u64, string, array
 constexpr static std::size_t wireApplyResultMinBytes = 17;                 // string, u64, bool, string
 constexpr static std::size_t wireOwnServiceMinBytes = 7;                   // u8, u32, u16
-constexpr static std::size_t wirePairingTailMinBytes = 54;                 // fixed tail, 1-byte name
+constexpr static std::size_t wirePairingTailMinBytes = 46;                 // fixed tail, 1-byte name
 constexpr static std::size_t wireFlagMinBytes = 8;                         // u64
 
 static inline bool validMessageFrameSize(std::uint32_t frameSize)
@@ -619,19 +616,19 @@ static inline bool validMessageFrameSize(std::uint32_t frameSize)
          frameSize <= MaxMessageFrameBytes &&
          (frameSize % frameAlignment) == 0;
 }
-constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
+constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '4'};
 constexpr static std::array<std::uint8_t, 8> credentialBundleMagic = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialDeltaMagic = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 // The one container credential acknowledgement (TLS identity results, then
 // resumption results; either may be empty).
 constexpr static std::array<std::uint8_t, 8> credentialApplyAckMagic = {'P', 'R', 'D', 'C', 'A', 'C', '0', '1'};
 
-// The pairing body (topics 4 and 5): version u8 (1), activate u8 (0/1),
+// The pairing body (topics 4 and 5): version u8 (2), activate u8 (0/1),
 // role u8 (1-5), reserved u8 (0), serviceShardGroup u32, peerShardGroup u32,
-// port u16, secret u128, address u128, pairingToken u64, nameLength u8
+// port u16, secret u128, address u128, nameLength u8
 // (1-96), peerApplicationName.
-constexpr static std::uint8_t pairingFrameVersion = 1;
-constexpr static std::size_t pairingFrameFixedBytes = 55;
+constexpr static std::uint8_t pairingFrameVersion = 2;
+constexpr static std::size_t pairingFrameFixedBytes = 47;
 
 static inline std::uint32_t readU32LE(const std::uint8_t *data)
 {
@@ -1302,7 +1299,6 @@ static inline bool decodePairingTail(Reader& reader, Pairing& pairing)
          reader.u16(pairing.port) &&
          reader.u128(pairing.secret) &&
          reader.u128(pairing.address) &&
-         reader.u64(pairing.pairingToken) &&
          decodeApplicationName(reader, pairing.peerApplicationName);
 }
 
@@ -1324,7 +1320,6 @@ static inline void appendPairingTail(Bytes& output, const Pairing& pairing)
   appendU16LE(output, pairing.port);
   output.insert(output.end(), pairing.secret.begin(), pairing.secret.end());
   output.insert(output.end(), pairing.address.begin(), pairing.address.end());
-  appendU64LE(output, pairing.pairingToken);
   appendU8(output, std::uint8_t(pairing.peerApplicationName.size()));
   output.insert(output.end(), pairing.peerApplicationName.begin(), pairing.peerApplicationName.end());
 }
@@ -1717,7 +1712,7 @@ inline Result loadContainerParametersFromEnvOrArgv(
   return Result::argument;
 }
 
-// Strict pairing body decode (topics 4 and 5): version 1, activate 0 or 1,
+// Strict pairing body decode (topics 4 and 5): version 2, activate 0 or 1,
 // a role of 1-5, reserved 0, a valid peer name and no trailing byte.
 inline Result decodePairingPayload(const std::uint8_t *payload, std::size_t payloadSize, Pairing& pairing)
 {

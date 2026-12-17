@@ -25,7 +25,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
             0x00, 0x01,
          ],
       },
-      pairing_token: 0x2233_0000_0000_1001,
       peer_application_name: "Inventory".into(),
    };
 

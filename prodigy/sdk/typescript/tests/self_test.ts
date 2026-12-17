@@ -41,7 +41,7 @@ function encodeCurrentDemoContainerParameters(): Buffer
    }
 
    // A stateless member with no isolated cgroups, services or pairings.
-   parts.push(Buffer.from("PRDPAR03", "ascii"))
+   parts.push(Buffer.from("PRDPAR04", "ascii"))
    parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => index)))
    pushU32(1024)
    pushU32(2048)
@@ -89,7 +89,6 @@ function demoSubscriptionPairing(): sdk.SubscriptionPairing
          0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
       ])),
-      pairingToken: 0x2233000000001001n,
       peerApplicationName: "Inventory",
    }
 }
@@ -99,8 +98,8 @@ function demoSubscriptionPairing(): sdk.SubscriptionPairing
 // minimalElements gives a valid one (a role of 1-5 and a one-byte name).
 const limitParamsCollections: Array<[string, number]> = [
    ["ownServices", 7],
-   ["subscriptionPairings", 54],
-   ["advertisementPairings", 54],
+   ["subscriptionPairings", 46],
+   ["advertisementPairings", 46],
    ["flags", 8],
    ["tlsIdentities", 52],
    ["dnsSANs", 4],
@@ -129,10 +128,10 @@ function u32Bytes(value: number): Buffer
 
 function minimalPairingTail(): Buffer
 {
-   const tail = Buffer.alloc(54)
+   const tail = Buffer.alloc(46)
    tail[0] = sdk.ServiceRole.Clients
-   tail[52] = 1
-   tail[53] = 0x41
+   tail[44] = 1
+   tail[45] = 0x41
    return tail
 }
 
@@ -161,7 +160,7 @@ function encodeLimitContainerParameters(target: string, count: number, elements 
 {
    const minimum = new Map(limitParamsCollections)
    const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
-   const parts: Buffer[] = [Buffer.from("PRDPAR03", "ascii"), Buffer.alloc(16)]
+   const parts: Buffer[] = [Buffer.from("PRDPAR04", "ascii"), Buffer.alloc(16)]
    const scalars = Buffer.alloc(27)
    scalars.writeUInt32LE(1, 0)
    scalars.writeUInt32LE(1, 4)
@@ -306,8 +305,6 @@ function byteRange(first: number): Buffer
    return Buffer.from(Array.from({ length: 16 }, (_value, index) => first + index))
 }
 
-const PAIRING_TOKEN = 0x0003010000000003n
-
 function assertCanonicalPairing(
    pairing: sdk.Pairing,
    peerShardGroup: number,
@@ -320,7 +317,6 @@ function assertCanonicalPairing(
    assert.equal(pairing.port, 3210)
    assert.deepEqual(Buffer.from(pairing.secret.bytes), byteRange(0x00))
    assert.deepEqual(Buffer.from(pairing.address.bytes), byteRange(0x20))
-   assert.equal(pairing.pairingToken, PAIRING_TOKEN)
    assert.equal(pairing.peerApplicationName, peerApplicationName)
 }
 
@@ -331,12 +327,15 @@ function testPairings(parameters: sdk.ContainerParameters): void
 
    const subscriptionPayload = fixtureBytes("payload.subscription_pairing.activate.bin")
    const advertisementPayload = fixtureBytes("payload.advertisement_pairing.activate.bin")
-   assert.equal(subscriptionPayload.length, 64)
-   assert.equal(advertisementPayload.length, 62)
+   assert.equal(subscriptionPayload[0], 2)
+   assert.equal(subscriptionPayload.length, 56)
+   assert.equal(advertisementPayload.length, 54)
    const subscription = sdk.decodePairingPayload(subscriptionPayload)
    const advertisement = sdk.decodePairingPayload(advertisementPayload)
    assertCanonicalPairing(subscription, 2, "Inventory")
    assertCanonicalPairing(advertisement, sdk.NO_SHARD_GROUP, "Gateway")
+   assert.equal(sdk.AegisSession.fromSubscription(subscription).pairingHash(),
+      sdk.AegisSession.fromAdvertisement(advertisement).pairingHash())
    assert.deepEqual(sdk.encodePairingPayload(subscription), subscriptionPayload)
    assert.deepEqual(sdk.encodePairingPayload(advertisement), advertisementPayload)
    assert.deepEqual(sdk.parseMessageFrame(fixtureBytes("frame.subscription_pairing.activate.bin")),
@@ -354,13 +353,15 @@ function testPairings(parameters: sdk.ContainerParameters): void
    assert.equal(sdk.decodePairingPayload(sdk.encodePairingPayload({ ...subscription, peerApplicationName: longName })).peerApplicationName, longName)
 
    const mutated = (mutate: (bytes: Buffer) => Buffer): Buffer => mutate(Buffer.from(subscriptionPayload))
-   const withName = (name: Buffer): Buffer => Buffer.concat([subscriptionPayload.subarray(0, 54), Buffer.from([name.length]), name])
+   const withName = (name: Buffer): Buffer => Buffer.concat([subscriptionPayload.subarray(0, 46), Buffer.from([name.length]), name])
    const rejects: Array<[string, Buffer]> = [
       ["truncated", subscriptionPayload.subarray(0, subscriptionPayload.length - 1)],
-      ["fixed part only", subscriptionPayload.subarray(0, 54)],
+      ["fixed part only", subscriptionPayload.subarray(0, 46)],
       ["trailing byte", Buffer.concat([subscriptionPayload, Buffer.from([0])])],
       ["version 0", mutated((bytes) => { bytes[0] = 0; return bytes })],
-      ["version 2", mutated((bytes) => { bytes[0] = 2; return bytes })],
+      ["version 1", mutated((bytes) => { bytes[0] = 1; return bytes })],
+      ["retired layout", Buffer.concat([Buffer.from([1]), subscriptionPayload.subarray(1, 46),
+         Buffer.alloc(8), subscriptionPayload.subarray(46)])],
       ["activate 2", mutated((bytes) => { bytes[1] = 2; return bytes })],
       ["role 0", mutated((bytes) => { bytes[2] = 0; return bytes })],
       ["role 6", mutated((bytes) => { bytes[2] = 6; return bytes })],
@@ -794,9 +795,10 @@ function testResourceDelta(startup: sdk.ContainerParameters): void
 function testContainerParametersRejections(): void
 {
    const startup = fixtureBytes("startup.container_parameters.full.bin")
-   assert.equal(sdk.WIRE_SERIES, "WIRE_V2")
-   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 5)
-   for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPBF03"])
+   assert.equal(sdk.SDK_VERSION, "2.0.0")
+   assert.equal(sdk.WIRE_SERIES, "WIRE_V3")
+   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 6)
+   for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF03"])
    {
       const unsupported = Buffer.from(startup)
       unsupported.write(magic, 0, "ascii")
@@ -834,6 +836,10 @@ function testContainerParametersRejections(): void
 function testMalformedFixtures(): void
 {
    const manifest = JSON.parse(fixtureBytes("manifest.json").toString("utf8")) as {
+      manifestVersion: number
+      fixtureCorpusVersion: number
+      wireSeries: string
+      wireProtocolVersion: number
       malformed: Array<{ decoder: string, file: string, name: string, size: number }>
    }
    const decoders: Record<string, (bytes: Buffer) => unknown> = {
@@ -842,6 +848,10 @@ function testMalformedFixtures(): void
       singleHolderNotice: sdk.decodeSingleHolderNotice,
       statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
    }
+   assert.equal(manifest.manifestVersion, 2)
+   assert.equal(manifest.fixtureCorpusVersion, 8)
+   assert.equal(manifest.wireSeries, sdk.WIRE_SERIES)
+   assert.equal(manifest.wireProtocolVersion, sdk.WIRE_PROTOCOL_VERSION)
    assert.ok(manifest.malformed.length > 0)
    for (const entry of manifest.malformed)
    {

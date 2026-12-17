@@ -188,6 +188,9 @@ static void assertRetainedRecoveryRuntimeCidDriftPreservesLocalPlan(
   auto approved = approvedPlans;
   DeploymentPlan frozen = retainedRecoveryCidFixturePlan();
   assert(frozen.config.deploymentID() == deploymentID);
+  const auto& services = approvedPlans.find(deploymentID)->second;
+  frozen.subscriptions = services.subscriptions;
+  frozen.advertisements = services.advertisements;
   approved.insert_or_assign(deploymentID, frozen);
   auto retainedMachines = machines;
   for (auto& machine : retainedMachines)
@@ -1086,6 +1089,17 @@ int main()
   DeploymentPlan deployment = {};deployment.config.type=ApplicationType::stateless;deployment.config.applicationID=77;deployment.config.versionID=9;
   deployment.config.memoryMB=256;deployment.config.storageMB=128;deployment.config.nLogicalCores=1;
   const auto deploymentID=deployment.config.deploymentID();
+  const auto reserve = [&](uint16_t id, const String& name) {
+    snapshot.masterAuthority.reservedApplicationNamesByID.emplace(id, name);
+    snapshot.masterAuthority.reservedApplicationIDsByName.emplace(name, id);
+  };
+  reserve(77, "Inventory"_ctv);
+  reserve(78, "Catalog"_ctv);
+  reserve(79, "Gateway"_ctv);
+  deployment.subscriptions.emplace_back(MeshServices::generateStatefulService(78, MeshStatefulRole::clients),
+      ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  deployment.advertisements.emplace_back(MeshServices::generateStatelessService(77, MeshStatefulRole::clients),
+      ContainerState::scheduled, ContainerState::destroying, 6000);
   snapshot.masterAuthority.deploymentPlans[deploymentID]=deployment;
   plans=snapshot.masterAuthority.deploymentPlans;
   for(uint32_t i=1;i<=3;++i) {
@@ -1097,12 +1111,20 @@ int main()
     params.private6.network.is6=true;params.private6.cidr=128;
     std::memcpy(params.private6.network.v6,container_network_subnet6.value,11);
     params.private6.network.v6[11]=7;params.private6.network.v6[12]=0;params.private6.network.v6[13]=0;params.private6.network.v6[14]=i;params.private6.network.v6[15]=1;
+    params.applicationName.assign("Inventory"_ctv);
+    ContainerOwnService own = {};
+    own.role = uint8_t(ProdigySDK::ServiceRole::clients);
+    own.shardGroup = ProdigySDK::NoShardGroup;
+    own.port = 6000;
+    params.ownServices.push_back(own);
     for(uint64_t service=1;service<=16;++service) {
       ProdigyPairingFrame subscriptionPairing = {};subscriptionPairing.role=uint8_t(ProdigySDK::ServiceRole::clients);subscriptionPairing.secret=service;subscriptionPairing.address=service+100;
-      subscriptionPairing.pairingToken=(uint64_t(service)<<48)|(uint64_t(1)<<40);subscriptionPairing.port=uint16_t(5000+service);
+      subscriptionPairing.serviceShardGroup = subscriptionPairing.peerShardGroup = uint32_t(service - 1);
+      subscriptionPairing.port=uint16_t(5000+service);
       (void)subscriptionPairing.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Catalog"),7);
       params.subscriptionPairings.push_back(subscriptionPairing);
-      ProdigyPairingFrame advertisementPairing = subscriptionPairing;advertisementPairing.secret=service+200;advertisementPairing.address=service+300;advertisementPairing.port=0;
+      ProdigyPairingFrame advertisementPairing = subscriptionPairing;advertisementPairing.secret=service+200;advertisementPairing.address=service+300;advertisementPairing.port=6000;
+      advertisementPairing.serviceShardGroup = advertisementPairing.peerShardGroup = ProdigySDK::NoShardGroup;
       (void)advertisementPairing.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Gateway"),7);
       params.advertisementPairings.push_back(advertisementPairing);
     }

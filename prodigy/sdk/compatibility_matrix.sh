@@ -292,6 +292,18 @@ expect_equal(
    wire_protocol_version,
 )
 
+# The SDK is published in place. A local build can resolve an incorrect
+# module path when the examples repeat the same mistake.
+go_directory = (sdk / "go").relative_to(prodigy.parent).as_posix()
+go_major = sdk_version.split(".")[0]
+go_module = f"github.com/victorstewart/prodigy/{go_directory}/v{go_major}"
+expect_equal("Go module", capture("Go module", sdk / "go/go.mod", r"^module (\S+)$"), go_module)
+expect_equal("Go README", capture("Go README", sdk / "go/README.md", r"- Module path: `([^`]+)`"), go_module)
+expect_equal("Published Go module", capture("Published Go module", sdk / "PUBLISHING.md",
+             r"^(github\.com/\S+/go/v[0-9]+)$"), go_module)
+expect_equal("Go release tag", capture("Go release tag", sdk / "PUBLISHING.md", r"^(\S+/go/v[0-9]\S*)$"),
+             f"{go_directory}/v{sdk_version}")
+
 expect_equal(
    "go source sdkVersion",
    capture("go source sdkVersion", sdk / "go" / "neuron_hub.go", r'^\s*SDKVersion\s*=\s*"([^"]+)"$'),
@@ -461,7 +473,7 @@ run_check topic-fixture-coverage \
 run_check consumer-cmake \
    bash \
    -lc \
-   "consumer_dir='${TMP_DIR}/cmake-consumer' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKConsumer LANGUAGES CXX)' 'find_package(ProdigySDK REQUIRED CONFIG)' 'add_executable(consumer main.cpp)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkCpp)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/aegis_session.h>' '#include <prodigy/neuron_hub.h>' '#include <array>' '#include <cstdint>' 'int main()' '{' '   ProdigySDK::SubscriptionPairing pairing{};' '   pairing.secret = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};' '   pairing.pairingToken = 0x2233000000001001ULL;' '   auto session = ProdigySDK::AegisSession::fromSubscription(pairing);' '   ProdigySDK::Bytes frame;' '   const ProdigySDK::U128 nonce = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f};' '   if (session.encryptWithNonceInto(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(\"frame-one\"), sizeof(\"frame-one\") - 1), nonce, frame) != ProdigySDK::Result::ok)' '   {' '      return 1;' '   }' '   return frame.empty() ? 1 : 0;' '}' > \"\${consumer_dir}/main.cpp\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
+   "consumer_dir='${TMP_DIR}/cmake-consumer' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKConsumer LANGUAGES CXX)' 'find_package(ProdigySDK REQUIRED CONFIG)' 'add_executable(consumer main.cpp)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkCpp)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/aegis_session.h>' '#include <prodigy/neuron_hub.h>' '#include <array>' '#include <cstdint>' 'int main()' '{' '   ProdigySDK::SubscriptionPairing pairing{};' '   pairing.secret = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};' '   auto session = ProdigySDK::AegisSession::fromSubscription(pairing);' '   ProdigySDK::Bytes frame;' '   const ProdigySDK::U128 nonce = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f};' '   if (session.encryptWithNonceInto(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(\"frame-one\"), sizeof(\"frame-one\") - 1), nonce, frame) != ProdigySDK::Result::ok)' '   {' '      return 1;' '   }' '   return frame.empty() ? 1 : 0;' '}' > \"\${consumer_dir}/main.cpp\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
 
 consumer_dir="${TMP_DIR}/cmake-consumer-c"
 mkdir -p "${consumer_dir}"
@@ -511,7 +523,6 @@ int main(void)
    prodigy_u128 nonce;
    prodigy_bytes frame = {0};
    memcpy(pairing.secret.bytes, secret, sizeof(secret));
-   pairing.pairing_token = 0x2233000000001001ULL;
    session = prodigy_aegis_session_from_subscription(&pairing);
    memcpy(nonce.bytes, nonce_bytes, sizeof(nonce_bytes));
    if (prodigy_aegis_encrypt_with_nonce(&session, (const uint8_t *)"frame-one", sizeof("frame-one") - 1, &nonce, &frame) != PRODIGY_RESULT_OK)

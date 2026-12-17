@@ -19767,7 +19767,7 @@ int main(void)
     suite.expect(subscriptionPreserved, "container_parameters_roundtrip_preserves_subscription_pairings");
     if (subscriptionPreserved)
     {
-      uint64_t hash = AegisStream::generateSecretServiceHash(roundtrip.subscriptionPairings[0].secret, roundtrip.subscriptionPairings[0].pairingToken);
+      uint64_t hash = AegisStream::generateSecretHash(roundtrip.subscriptionPairings[0].secret);
       suite.expect(hash != 0, "container_parameters_roundtrip_subscription_pairing_hashes");
     }
     suite.expect(roundtrip.advertisementPairings.size() == 1 && roundtrip.advertisementPairings[0] == advertisement,

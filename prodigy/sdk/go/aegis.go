@@ -52,31 +52,26 @@ type AegisFrameHeader struct {
 
 type AegisSession struct {
 	Secret U128
-	// PairingToken is the pairing's transitional opaque token, hashed with
-	// the secret.
-	PairingToken uint64
-	Role         AegisRole
+	Role   AegisRole
 }
 
 func AegisSessionFromAdvertisement(pairing AdvertisementPairing) AegisSession {
 	return AegisSession{
-		Secret:       pairing.Secret,
-		PairingToken: pairing.PairingToken,
-		Role:         AegisRoleAdvertiser,
+		Secret: pairing.Secret,
+		Role:   AegisRoleAdvertiser,
 	}
 }
 
 func AegisSessionFromSubscription(pairing SubscriptionPairing) AegisSession {
 	return AegisSession{
-		Secret:       pairing.Secret,
-		PairingToken: pairing.PairingToken,
-		Role:         AegisRoleSubscriber,
+		Secret: pairing.Secret,
+		Role:   AegisRoleSubscriber,
 	}
 }
 
-// PairingHash is gxhash64(secret[16] || pairing_token[8], AegisPairingHashSeed).
+// PairingHash is gxhash64(secret[16], AegisPairingHashSeed).
 func (session AegisSession) PairingHash() uint64 {
-	return pairingHash24(session.Secret, session.PairingToken)
+	return pairingHash16(session.Secret)
 }
 
 func (session AegisSession) BuildTFOData(aux []byte) []byte {
@@ -202,20 +197,12 @@ func validateAegisFrameBytes(frameBytes int) error {
 	return nil
 }
 
-func pairingHash24(secret U128, pairingToken uint64) uint64 {
-	var input [24]byte
-	copy(input[:16], secret[:])
-	binary.LittleEndian.PutUint64(input[16:], pairingToken)
-
-	hashVector := gxhashPartialVector(input[:8], 8)
-	var block [16]byte
-	copy(block[:], input[8:])
-
-	compressed := aesEncryptLast(
-		hashVector,
-		aesEncrypt(aesEncrypt(block, gxhashRoundKey0), gxhashRoundKey1),
-	)
-
+func pairingHash16(secret U128) uint64 {
+	// gxhash folds the input length into each byte of a single vector.
+	compressed := [16]byte(secret)
+	for index := range compressed {
+		compressed[index] += 16
+	}
 	state := aesEncrypt(compressed, gxhashSeedVector(AegisPairingHashSeed))
 	state = aesEncrypt(state, gxhashRoundKey0)
 	state = aesEncrypt(state, gxhashRoundKey1)
@@ -242,15 +229,6 @@ func gxhashKeyBlock(offset int) [16]byte {
 		binary.LittleEndian.PutUint32(out[index*4:], keys[offset+index])
 	}
 
-	return out
-}
-
-func gxhashPartialVector(data []byte, length byte) [16]byte {
-	var out [16]byte
-	copy(out[:], data)
-	for index := range out {
-		out[index] += length
-	}
 	return out
 }
 

@@ -23,7 +23,6 @@ class AegisSessionTest(unittest.TestCase):
          port=3210,
          secret=U128(bytes(range(0x10, 0x20))),
          address=U128(bytes.fromhex("fd420000000000000000000000000001")),
-         pairing_token=0x2233000000001001,
          peer_application_name="Inventory",
       )
       session = AegisSession.from_subscription(pairing)

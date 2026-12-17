@@ -1332,15 +1332,12 @@ static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
 }
 
 // The in-tree hub hands a pairing to the application by peer name, role and
-// shard groups, then (transitionally) by its numeric token; single-holder
-// status is kept per (role, shard group).
+// shard groups. Single-holder status is kept per (role, shard group).
 class PairingHubDispatch final : public NeuronHubDispatch {
 public:
 
   Vector<ProdigyPairingFrame> advertisements;
   Vector<ProdigyPairingFrame> subscriptions;
-  Vector<uint64_t> numericAdvertisementTokens;
-  Vector<uint64_t> numericSubscriptionTokens;
   uint32_t singleHolderCalls = 0;
   uint8_t lastRole = 0;
   uint32_t lastShardGroup = 0;
@@ -1358,16 +1355,6 @@ public:
   void subscriptionPairing(const ProdigyPairingFrame& pairing) override
   {
     subscriptions.push_back(pairing);
-  }
-
-  void numericAdvertisementPairing(uint128_t, uint128_t, uint64_t pairingToken, bool) override
-  {
-    numericAdvertisementTokens.push_back(pairingToken);
-  }
-
-  void numericSubscriptionPairing(uint128_t, uint128_t, uint64_t pairingToken, uint16_t, bool) override
-  {
-    numericSubscriptionTokens.push_back(pairingToken);
   }
 
   void singleHolder(uint8_t role, uint32_t shardGroup, uint64_t generation, bool isHolder) override
@@ -1430,8 +1417,12 @@ static void testNeuronHubDispatchesPairingsByNameAndRole(TestSuite& suite)
                    dispatch.subscriptions[0].nameLength == 9 &&
                    memcmp(dispatch.subscriptions[0].peerApplicationName.data(), "Inventory", 9) == 0,
                "neuron_hub_subscription_dispatches_by_name_role_and_group");
-  suite.expect(dispatch.numericSubscriptionTokens.size() == 1 && dispatch.numericSubscriptionTokens[0] == inventoryClients,
-               "neuron_hub_subscription_transitional_bridge_carries_the_token");
+  suite.expect(payload.size() == 47 + 9 && payload[0] == 2 && dispatch.advertisements.empty(),
+               "neuron_hub_subscription_uses_only_the_named_v2_frame");
+  String retired = payload;
+  retired[0] = char(1);
+  deliver(ContainerTopic::subscriptionPairing, retired);
+  suite.expect(dispatch.subscriptions.size() == 1, "neuron_hub_rejects_retired_pairing_version");
 
   suite.expect(ProdigyWire::containerPairingFrameFor(AdvertisementPairing(7, 9, inventoryClients, ProdigySDK::NoShardGroup, "Gateway"_ctv),
                                                      3210, false, frame) &&
@@ -1442,13 +1433,15 @@ static void testNeuronHubDispatchesPairingsByNameAndRole(TestSuite& suite)
                    dispatch.advertisements[0].activate == false &&
                    dispatch.advertisements[0].peerShardGroup == ProdigySDK::NoShardGroup &&
                    memcmp(dispatch.advertisements[0].peerApplicationName.data(), "Gateway", 7) == 0 &&
-                   dispatch.numericAdvertisementTokens.size() == 1,
+                   dispatch.advertisements[0].role == uint8_t(ProdigySDK::ServiceRole::clients) &&
+                   dispatch.advertisements[0].serviceShardGroup == 2 && dispatch.advertisements[0].port == 3210 &&
+                   dispatch.subscriptions.size() == 1,
                "neuron_hub_advertisement_dispatches_the_subscribers_name");
 
   String malformed = payload;
   malformed[2] = char(6);
   deliver(ContainerTopic::advertisementPairing, malformed);
-  suite.expect(dispatch.advertisements.size() == 1 && dispatch.numericAdvertisementTokens.size() == 1,
+  suite.expect(dispatch.advertisements.size() == 1 && dispatch.subscriptions.size() == 1,
                "neuron_hub_never_dispatches_a_slot_6_pairing");
 
   ProdigySingleHolderNotice notice = {};
@@ -1545,22 +1538,24 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
   suite.expect(fromBrain(NeuronTopic::advertisementPairing, advertisement) &&
                    told(ContainerTopic::advertisementPairing, frame) && frame.activate && named(frame, "Gateway") &&
                    frame.role == clients && frame.serviceShardGroup == 2 && frame.peerShardGroup == ProdigySDK::NoShardGroup &&
-                   frame.port == 3210 && frame.pairingToken == inventoryClients,
+                   frame.port == 3210 && frame.secret == advertisement.secret && frame.address == advertisement.address,
                "neuron_advertiser_is_told_the_subscribers_application");
 
   // The same pairing at a reseed names the subscriber too, never the member.
   ContainerParameters parameters = {};
   suite.expect(prodigyFillContainerStartupIdentity(member.plan, true, parameters) &&
-                   parameters.advertisementPairings.size() == 1 && named(parameters.advertisementPairings[0], "Gateway"),
+                   parameters.advertisementPairings.size() == 1 && parameters.advertisementPairings[0] == frame,
                "neuron_startup_advertiser_frame_names_the_subscriber");
 
   // The Brain's unnamed withdrawal repeats the held peer.
+  ProdigyPairingFrame expectedWithdrawal = frame;
+  expectedWithdrawal.activate = false;
   ProdigyWire::NeuronPairingControl withdrawal = advertisement;
   withdrawal.activate = false;
   withdrawal.peerApplicationName.clear();
   withdrawal.peerShardGroup = ProdigySDK::NoShardGroup;
   suite.expect(fromBrain(NeuronTopic::advertisementPairing, withdrawal) &&
-                   told(ContainerTopic::advertisementPairing, frame) && frame.activate == false && named(frame, "Gateway") &&
+                   told(ContainerTopic::advertisementPairing, frame) && frame == expectedWithdrawal &&
                    ContainerPlan::findPairing(member.plan.advertisementPairings,
                                               AdvertisementPairing(advertisement.secret, advertisement.address, inventoryClients)) == nullptr,
                "neuron_withdrawal_repeats_the_held_peer_name");
@@ -1575,6 +1570,10 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
                    told(ContainerTopic::subscriptionPairing, frame) && named(frame, "Inventory") &&
                    frame.role == clients && frame.serviceShardGroup == 2 && frame.peerShardGroup == 2 && frame.port == 3210,
                "neuron_subscriber_is_told_inventory_clients_group_2_of_group_2");
+  suite.expect(prodigyFillContainerStartupIdentity(member.plan, true, parameters) &&
+                   parameters.advertisementPairings.empty() && parameters.subscriptionPairings.size() == 1 &&
+                   parameters.subscriptionPairings[0] == frame,
+               "neuron_startup_matches_the_live_subscription_after_advertisement_withdrawal");
 
   // An activation the container cannot be told is refused as a whole: no
   // plan change, no frame. The handler is reached directly, past ingress.

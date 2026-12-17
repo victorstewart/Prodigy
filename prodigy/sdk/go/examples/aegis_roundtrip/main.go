@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 
-	neuronhub "github.com/victorstewart/prodigy/sdk/go"
+	neuronhub "github.com/victorstewart/prodigy/prodigy/sdk/go/v2"
 )
 
 func main() {
@@ -25,7 +25,6 @@ func main() {
 			0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 		},
-		PairingToken:        0x2233000000001001,
 		PeerApplicationName: "Inventory",
 	}
 	// The advertiser's half of the same pairing names the subscriber's

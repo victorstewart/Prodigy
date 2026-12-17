@@ -127,6 +127,32 @@ static void testRuntimeConfig(TestSuite& suite)
                     endpointsAreExact(config.backend.tcpBinds),
                 "dns_config_builds_two_freebind_endpoints_per_transport_family");
 
+   ProdigyPairingFrame subscriber = {};
+   subscriber.activate = true;
+   subscriber.role = uint8_t(ProdigySDK::ServiceRole::clients);
+   subscriber.peerShardGroup = 2;
+   subscriber.port = 5353;
+   subscriber.secret = 1;
+   subscriber.address = 2;
+   suite.expect(subscriber.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Gateway"), 7) &&
+                    config.acceptsAdvertisement(subscriber),
+                "dns_advertisement_accepts_a_named_sharded_subscriber");
+   subscriber.activate = false;
+   suite.expect(config.acceptsAdvertisement(subscriber),
+                "dns_advertisement_accepts_the_same_subscriber_withdrawal");
+   subscriber.serviceShardGroup = 2;
+   suite.expect(!config.acceptsAdvertisement(subscriber),
+                "dns_advertisement_distinguishes_subscriber_and_service_groups");
+   subscriber.serviceShardGroup = ProdigySDK::NoShardGroup;
+   subscriber.role = uint8_t(ProdigySDK::ServiceRole::siblings);
+   suite.expect(!config.acceptsAdvertisement(subscriber), "dns_advertisement_rejects_wrong_role");
+   subscriber.role = uint8_t(ProdigySDK::ServiceRole::clients);
+   subscriber.port = 5354;
+   suite.expect(!config.acceptsAdvertisement(subscriber), "dns_advertisement_rejects_wrong_service_port");
+   subscriber.port = 5353;
+   subscriber.nameLength = 0;
+   suite.expect(!config.acceptsAdvertisement(subscriber), "dns_advertisement_rejects_unnamed_subscriber");
+
    ContainerParameters missing = validParameters();
    missing.whiteholes.pop_back();
    suite.expect(ProdigyDns::configure(missing, config) == false,
@@ -166,6 +192,10 @@ static void testRuntimeConfig(TestSuite& suite)
    suite.expect(ProdigyDns::configure(wrongService, config) == false,
                 "dns_config_rejects_non_platform_service");
 
+   ContainerParameters wrongGroup = validParameters();
+   wrongGroup.ownServices[0].shardGroup = 0;
+   suite.expect(!ProdigyDns::configure(wrongGroup, config), "dns_config_rejects_sharded_service");
+
    ContainerParameters wrongName = validParameters();
    wrongName.applicationName.assign("Gateway"_ctv);
    suite.expect(ProdigyDns::configure(wrongName, config) == false,
@@ -183,7 +213,6 @@ static void testRuntimeConfig(TestSuite& suite)
    subscription.port = 5353;
    subscription.secret = 1;
    subscription.address = 2;
-   subscription.pairingToken = MeshRegistry::DNS::resolver;
    (void)subscription.setPeerApplicationName(reinterpret_cast<const uint8_t *>("DNS"), 3);
    subscribed.subscriptionPairings.push_back(subscription);
    suite.expect(ProdigyDns::configure(subscribed, config) == false,
@@ -228,6 +257,9 @@ static void testSessionIdentity(TestSuite& suite)
                 "dns_session_rejects_wrong_application");
    echo = expected;
    echo.phase = ProdigyDns::Wire::SessionPhase::applicationEcho;
+   echo.service += 1;
+   suite.expect(!ProdigyDns::exactSessionEcho(expected, echo), "dns_session_rejects_wrong_service");
+   echo.service = expected.service;
    echo.generation += 1;
    suite.expect(ProdigyDns::exactSessionEcho(expected, echo) == false,
                 "dns_session_rejects_wrong_generation");

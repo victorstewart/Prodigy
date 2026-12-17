@@ -7563,9 +7563,9 @@ static bool mothershipRemoteRuntimeRecoveryLocal(const String& root, const Strin
             NeuronContainerBootstrap left={},right={};
             require(plan!=snapshot.masterAuthority.deploymentPlans.end() &&
                     prodigyBuildRetainedContainerBootstrap(plan->second,parameters,captured.census.machineFragment,
-                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],left,failure) &&
+                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],left,failure,&snapshot.masterAuthority) &&
                     prodigyBuildRetainedContainerBootstrap(plan->second,prior.census.parameters[index],captured.census.machineFragment,
-                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],right,failure) &&
+                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],right,failure,&priorSnapshot.masterAuthority) &&
                     prodigyPersistentRetainedBootstrapEqual(left,right),"runtime recovery partial capture parameters changed");
           }
           require(prodigyComputeSHA256Hex(captured.snapshotBytes,proof.snapshotSHA256,failure),"runtime recovery retained source digest failed");
@@ -7678,9 +7678,9 @@ static bool mothershipRemoteRuntimeRecoveryLocal(const String& root, const Strin
         NeuronContainerBootstrap left={},right={};
         require(plan!=snapshot.masterAuthority.deploymentPlans.end() &&
                 prodigyBuildRetainedContainerBootstrap(plan->second,parameters,census.machine.machineFragment,
-                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],left,failure) &&
+                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],left,failure,&snapshot.masterAuthority) &&
                 prodigyBuildRetainedContainerBootstrap(plan->second,requested,census.machine.machineFragment,
-                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],right,failure) &&
+                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],right,failure,&snapshot.masterAuthority) &&
                 prodigyPersistentRetainedBootstrapEqual(left,right),"runtime recovery requested local parameters differ from live memfd");
       }
       if(mode=="prepare-startup"_ctv || mode=="finalize-startup"_ctv || mode=="verify-prepared"_ctv) {

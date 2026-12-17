@@ -531,7 +531,7 @@ static ContainerOwnService makeOwnService(uint8_t role, uint32_t shardGroup, uin
 }
 
 static ProdigyPairingFrame makePairingFrame(uint8_t role, uint32_t serviceShardGroup, uint32_t peerShardGroup, uint16_t port,
-                                            uint128_t secret, uint128_t address, uint64_t pairingToken, const char *peer)
+                                            uint128_t secret, uint128_t address, const char *peer)
 {
   ProdigyPairingFrame frame = {};
   frame.activate = true;
@@ -541,7 +541,6 @@ static ProdigyPairingFrame makePairingFrame(uint8_t role, uint32_t serviceShardG
   frame.port = port;
   frame.secret = secret;
   frame.address = address;
-  frame.pairingToken = pairingToken;
   (void)frame.setPeerApplicationName(reinterpret_cast<const uint8_t *>(peer), strlen(peer));
   return frame;
 }
@@ -580,12 +579,11 @@ static ContainerParameters makeContainerParameters(void)
   parameters.applicationName.assign("Inventory"_ctv);
   parameters.ownServices.push_back(makeOwnService(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup, 19'111));
   parameters.ownServices.push_back(makeOwnService(uint8_t(ProdigySDK::ServiceRole::siblings), ProdigySDK::NoShardGroup, 19'112));
-  parameters.subscriptionPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), 2, 2, 3210, 11, 12,
-                                                             0x0003010000000003ULL, "Catalog"));
+  parameters.subscriptionPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), 2, 2, 3210, 11, 12, "Catalog"));
   parameters.subscriptionPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup,
-                                                             ProdigySDK::NoShardGroup, 6543, 21, 22, 0x0004010000000000ULL, "Ledger"));
+                                                             ProdigySDK::NoShardGroup, 6543, 21, 22, "Ledger"));
   parameters.advertisementPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup,
-                                                              ProdigySDK::NoShardGroup, 19'111, 31, 32, 0x0005010000000000ULL, "Gateway"));
+                                                              ProdigySDK::NoShardGroup, 19'111, 31, 32, "Gateway"));
   parameters.private6 = IPPrefix("fd00::10", true, 64);
   parameters.justCrashed = true;
   parameters.datacenterUniqueTag = 17;
@@ -2126,26 +2124,26 @@ static bool everyTruncationRejected(const String& bytes, auto&& decode)
 static void testPairingByNameWire(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
-  constexpr uint64_t token = 0x0003010000000003ULL; // application 3, clients, shard group 2
-  static_assert(prodigyPairingServiceRole(token) == uint8_t(ProdigySDK::ServiceRole::clients));
-  static_assert(prodigyPairingServiceShardGroup(token) == 2);
-  static_assert(prodigyPairingFrameFixedBytes == 55 && prodigyStartupPairingFixedBytes == 53);
+  constexpr uint64_t service = 0x0003010000000003ULL; // application 3, clients, shard group 2
+  static_assert(prodigyPairingServiceRole(service) == uint8_t(ProdigySDK::ServiceRole::clients));
+  static_assert(prodigyPairingServiceShardGroup(service) == 2);
+  static_assert(prodigyPairingFrameVersion == 2 && prodigyPairingFrameFixedBytes == 47 && prodigyStartupPairingFixedBytes == 45);
 
-  SubscriptionPairing subscription(fixtureByteRange(0x00), fixtureByteRange(0x20), token, 3210, 2, "Inventory"_ctv);
+  SubscriptionPairing subscription(fixtureByteRange(0x00), fixtureByteRange(0x20), service, 3210, 2, "Inventory"_ctv);
   ProdigyPairingFrame subscriptionFrame = {};
   String subscriptionPayload;
   suite.expect(ProdigyWire::containerPairingFrameFor(subscription, true, subscriptionFrame) &&
                    prodigyEncodePairingFrame(subscriptionFrame, subscriptionPayload) &&
-                   subscriptionPayload.size() == 55 + 9 &&
+                   subscriptionPayload.size() == 47 + 9 &&
                    subscriptionPayload.equals(readSDKFixture("payload.subscription_pairing.activate.bin")),
                "pairing_subscription_frame_matches_sdk_fixture_bytes");
 
-  AdvertisementPairing advertisement(fixtureByteRange(0x00), fixtureByteRange(0x20), token, ProdigySDK::NoShardGroup, "Gateway"_ctv);
+  AdvertisementPairing advertisement(fixtureByteRange(0x00), fixtureByteRange(0x20), service, ProdigySDK::NoShardGroup, "Gateway"_ctv);
   ProdigyPairingFrame advertisementFrame = {};
   String advertisementPayload;
   suite.expect(ProdigyWire::containerPairingFrameFor(advertisement, 3210, true, advertisementFrame) &&
                    prodigyEncodePairingFrame(advertisementFrame, advertisementPayload) &&
-                   advertisementPayload.size() == 55 + 7 &&
+                   advertisementPayload.size() == 47 + 7 &&
                    advertisementPayload.equals(readSDKFixture("payload.advertisement_pairing.activate.bin")),
                "pairing_advertisement_frame_matches_sdk_fixture_bytes");
 
@@ -2173,11 +2171,11 @@ static void testPairingByNameWire(TestSuite& suite)
     suite.expect(!decodeFrame(reinterpret_cast<const uint8_t *>(tailed.data()), tailed.size()),
                  "pairing_frame_rejects_trailing_bytes");
   }
-  suite.expect(!mutated(0, 0) && !mutated(0, 2), "pairing_frame_rejects_unknown_versions");
+  suite.expect(!mutated(0, 0) && !mutated(0, 1) && !mutated(0, 3), "pairing_frame_rejects_unknown_versions");
   suite.expect(!mutated(1, 2), "pairing_frame_rejects_activate_above_one");
   suite.expect(!mutated(2, 0) && !mutated(2, 6) && !mutated(2, 255), "pairing_frame_rejects_roles_0_6_255");
   suite.expect(!mutated(3, 1), "pairing_frame_rejects_nonzero_reserved");
-  suite.expect(!mutated(55, ' ') && !mutated(55, 0) && !mutated(54, 0) && !mutated(54, 97),
+  suite.expect(!mutated(47, ' ') && !mutated(47, 0) && !mutated(46, 0) && !mutated(46, 97),
                "pairing_frame_rejects_bad_names");
 
   // A pairing outside the five roles (topologyBridge, slot 6) or with no
@@ -2186,8 +2184,8 @@ static void testPairingByNameWire(TestSuite& suite)
   suite.expect(!ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, bridge, 7, 2, "Inventory"_ctv), true, subscriptionFrame) &&
                    !ProdigyWire::containerPairingFrameFor(AdvertisementPairing(1, 2, bridge, 2, "Inventory"_ctv), 7, true, advertisementFrame),
                "pairing_on_slot_6_is_never_framed");
-  suite.expect(!ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, token, 7, 2, String()), true, subscriptionFrame) &&
-                   !ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, token, 7, 2, "Bad Name"_ctv), true, subscriptionFrame),
+  suite.expect(!ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, service, 7, 2, String()), true, subscriptionFrame) &&
+                   !ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, service, 7, 2, "Bad Name"_ctv), true, subscriptionFrame),
                "pairing_without_a_valid_peer_name_is_never_framed");
 
   // Ingress validates both topics in the new layout, Neuron to container only.
@@ -2211,7 +2209,7 @@ static void testPairingByNameWire(TestSuite& suite)
   ProdigyWire::NeuronPairingControl control = {};
   control.secret = 0x11;
   control.address = 0x22;
-  control.service = token;
+  control.service = service;
   control.port = 3210;
   control.peerShardGroup = 2;
   control.peerApplicationName.assign("Inventory"_ctv);
@@ -2224,7 +2222,7 @@ static void testPairingByNameWire(TestSuite& suite)
                    uint8_t(controlPayload[46]) == 9 && uint8_t(controlPayload[56]) == 1 && uint8_t(controlPayload[57]) == 1 &&
                    ProdigyWire::deserializeNeuronPairingControlPayload(
                        reinterpret_cast<const uint8_t *>(controlPayload.data()), controlPayload.size(), decodedControl) &&
-                   decodedControl.service == token && decodedControl.peerShardGroup == 2 &&
+                   decodedControl.service == service && decodedControl.peerShardGroup == 2 &&
                    decodedControl.peerApplicationName.equals("Inventory"_ctv) && decodedControl.replayRuntime,
                "pairing_control_round_trips_with_peer_name_and_replay");
   auto decodeControl = [](const uint8_t *bytes, uint64_t size) {
@@ -2306,10 +2304,10 @@ static void testSingleHolderWire(TestSuite& suite)
                "single_holder_v2_accepted_by_hub");
 }
 
-// PRDPAR03 is the compact startup form: the container is told its own name,
-// roles and groups, own services and pairing tails.  PRDPBF03 prefixes the
+// PRDPAR04 is the compact startup form: the container is told its own name,
+// roles and groups, own services and pairing tails.  PRDPBF04 prefixes the
 // full Bitsery form; each reader rejects the other's magic.
-static void testStartupChildControls03(TestSuite& suite)
+static void testStartupChildControls04(TestSuite& suite)
 {
   ContainerParameters parameters = {};
   parameters.applicationName.assign("Inventory"_ctv);
@@ -2321,6 +2319,10 @@ static void testStartupChildControls03(TestSuite& suite)
   parameters.nLogicalCores = 2;
   parameters.neuronFD = 68;
   parameters.backgroundChildCgroup = 67;
+  const auto clients = uint8_t(ProdigySDK::ServiceRole::clients);
+  parameters.ownServices.push_back(makeOwnService(clients, ProdigySDK::NoShardGroup, 19111));
+  parameters.subscriptionPairings.push_back(makePairingFrame(clients, 2, 2, 3210, 11, 12, "Catalog"));
+  parameters.advertisementPairings.push_back(makePairingFrame(clients, ProdigySDK::NoShardGroup, 4, 19111, 13, 14, "Gateway"));
   constexpr int32_t marker = 0x51525354;
   for (int32_t fd = 3; fd < 66; ++fd) parameters.isolatedChildCgroups.push_back(fd);
   parameters.isolatedChildCgroups.push_back(marker);
@@ -2331,15 +2333,22 @@ static void testStartupChildControls03(TestSuite& suite)
     String bytes;
     ContainerParameters decoded = {};
     const bool encoded = encode(bytes, parameters);
-    suite.expect(encoded && bytes.size() >= 8 && !std::memcmp(bytes.data(), full ? "PRDPBF03" : "PRDPAR03", 8) &&
+    suite.expect(encoded && bytes.size() >= 8 && !std::memcmp(bytes.data(), full ? "PRDPBF04" : "PRDPAR04", 8) &&
                      ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
                      decoded.isolatedChildCgroups == parameters.isolatedChildCgroups &&
                      decoded.backgroundChildCgroup == 67 && decoded.neuronFD == 68 &&
+                     decoded.subscriptionPairings == parameters.subscriptionPairings &&
+                     decoded.advertisementPairings == parameters.advertisementPairings &&
                      decoded.taskAttemptNumber == 7 && decoded.deploymentID == parameters.deploymentID,
-                 "startup_03_preserves_64_child_descriptors_and_task_identity");
+                 "startup_04_preserves_64_child_descriptors_and_task_identity");
     if (!encoded) continue;
+    String retired = bytes;
+    retired[7] = '3';
+    ContainerParameters rejectedVersion = {};
+    suite.expect(!ProdigyWire::deserializeStartupContainerParameters(retired, rejectedVersion),
+                 "startup_04_rejects_retired_pairing_layout");
     auto *slot = static_cast<uint8_t *>(memmem(bytes.data(), bytes.size(), &marker, sizeof(marker)));
-    suite.expect(slot != nullptr, "startup_03_last_isolated_child_present");
+    suite.expect(slot != nullptr, "startup_04_last_isolated_child_present");
     if (!slot) continue;
     for (int32_t bad : {-2, -1, 0, 1, 2})
     {
@@ -2348,15 +2357,15 @@ static void testStartupChildControls03(TestSuite& suite)
       String rejected;
       std::memcpy(slot, &bad, sizeof(bad));
       suite.expect(!encode(rejected, invalid) && rejected.size() == 0,
-                   "startup_03_writers_refuse_invalid_isolated_child");
+                   "startup_04_writers_refuse_invalid_isolated_child");
       suite.expect(!ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
                        decoded.isolatedChildCgroups == parameters.isolatedChildCgroups &&
                        decoded.backgroundChildCgroup == 67,
-                   "startup_03_refuses_invalid_isolated_child_without_partial_publication");
+                   "startup_04_refuses_invalid_isolated_child_without_partial_publication");
     }
     ContainerParameters oversized = parameters;
     oversized.isolatedChildCgroups.push_back(69);
-    suite.expect(!encode(bytes, oversized) && bytes.size() == 0, "startup_03_refuses_a_65th_child");
+    suite.expect(!encode(bytes, oversized) && bytes.size() == 0, "startup_04_refuses_a_65th_child");
 
     ContainerParameters next = parameters;
     next.isolatedChildCgroups.clear();
@@ -2365,17 +2374,17 @@ static void testStartupChildControls03(TestSuite& suite)
     suite.expect(encode(bytes, next) && ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
                      decoded.isolatedChildCgroups.empty() && decoded.backgroundChildCgroup == -1 &&
                      decoded.taskAttemptNumber == 8 && decoded.uuid == parameters.uuid && decoded.neuronFD == 68,
-                 "startup_03_replaces_prior_child_controls_in_reused_output");
+                 "startup_04_replaces_prior_child_controls_in_reused_output");
   }
 }
 
-static void testStartupParametersV3(TestSuite& suite)
+static void testStartupParametersV4(TestSuite& suite)
 {
   const String fixture = readSDKFixture("startup.container_parameters.full.bin");
   ContainerParameters decoded = {};
-  suite.expect(fixture.size() > 8 && std::memcmp(fixture.data(), "PRDPAR03", 8) == 0 &&
+  suite.expect(fixture.size() > 8 && std::memcmp(fixture.data(), "PRDPAR04", 8) == 0 &&
                    ProdigyWire::deserializeContainerParameters(fixture, decoded),
-               "startup_v3_decodes_sdk_fixture");
+               "startup_v4_decodes_sdk_fixture");
   suite.expect(decoded.applicationName.equals("Inventory"_ctv) && decoded.ownRoles == 0x16 && decoded.shardGroup == 2 &&
                    decoded.shardGroups == 4 && decoded.ownServices.size() == 2 &&
                    decoded.ownServices[0].role == uint8_t(ProdigySDK::ServiceRole::clients) && decoded.ownServices[0].port == 3210 &&
@@ -2387,7 +2396,7 @@ static void testStartupParametersV3(TestSuite& suite)
                    decoded.deploymentID == 0x0005000000000009ULL && decoded.taskAttemptNumber == 1 &&
                    decoded.isolatedChildCgroups.size() == 1 && decoded.isolatedChildCgroups[0] == 7 &&
                    decoded.backgroundChildCgroup == 8,
-               "startup_v3_fixture_fields");
+               "startup_v4_fixture_fields");
   // backgroundChildCgroup is -1 or an FD of at least 3 in both startup
   // forms: each writer refuses, and each reader rejects, anything else.
   {
@@ -2464,14 +2473,14 @@ static void testStartupParametersV3(TestSuite& suite)
                    std::memcmp(reencoded.data(), fixture.data(), ownedPrefix) == 0 &&
                    std::memcmp(reencoded.data() + reencoded.size() - 12, fixture.data() + fixture.size() - 12, 12) == 0 &&
                    ProdigyWire::deserializeContainerParameters(reencoded, redecoded) && equalContainerParameters(decoded, redecoded),
-               "startup_v3_reencodes_sdk_fixture_bytes");
+               "startup_v4_reencodes_sdk_fixture_bytes");
   ContainerParameters ignored = {};
   suite.expect(everyTruncationRejected(fixture, [&](const uint8_t *bytes, uint64_t size) {
                  String view = {};
                  view.assign(bytes, size);
                  return ProdigyWire::deserializeContainerParameters(view, ignored);
                }),
-               "startup_v3_rejects_every_truncation");
+               "startup_v4_rejects_every_truncation");
   auto rejectsRetiredStartup = [&](String bytes, char version) {
     if (bytes.size() < 8) return false;
     bytes[7] = version;
@@ -2481,11 +2490,12 @@ static void testStartupParametersV3(TestSuite& suite)
   };
   suite.expect(rejectsRetiredStartup(fixture, '1'), "startup_rejects_prdpar01");
   suite.expect(rejectsRetiredStartup(fixture, '2'), "startup_rejects_prdpar02");
+  suite.expect(rejectsRetiredStartup(fixture, '3'), "startup_rejects_prdpar03");
 
   // The application name sits after the isolated cgroups, the background
   // child cgroup and three fds.
   const uint64_t nameOffset = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 4 + 4 + 4 + 4;
-  suite.expect(uint8_t(fixture[nameOffset]) == 9 && fixture[nameOffset + 1] == 'I', "startup_v3_name_offset");
+  suite.expect(uint8_t(fixture[nameOffset]) == 9 && fixture[nameOffset + 1] == 'I', "startup_v4_name_offset");
   auto mutated = [&](uint64_t offset, uint8_t value) {
     String bytes = fixture;
     bytes[offset] = char(value);
@@ -2495,20 +2505,20 @@ static void testStartupParametersV3(TestSuite& suite)
   const uint64_t rolesOffset = nameOffset + 1 + 9;
   const uint64_t firstOwnRoleOffset = rolesOffset + 1 + 4 + 4 + 4;
   suite.expect(!mutated(nameOffset + 1, ' ') && !mutated(nameOffset, 0) && !mutated(nameOffset, 97),
-               "startup_v3_rejects_bad_application_names");
+               "startup_v4_rejects_bad_application_names");
   suite.expect(!mutated(rolesOffset, 0x01) && !mutated(rolesOffset, 0x40) && !mutated(rolesOffset, 0x80),
-               "startup_v3_rejects_own_role_bits_outside_1_to_5");
+               "startup_v4_rejects_own_role_bits_outside_1_to_5");
   suite.expect(!mutated(firstOwnRoleOffset, 0) && !mutated(firstOwnRoleOffset, 6) && !mutated(firstOwnRoleOffset, 255),
-               "startup_v3_rejects_own_service_roles_0_6_255");
+               "startup_v4_rejects_own_service_roles_0_6_255");
   const uint64_t firstSubscriptionRoleOffset = firstOwnRoleOffset + 2 * (1 + 4 + 2) + 4;
   suite.expect(uint8_t(fixture[firstSubscriptionRoleOffset]) == uint8_t(ProdigySDK::ServiceRole::clients) &&
                    !mutated(firstSubscriptionRoleOffset, 0) && !mutated(firstSubscriptionRoleOffset, 6) &&
                    !mutated(firstSubscriptionRoleOffset, 255),
-               "startup_v3_rejects_pairing_roles_0_6_255");
+               "startup_v4_rejects_pairing_roles_0_6_255");
   {
     String tailed = fixture;
     tailed.append(char(0));
-    suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, ignored), "startup_v3_rejects_trailing_bytes");
+    suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, ignored), "startup_v4_rejects_trailing_bytes");
   }
 
   // The full form carries the same identity, and the readers do not cross.
@@ -2520,18 +2530,19 @@ static void testStartupParametersV3(TestSuite& suite)
   String fullBytes;
   ContainerParameters fullDecoded = {};
   suite.expect(ProdigyWire::serializeFullContainerParameters(fullBytes, full) &&
-                   fullBytes.size() >= 8 && std::memcmp(fullBytes.data(), "PRDPBF03", 8) == 0 &&
+                   fullBytes.size() >= 8 && std::memcmp(fullBytes.data(), "PRDPBF04", 8) == 0 &&
                    ProdigyWire::deserializeFullContainerParameters(fullBytes, fullDecoded) &&
                    equalContainerParameters(full, fullDecoded) &&
                    ProdigyWire::deserializeStartupContainerParameters(fullBytes, fullDecoded) &&
                    equalContainerParameters(full, fullDecoded),
-               "startup_full_form_round_trips_under_prdpbf03");
+               "startup_full_form_round_trips_under_prdpbf04");
   suite.expect(rejectsRetiredStartup(fullBytes, '1'), "startup_rejects_prdpbf01");
   suite.expect(rejectsRetiredStartup(fullBytes, '2'), "startup_rejects_prdpbf02");
-  suite.expect(!ProdigyWire::deserializeContainerParameters(fullBytes, ignored), "startup_compact_reader_rejects_prdpbf03");
-  suite.expect(!ProdigyWire::deserializeFullContainerParameters(fixture, ignored), "startup_full_reader_rejects_prdpar03");
+  suite.expect(rejectsRetiredStartup(fullBytes, '3'), "startup_rejects_prdpbf03");
+  suite.expect(!ProdigyWire::deserializeContainerParameters(fullBytes, ignored), "startup_compact_reader_rejects_prdpbf04");
+  suite.expect(!ProdigyWire::deserializeFullContainerParameters(fixture, ignored), "startup_full_reader_rejects_prdpar04");
   suite.expect(ProdigyWire::deserializeStartupContainerParameters(fixture, ignored) && equalContainerParameters(decoded, ignored),
-               "startup_dispatch_reads_prdpar03");
+               "startup_dispatch_reads_prdpar04");
   String unprefixed;
   BitseryEngine::serialize(unprefixed, full);
   suite.expect(!ProdigyWire::deserializeStartupContainerParameters(unprefixed, ignored), "startup_rejects_unprefixed_bitsery");
@@ -2540,10 +2551,10 @@ static void testStartupParametersV3(TestSuite& suite)
   suite.expect(!ProdigyWire::deserializeFullContainerParameters(fullTailed, ignored), "startup_full_rejects_trailing_bytes");
 }
 
-// PRDPBF03 carries each pairing as exactly its startup tail (reserved byte
+// PRDPBF04 carries each pairing as exactly its startup tail (reserved byte
 // included, then nameLength name bytes), refuses a nonzero reserved byte and a
 // name length of 0 or above 96, and holds at most prodigyContainerPairingsMax
-// pairings in each direction, as PRDPAR03 does.
+// pairings in each direction, as PRDPAR04 does.
 static void testFullStartupPairingsAreTails(TestSuite& suite)
 {
   ContainerParameters full = makeContainerParameters();
@@ -2995,6 +3006,12 @@ static void testContainerArtifactWireLimit(TestSuite& suite)
 int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2 && std::strcmp(argv[1], "--named-pairings-only") == 0)
+  {
+    testPairingByNameWire(suite);
+    testStartupChildControls04(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--launch-receipts") == 0)
   {
     testContainerLaunchedWire(suite);
@@ -3002,7 +3019,7 @@ int main(int argc, char **argv)
   }
   if (argc == 2 && std::strcmp(argv[1], "--startup-child-controls") == 0)
   {
-    testStartupChildControls03(suite);
+    testStartupChildControls04(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
@@ -3033,8 +3050,8 @@ int main(int argc, char **argv)
   testStatefulMemberRetirementWire(suite);
   testPairingByNameWire(suite);
   testSingleHolderWire(suite);
-  testStartupChildControls03(suite);
-  testStartupParametersV3(suite);
+  testStartupChildControls04(suite);
+  testStartupParametersV4(suite);
   testFullStartupPairingsAreTails(suite);
   testUnpairedSubscriptionReport(suite);
   testStatefulShardGroupsWire(suite);
