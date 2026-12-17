@@ -1702,6 +1702,14 @@ public:
   ~Brain()
   {
     stopArtifactIO();
+    // The cleaner's packet lives in this Brain. Detach it so neither its
+    // expiry nor its cancellation reaches a destroyed Brain on a Ring that
+    // outlives it.
+    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
+    {
+      Ring::abandonTimeout(&failedDeploymentCleaner);
+      failedDeploymentCleanerArmed = false;
+    }
   }
 
 

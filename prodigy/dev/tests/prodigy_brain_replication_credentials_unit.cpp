@@ -141,19 +141,6 @@ static void createFreshTestRing()
 class TestBrain : public Brain {
 public:
 
-  // A failed deployment leaves a 90 s cleanup timer on the shared Ring.
-  // Even a cancelled timeout completes against the packet, so retire the
-  // Ring and its tracking before destroying this stack fixture.
-  ~TestBrain()
-  {
-    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
-    {
-      RingLifecycle *savedLifecycler = Ring::lifecycler;
-      createFreshTestRing();
-      Ring::lifecycler = savedLifecycler;
-    }
-  }
-
   void timeoutHandlerForTest(TimeoutPacket *packet, int result)
   {
     timeoutHandler(packet, result);
@@ -2855,14 +2842,18 @@ static void testStackTimeoutLifetimes(TestSuite& suite)
     const auto space = Ring::submissionQueueSpaceLeft();
     {
       TestBrain brain = {};
-      brain.failedDeployments[1].failedAtMs = Time::now<TimeResolution::ms>();
+      // Long expired, so the cleaner is due in 1 ms.
+      brain.failedDeployments[1].failedAtMs = 1;
       brain.armFailedDeploymentCleaner();
       suite.expect(brain.failedDeploymentCleanerArmed && Ring::submissionQueueSpaceLeft() < space,
                    "stack_brain_queues_failed_deployment_cleaner");
     }
-    // Check the unsubmitted timer without waiting 90 s or dispatching stale memory.
-    suite.expect(Ring::getRingFD() > 0 && Ring::submissionQueueSpaceLeft() == space,
-                 "stack_brain_retires_failed_deployment_cleaner");
+    // The Ring outlives the Brain. Run it past the cleaner's deadline: the
+    // destroyed Brain's packet must neither expire nor complete into it.
+    const auto start = std::chrono::steady_clock::now();
+    suite.expect(Ring::getRingFD() > 0 &&
+                     pumpArtifactIOForTest([&]() { return std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(50); }),
+                 "stack_brain_abandons_failed_deployment_cleaner");
   }
 
   ScopedAsyncMothershipRing ring;
