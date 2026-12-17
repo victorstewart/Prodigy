@@ -94,6 +94,25 @@ int main(int argc, char **argv)
   expect(prodigyPlanBPFMapConversion(*v0, *v3, conversion, reason) == ProdigyBPFMapChange::refused &&
              reason.find("map type") != std::string::npos,
          "a_changed_map_type_is_a_named_refusal");
+
+  // Object level: a private map converts; the same change to a shared map
+  // is refused in phase 1.
+  ProdigyRuntimeBPFObjectChange change;
+  static constexpr const char *noneShared[] = {"unrelated"};
+  static constexpr const char *flowsShared[] = {"fixture_flows"};
+  expect(prodigyClassifyRuntimeBPFObjectChange(generations[0], generations[1], noneShared, change, reason) && change.convertsState,
+         "an_object_whose_private_map_changes_converts_its_state");
+  expect(!prodigyClassifyRuntimeBPFObjectChange(generations[0], generations[1], flowsShared, change, reason) &&
+             reason.find("shared map fixture_flows") != std::string::npos,
+         "a_shared_map_layout_change_is_refused_in_phase_one");
+  expect(prodigyClassifyRuntimeBPFObjectChange(generations[0], generations[0], flowsShared, change, reason) && !change.convertsState,
+         "an_unchanged_shared_map_is_reused");
+  std::vector<ProdigyBPFMapLayout> withoutConfig;
+  for (const auto& layout : generations[0])
+    if (layout.name != "fixture_config") withoutConfig.push_back(layout);
+  expect(prodigyClassifyRuntimeBPFObjectChange(withoutConfig, generations[0], noneShared, change, reason) &&
+             std::any_of(change.maps.begin(), change.maps.end(), [](const auto& map) { return map.name == "fixture_config" && map.added; }),
+         "a_new_map_starts_empty");
   std::printf("failures=%u\n", failures);
   return failures == 0 ? 0 : 1;
 }

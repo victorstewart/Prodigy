@@ -324,3 +324,66 @@ inline void prodigyConvertBPFRecord(const ProdigyBPFRecordConversion& conversion
     }
   }
 }
+
+// Maps one machine's hooks share through bpffs pins. Every program that uses
+// one must change in the same instant for a new layout to be safe, which no
+// single compare-and-swap gives, so (phase 1) their layout must not change.
+inline constexpr const char *prodigyRuntimeBPFSharedMaps[] = {
+  "white_replies", "wh_targets", "wh_flows", "wh_pending", "ct_tcp_flows",
+};
+
+struct ProdigyRuntimeBPFObjectChange {
+  struct Map {
+    std::string name;
+    ProdigyBPFMapChange change = ProdigyBPFMapChange::identical;
+    bool added = false; // a map the source object lacks starts empty
+    ProdigyBPFMapConversion conversion;
+  };
+  std::vector<Map> maps;
+  bool convertsState = false; // some retained map needs a conversion
+};
+
+// Classifies one object's change map by map. A map the target drops is
+// released with its predecessor; a map it adds starts empty and is filled by
+// its reconciler before the swap. False with a named reason when the change
+// cannot be applied live.
+template <size_t SharedCount>
+inline bool prodigyClassifyRuntimeBPFObjectChange(const std::vector<ProdigyBPFMapLayout>& source,
+                                                  const std::vector<ProdigyBPFMapLayout>& target,
+                                                  const char *const (&shared)[SharedCount],
+                                                  ProdigyRuntimeBPFObjectChange& change, std::string& reason)
+{
+  change = {};
+  for (const ProdigyBPFMapLayout& to : target)
+  {
+    ProdigyRuntimeBPFObjectChange::Map map;
+    map.name = to.name;
+    const auto from = std::find_if(source.begin(), source.end(), [&](const ProdigyBPFMapLayout& candidate) { return candidate.name == to.name; });
+    if (from == source.end())
+    {
+      map.added = true;
+      map.change = ProdigyBPFMapChange::convertible;
+      change.maps.push_back(std::move(map));
+      continue;
+    }
+    std::string why;
+    map.change = prodigyPlanBPFMapConversion(*from, to, map.conversion, why);
+    if (map.change == ProdigyBPFMapChange::refused)
+    {
+      reason = why;
+      return false;
+    }
+    const bool isShared = std::find_if(std::begin(shared), std::end(shared),
+                                       [&](const char *name) { return to.name == name; }) != std::end(shared);
+    if (isShared && map.change != ProdigyBPFMapChange::identical)
+    {
+      reason = "shared map " + to.name + " changed layout; every hook sharing it would need to change at once";
+      return false;
+    }
+    // Read-only data (.rodata) and per-object sections are rebuilt with the
+    // program; only a real map carries state across.
+    if (map.change == ProdigyBPFMapChange::convertible && to.name.find('.') == std::string::npos) change.convertsState = true;
+    change.maps.push_back(std::move(map));
+  }
+  return true;
+}
