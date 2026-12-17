@@ -4723,6 +4723,9 @@ protected:
     Journal journal;
     const auto state = Journal::load(path, journal, failure);
     if (state == Journal::LoadResult::invalid) return false;
+    if (!prodigySweepOrphanPrimaryBalancerHandoffPins(
+            "/sys/fs/bpf"_ctv, state == Journal::LoadResult::valid ? journal.receipt.operationID : 0, failure))
+      return false;
     if (state == Journal::LoadResult::absent)
     {
       primaryBalancerHandoffReconciled = true;

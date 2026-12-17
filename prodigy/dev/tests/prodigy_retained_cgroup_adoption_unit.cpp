@@ -400,6 +400,42 @@ static void testRetainedBackgroundChildDescriptor()
   std::filesystem::remove_all(root.c_str());
 }
 
+// A crash between pinning a handoff's programs and persisting its journal
+// leaves pins no journal names. Start removes them, and only them.
+static void testOrphanPrimaryBalancerPinsAreSwept()
+{
+  String root = makeRoot("orphan-balancer-pins");
+  const auto base = std::filesystem::path(root.c_str());
+  auto pins = [&](const char *operation) {
+    const auto directory = base / (std::string("prodigy-primary-balancer-") + operation);
+    std::filesystem::create_directory(directory);
+    std::ofstream(directory / "predecessor") << "p";
+    std::ofstream(directory / "successor") << "s";
+    return directory;
+  };
+  String journalOperation = {};
+  journalOperation.assignItoh(uint128_t(0xabc123));
+  const auto kept = pins(journalOperation.c_str());
+  const auto orphan = pins("def456");
+  const auto halfPinned = base / "prodigy-primary-balancer-0777";
+  std::filesystem::create_directory(halfPinned);
+  std::ofstream(halfPinned / "predecessor") << "p";
+  std::filesystem::create_directory(base / "prodigy_host_tcx_ingress_2");
+  String failure = {};
+  assert(prodigySweepOrphanPrimaryBalancerHandoffPins(root, 0xabc123, failure));
+  assert(std::filesystem::exists(kept / "successor"));
+  assert(!std::filesystem::exists(orphan) && !std::filesystem::exists(halfPinned));
+  assert(std::filesystem::exists(base / "prodigy_host_tcx_ingress_2"));
+
+  // No journal: every handoff directory is an orphan. One holding anything
+  // but the two pins is left and reported.
+  std::ofstream(kept / "unexpected") << "x";
+  pins("0999");
+  assert(!prodigySweepOrphanPrimaryBalancerHandoffPins(root, 0, failure));
+  assert(std::filesystem::exists(kept / "unexpected") && !std::filesystem::exists(base / "prodigy-primary-balancer-0999"));
+  std::filesystem::remove_all(root.c_str());
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -410,5 +446,6 @@ int main()
   testAdoptionReappliesSharedCPUGrant();
   testAdoptionThawsAContainerLeftFrozen();
   testAdoptionReopensChildCgroups();
+  testOrphanPrimaryBalancerPinsAreSwept();
   return 0;
 }

@@ -4,6 +4,10 @@
 #include <prodigy/containerstore.h>
 #include <switchboard/switchboard.h>
 
+#include <dirent.h>
+#include <string>
+#include <string_view>
+
 // Neuron owns the durable userspace record. bpffs retains only kernel objects,
 // so the pinned predecessor survives both exec and loss of the owning process.
 struct ProdigyPrimaryBalancerHandoffJournal {
@@ -52,6 +56,48 @@ struct ProdigyPrimaryBalancerHandoffJournal {
     return retire(owner, journalPath, failure);
   }
 };
+
+// preparePrimaryBalancerHandoff pins both programs under
+// <bpffs>/prodigy-primary-balancer-<operation> before Neuron persists the
+// journal. A crash between the two leaves pins no journal names; they hold a
+// never-attached successor and an extra reference to the predecessor. On
+// start, before any new handoff, every such directory except the journal's
+// own operation (keep, zero when there is no journal) is removed. Unpinning
+// never detaches: the live attachment holds its own program. A directory
+// holding anything but the two pins is left alone and reported.
+static inline bool prodigySweepOrphanPrimaryBalancerHandoffPins(String bpffsRoot, uint128_t keep, String& failure)
+{
+  constexpr std::string_view prefix = "prodigy-primary-balancer-";
+  String kept = {};
+  if (keep != 0) kept.assignItoh(keep);
+  DIR *directory = ::opendir(bpffsRoot.c_str());
+  if (directory == nullptr)
+  {
+    failure.assign("cannot list bpffs for orphan primary balancer pins"_ctv);
+    return false;
+  }
+  bool swept = true;
+  while (struct dirent *entry = ::readdir(directory))
+  {
+    const std::string_view name = entry->d_name;
+    if (name.size() <= prefix.size() || name.substr(0, prefix.size()) != prefix) continue;
+    const std::string_view operation = name.substr(prefix.size());
+    if (keep != 0 && operation == std::string_view(reinterpret_cast<const char *>(kept.data()), kept.size())) continue;
+    std::string root = std::string(bpffsRoot.c_str()) + "/" + std::string(name);
+    const bool removed = (::unlink((root + "/predecessor").c_str()) == 0 || errno == ENOENT) &&
+                         (::unlink((root + "/successor").c_str()) == 0 || errno == ENOENT) &&
+                         ::rmdir(root.c_str()) == 0;
+    if (!removed)
+    {
+      std::fprintf(stderr, "primary balancer orphan pins at %s not removed: %s\n", root.c_str(), std::strerror(errno));
+      std::fflush(stderr);
+      failure.assign("orphan primary balancer handoff pins could not be removed"_ctv);
+      swept = false;
+    }
+  }
+  ::closedir(directory);
+  return swept;
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffJournal& journal)
