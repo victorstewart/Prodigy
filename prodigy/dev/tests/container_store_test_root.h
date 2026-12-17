@@ -10,6 +10,10 @@
 #include <system_error>
 #include <unistd.h>
 
+// Declares to the root guard (test_pid_namespace_guard.c) that this unit moves
+// the container store and the Neuron runtime parent off the host before use.
+extern "C" __attribute__((weak, used)) const int prodigyTestRedirectsContainersRoot = 1;
+
 // A unit test never touches the host's /containers.  Its main() calls
 // ContainerStoreTestRoot::install() before anything reaches the container
 // store: the process-wide containers, app and system roots move to a fresh

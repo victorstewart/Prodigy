@@ -21,6 +21,34 @@ static inline int prodigyTestCgroupAllowed(int privateNamespace, int cgroup2, in
   return privateNamespace && cgroup2 && (disposable || (!hierarchyRoot && delegated));
 }
 
+// Reads one /proc/self/mountinfo line (modified in place). When its mount
+// point is exactly path, sets *privateTmpfs to whether it is a tmpfs with no
+// shared: peer group, so nothing written below it reaches the host's mounts.
+// Format: id parent major:minor root mountpoint options [optional...] - fstype ...
+static inline void prodigyTestMountinfoLine(char *line, const char *path, int *privateTmpfs)
+{
+  char *save = NULL;
+  char *token = strtok_r(line, " \n", &save);
+  for (int field = 1; token && field <= 4; ++field) token = strtok_r(NULL, " \n", &save);
+  if (token == NULL || strcmp(token, path) != 0) return;
+  (void)strtok_r(NULL, " \n", &save); // mount options
+  int shared = 0;
+  const char *fstype = NULL;
+  while ((token = strtok_r(NULL, " \n", &save)))
+  {
+    if (strcmp(token, "-") == 0) { fstype = strtok_r(NULL, " \n", &save); break; }
+    if (strncmp(token, "shared:", 7) == 0) shared = 1;
+  }
+  *privateTmpfs = fstype && strcmp(fstype, "tmpfs") == 0 && !shared;
+}
+
+// A host path a root test may write needs no proof when it does not exist;
+// otherwise the unit must redirect it or find a private tmpfs over it.
+static inline int prodigyTestHostPathAllowed(int exists, int redirects, int privateTmpfs)
+{
+  return !exists || redirects || privateTmpfs;
+}
+
 static inline int prodigyTestValidMarker(const struct stat *metadata, const char *text, ssize_t length)
 {
   const char expected[] = "prodigy-disposable-linux-v1";
