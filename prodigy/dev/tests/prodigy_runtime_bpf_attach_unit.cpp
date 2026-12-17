@@ -142,7 +142,12 @@ void testStateCopyUnderLoad(const char *v0, const char *v1)
       {
         Key key = {address, 80, 0};
         FlowV0 value = {round * 100'000 + address, -int32_t(round), address % 7, round, 0};
-        if (bpf_map_update_elem(oldFD, &key, &value, BPF_ANY) == 0) lastOld[address] = value.packets;
+        // Every 4th written key of this pass is deleted instead.
+        if (address % 4 == 0 && round % 2 == 0)
+        {
+          if (bpf_map_delete_elem(oldFD, &key) == 0 || errno == ENOENT) lastOld[address] = 0;
+        }
+        else if (bpf_map_update_elem(oldFD, &key, &value, BPF_ANY) == 0) lastOld[address] = value.packets;
         writes.fetch_add(1);
       }
       ++round;
@@ -165,7 +170,7 @@ void testStateCopyUnderLoad(const char *v0, const char *v1)
     successorWrote[address] = value.packets;
   }
   const bool caught = copied && prodigyCatchUpBPFMap(oldFD, oldLayout, newFD, newLayout, conversion, copy, failure);
-  uint32_t lostPredecessor = 0, lostSuccessor = 0, missing = 0;
+  uint32_t lostPredecessor = 0, lostSuccessor = 0, missing = 0, resurrected = 0;
   for (uint32_t address = 0; address < keys; ++address)
   {
     Key key = {address, 80, 0};
@@ -180,13 +185,18 @@ void testStateCopyUnderLoad(const char *v0, const char *v1)
       if (!present) ++missing;
       else if (value.packets != lastOld[address] || value.weight != 7) ++lostPredecessor;
     }
+    else if (present)
+    {
+      ++resurrected; // deleted by the predecessor, never written by the successor
+    }
   }
-  std::printf("  state copy: predecessor writes=%llu copied=%llu inserted=%llu recopied=%llu kept successor=%llu\n",
+  std::printf("  state copy: predecessor writes=%llu copied=%llu inserted=%llu recopied=%llu removed=%llu kept successor=%llu\n",
               (unsigned long long)writes.load(), (unsigned long long)copy.copied, (unsigned long long)copy.inserted,
-              (unsigned long long)copy.recopied, (unsigned long long)copy.keptSuccessorWrites);
+              (unsigned long long)copy.recopied, (unsigned long long)copy.removed, (unsigned long long)copy.keptSuccessorWrites);
   expect(caught && copy.recopied + copy.inserted > 0, "writes_during_the_copy_are_caught_up");
   expect(caught && lostPredecessor == 0 && missing == 0, "no_predecessor_write_is_lost");
   expect(caught && lostSuccessor == 0, "no_successor_write_is_overwritten");
+  expect(caught && copy.removed > 0 && resurrected == 0, "an_entry_deleted_during_the_copy_is_not_resurrected");
   ::close(oldFD);
   ::close(newFD);
 }

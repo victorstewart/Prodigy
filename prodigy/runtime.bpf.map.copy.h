@@ -20,13 +20,18 @@
 //     its snapshot was written during the copy; it is re-copied only while
 //     the new map still holds the converted snapshot, so a write the
 //     successor already made is never overwritten.
+//  4. Deletions: a snapshot key the old map no longer holds was deleted (or
+//     evicted) by the predecessor during the copy. It is removed from the new
+//     map, again only while the new map still holds the converted snapshot,
+//     so the copy never resurrects a deleted entry and never removes an
+//     entry the successor wrote.
 //
 // The only race left is a successor write to that key between the catch-up's
 // read and its write of the same entry; it is the same window any concurrent
 // map update has, and the next successor write repairs it.
 struct ProdigyBPFMapCopy {
   std::unordered_map<std::string, std::string> snapshot; // source key -> source value
-  uint64_t copied = 0, inserted = 0, recopied = 0, keptSuccessorWrites = 0;
+  uint64_t copied = 0, inserted = 0, recopied = 0, removed = 0, keptSuccessorWrites = 0;
 };
 
 namespace ProdigyBPFMapCopyDetail {
@@ -112,7 +117,7 @@ inline bool prodigyCatchUpBPFMap(int sourceFD, const ProdigyBPFMapLayout& from, 
 {
   using namespace ProdigyBPFMapCopyDetail;
   std::string targetKey(to.keySize, '\0'), targetValue, snapshotValue, current(valueBytes(to.type, to.valueSize), '\0');
-  return forEachEntry(sourceFD, from, [&](const std::string& key, const std::string& value) {
+  const bool walked = forEachEntry(sourceFD, from, [&](const std::string& key, const std::string& value) {
     prodigyConvertBPFRecord(conversion.key, reinterpret_cast<const uint8_t *>(key.data()), reinterpret_cast<uint8_t *>(targetKey.data()));
     const auto snapshot = copy.snapshot.find(key);
     const bool present = bpf_map_lookup_elem(targetFD, targetKey.data(), current.data()) == 0;
@@ -140,4 +145,31 @@ inline bool prodigyCatchUpBPFMap(int sourceFD, const ProdigyBPFMapLayout& from, 
     ++(present ? copy.recopied : copy.inserted);
     return true;
   }, failure);
+  if (!walked) return false;
+
+  std::string probe(valueBytes(from.type, from.valueSize), '\0');
+  for (const auto& [key, value] : copy.snapshot)
+  {
+    if (bpf_map_lookup_elem(sourceFD, key.data(), probe.data()) == 0) continue;
+    if (errno != ENOENT)
+    {
+      failure = "cannot read an entry of map " + from.name;
+      return false;
+    }
+    prodigyConvertBPFRecord(conversion.key, reinterpret_cast<const uint8_t *>(key.data()), reinterpret_cast<uint8_t *>(targetKey.data()));
+    if (bpf_map_lookup_elem(targetFD, targetKey.data(), current.data()) != 0) continue;
+    convertValue(from, to, conversion, value, snapshotValue);
+    if (current != snapshotValue)
+    {
+      ++copy.keptSuccessorWrites;
+      continue;
+    }
+    if (bpf_map_delete_elem(targetFD, targetKey.data()) != 0 && errno != ENOENT)
+    {
+      failure = "cannot delete an entry of map " + to.name;
+      return false;
+    }
+    ++copy.removed;
+  }
+  return true;
 }
