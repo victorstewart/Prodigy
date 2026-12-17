@@ -740,6 +740,7 @@ add_executable(prodigy_container_whitehole_source_unit ${CMAKE_CURRENT_SOURCE_DI
 add_executable(prodigy_switchboard_host_tcx_retention_unit EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_host_tcx_retention_unit.cpp)
 add_executable(prodigy_runtime_bpf_attach_unit EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_attach_unit.cpp)
 add_executable(prodigy_runtime_bpf_map_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_map_layout_unit.cpp)
+add_executable(prodigy_runtime_bpf_delta_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_delta_unit.cpp)
 add_executable(prodigy_quic_cid_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_quic_cid_unit.cpp)
 add_executable(prodigy_cluster_bootstrap_concurrency_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_bootstrap_concurrency_unit.cpp)
 add_executable(prodigy_brain_reachability_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_reachability_unit.cpp)
@@ -889,6 +890,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_switchboard_host_tcx_retention_unit
    prodigy_runtime_bpf_attach_unit
    prodigy_runtime_bpf_map_layout_unit
+   prodigy_runtime_bpf_delta_unit
    prodigy_quic_cid_unit
    prodigy_cluster_bootstrap_concurrency_unit
    prodigy_brain_reachability_unit
@@ -1328,9 +1330,11 @@ foreach(LAYOUT_VARIANT 0 1 2 3)
 endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
 add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
+add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
 add_dependencies(prodigy_runtime_bpf_attach_unit tcx_handoff_fixture runtime_bpf_layout_fixtures)
 if(PROJECT_ENABLE_TESTS)
    add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
+   add_test(NAME prodigy_runtime_bpf_delta_unit COMMAND prodigy_runtime_bpf_delta_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
 endif()
 
 
