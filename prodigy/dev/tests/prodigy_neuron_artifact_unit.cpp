@@ -1111,9 +1111,12 @@ std::vector<int> pinnedCores(pid_t pid)
   std::error_code error;
   for (const auto& task : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/task", error))
   {
+    // The main thread is not pinned; in a one-core cpuset it still reads as one core.
+    const pid_t tid = pid_t(std::atoi(task.path().filename().c_str()));
+    if (tid == pid) continue;
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(pid_t(std::atoi(task.path().filename().c_str())), sizeof(set), &set) != 0) continue;
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0) continue;
     if (CPU_COUNT(&set) != 1) continue;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
       if (CPU_ISSET(cpu, &set)) cores.push_back(cpu);
@@ -1125,8 +1128,11 @@ std::vector<int> pinnedCores(pid_t pid)
 void stop(Owner& owner)
 {
   if (owner.quit >= 0) { ::close(owner.quit); owner.quit = -1; }
-  if (owner.pid > 0)
+  if (owner.pid > 1)
   {
+    // Later children inherited this pipe's write end, so the close alone
+    // need not wake it; the process is this test's own child.
+    (void)::kill(owner.pid, SIGKILL);
     int status = 0;
     (void)::waitpid(owner.pid, &status, 0);
     owner.pid = -1;
