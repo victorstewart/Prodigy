@@ -23506,7 +23506,7 @@ public:
     }
 
     const UpdateSelfPersistenceAdmission admission = updateSelfPersistenceAdmission();
-    recoveryPersistenceRetryPending = admission == UpdateSelfPersistenceAdmission::backpressured;
+    noteRecoveryPersistenceAdmission(admission, "orphan lease reconciliation");
     if (admission != UpdateSelfPersistenceAdmission::admitted)
     {
       return false;
@@ -23904,13 +23904,56 @@ public:
     }
     // This is called from the peer-heartbeat turn, after ArtifactIO has
     // released any completion-held admission lease. A permanent writer
-    // rejection cannot retain a polling continuation.
+    // rejection cannot retain a polling continuation, but it also cannot
+    // strand the recovered deployments silently: it names itself.
     recoveryPersistenceRetryPending = false;
     if (admission != UpdateSelfPersistenceAdmission::admitted)
+    {
+      noteRecoveryPersistenceRejected("deferred recovery retry");
+      return;
+    }
+    recoverDeploymentsAfterNeuronState();
+  }
+
+  // A recovery pass that stops at a gate owes the recovered deployments a
+  // later pass. Most gates are re-entered by the event that opens them, but
+  // some open silently: a superseded authority commit becomes durable under a
+  // newer generation, or a resumed rollout ends while its exec fence is still
+  // closed. The master heartbeat re-drives an owed pass so no restored
+  // deployment waits forever in state none.
+  bool deploymentRecoveryOwed = false;
+
+  void redriveOwedDeploymentRecovery(void)
+  {
+    if (deploymentRecoveryOwed == false || weAreMaster == false || ignited == false ||
+        recoveryPersistencePending || recoveryPersistenceRetryPending ||
+        recoveryPersistenceFailure.size() > 0 || !recoveryAuthoritySnapshotDurable())
     {
       return;
     }
     recoverDeploymentsAfterNeuronState();
+  }
+
+  // A permanently rejected recovery commit leaves the recovered deployments
+  // unscheduled until a later recovery prerequisite re-enters the owner.
+  // Record and log it by name rather than leave a silent dead end.
+  String recoveryPersistenceFailure = {};
+
+  void noteRecoveryPersistenceRejected(const char *site)
+  {
+    String failure = {};
+    failure.snprintf<"deployment recovery persistence rejected by the writer at {}; recovered deployments stay unscheduled until recovery is re-driven"_ctv>(String(site));
+    if (recoveryPersistenceFailure.equals(failure)) return;
+    recoveryPersistenceFailure = failure;
+    basics_log("%s\n", recoveryPersistenceFailure.c_str());
+    std::fprintf(stderr, "ProdigyBrain %s\n", recoveryPersistenceFailure.c_str());
+    std::fflush(stderr);
+  }
+
+  void noteRecoveryPersistenceAdmission(UpdateSelfPersistenceAdmission admission, const char *site)
+  {
+    recoveryPersistenceRetryPending = admission == UpdateSelfPersistenceAdmission::backpressured;
+    if (admission == UpdateSelfPersistenceAdmission::rejected) noteRecoveryPersistenceRejected(site);
   }
 
   // Normal admission already collapses an empty queued middle version before
@@ -23951,7 +23994,7 @@ public:
     const UpdateSelfPersistenceAdmission admission = updateSelfPersistenceAdmission();
     if (admission != UpdateSelfPersistenceAdmission::admitted)
     {
-      recoveryPersistenceRetryPending = admission == UpdateSelfPersistenceAdmission::backpressured;
+      noteRecoveryPersistenceAdmission(admission, "queued middle normalization");
       return true;
     }
 
@@ -24026,6 +24069,7 @@ public:
 
   void recoverDeploymentsAfterNeuronState(void)
   {
+    if (weAreMaster) deploymentRecoveryOwed = true;
     if (recoveryPersistencePending ||
         !recoveryAuthoritySnapshotDurable() ||
         weAreMaster == false || ignited == false ||
@@ -24050,6 +24094,7 @@ public:
     // quiet fleet whose last prerequisite was not another stateUpload.
     if (completeLocalBundleExecRecoveryIfReady(true)) return;
 
+    recoveryPersistenceFailure.clear();
     resumeOperatorCancellations();
 
     for (const auto& [applicationID, indexedHead] : deploymentsByApp)
@@ -24080,7 +24125,7 @@ public:
         const UpdateSelfPersistenceAdmission admission = updateSelfPersistenceAdmission();
         if (admission != UpdateSelfPersistenceAdmission::admitted)
         {
-          recoveryPersistenceRetryPending = admission == UpdateSelfPersistenceAdmission::backpressured;
+          noteRecoveryPersistenceAdmission(admission, "indexed successor restore");
           // The generic normalizer is serial at its durable boundary. Do not
           // let a later indexed head overwrite this head's continuation.
           return;
@@ -24161,6 +24206,7 @@ public:
       }
       head->recoverAfterReboot();
     }
+    deploymentRecoveryOwed = false;
   }
 
   template <typename T>
@@ -25959,6 +26005,7 @@ public:
     expireRestoredRunningRouteWaits(Time::msSinceBoot());
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
+    redriveOwedDeploymentRecovery();
     retryDeferredPersistenceBackpressureContinuations();
     retryPendingMothershipConfiguration();
     queueMasterAuthorityRuntimeStateReplication(true);
@@ -41019,7 +41066,19 @@ public:
     updateSelfResumeActive = false;
     masterAuthorityRuntimeState.upgradeRolloutCoordinator = {};
     resetUpdateSelfState();
-    if (!completeLocalBundleExecRecoveryIfReady(true)) noteMasterAuthorityRuntimeStateChanged();
+    if (completeLocalBundleExecRecoveryIfReady(true)) return;
+    // Every recovery pass during the resume stopped at its exec fence, which
+    // the resume itself owned. The fence is now the ordinary one: once this
+    // commit is durable, re-enter recovery so a fence that is still closed
+    // records its own owner instead of stranding the restored deployments.
+    noteMasterAuthorityRuntimeStateChanged(true, true, [this](bool durable) {
+      if (!durable)
+      {
+        recoveryPersistenceRetryPending = true;
+        return;
+      }
+      recoverDeploymentsAfterNeuronState();
+    });
   }
 
   void resetUpdateSelfState(bool clearBundleBlob = true)

@@ -5447,6 +5447,18 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   suite.expect(successor->state == DeploymentState::none && brain.recoveryPersistenceRetryPending == false &&
                    brain.persistCalls == permanentlyRejectedPersistenceCalls,
                "recovered_indexed_successor_permanent_rejection_does_not_submit_or_retry");
+  suite.expect(std::strstr(brain.recoveryPersistenceFailure.c_str(), "indexed successor restore") != nullptr,
+               "recovered_indexed_successor_permanent_rejection_names_itself");
+  // A deferred retry whose writer then rejects permanently is a dead end:
+  // it must name the stranded recovery instead of dropping it silently.
+  brain.recoveryPersistenceFailure.clear();
+  brain.recoveryPersistenceRetryPending = true;
+  brain.retryDeferredRecoveryPersistence();
+  suite.expect(successor->state == DeploymentState::none && brain.recoveryPersistenceRetryPending == false &&
+                   brain.persistCalls == permanentlyRejectedPersistenceCalls &&
+                   std::strstr(brain.recoveryPersistenceFailure.c_str(), "deferred recovery retry") != nullptr,
+               "deferred_recovery_retry_permanent_rejection_fails_loudly");
+  brain.recoveryPersistenceFailure.clear();
   brain.rejectUpdateSelfPersistenceAdmission = false;
   // Restore the established fixture state used by the idempotency tail below.
   successor->state = DeploymentState::waitingToDeploy;
@@ -54440,6 +54452,8 @@ int main(void)
         "authority-majority",
         "authority-replies",
         "async-recovery",
+        "owed-recovery-redrive",
+        "recovered-indexed-successor",
         "async-request",
         "async-retirement",
         "async-routable",
@@ -55137,6 +55151,16 @@ int main(void)
     testAsyncTopologyCallers(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "owed-recovery-redrive") == 0)
+  {
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "recovered-indexed-successor") == 0)
+  {
+    testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
   {
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
@@ -55148,6 +55172,7 @@ int main(void)
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsAfterEpochLoss);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testAuthorityMajorityCommit(suite);
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -55184,6 +55209,7 @@ int main(void)
     testAsyncAddMachinesRecoveryPersistence(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testAsyncMachineRetirementJournalDurability(suite);
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
