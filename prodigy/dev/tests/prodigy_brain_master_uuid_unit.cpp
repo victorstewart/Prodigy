@@ -7288,11 +7288,29 @@ int main(void)
       suite.expect(acceptedSlot >= 0, "brain_close_handler_stale_accepted_close_after_reaccept_adopts_fixed_slot");
       if (acceptedSlot >= 0)
       {
+        // A coordinator collecting bundle echoes issued this peer its bundle
+        // on the stream the accepted replacement retires; another peer's issue
+        // rides its own stream.
+        const uint128_t peerKey = brain.testUpdateSelfPeerTrackingKey(peer);
+        const uint128_t otherPeerKey = uint128_t(0x22999);
+        brain.updateSelfState = TestBrain::UpdateSelfState::waitingForBundleEchos;
+        brain.updateSelfBundleIssuedPeerKeys.insert(peerKey);
+        brain.updateSelfBundleIssuedPeerKeys.insert(otherPeerKey);
+        brain.updateSelfRelinquishIssuedPeerKeys.insert(peerKey);
+
         brain.testAcceptHandler(&brain.brainSocket, acceptedSlot);
         const uint32_t closingEpoch = peer->transportEpoch;
         suite.expect(brain.pendingAcceptedBrainSlots.contains(peer) && peer->fslot < 0, "brain_close_handler_stale_accepted_close_after_reaccept_stages_replacement_until_close");
 
         brain.testCloseHandler(peer);
+        suite.expect(peerKey != 0 && brain.updateSelfBundleIssuedPeerKeys.contains(peerKey) == false,
+                     "brain_close_handler_staged_accepted_replacement_reissues_bundle_the_retired_stream_carried");
+        suite.expect(brain.updateSelfRelinquishIssuedPeerKeys.contains(peerKey) == false,
+                     "brain_close_handler_staged_accepted_replacement_reissues_relinquish_the_retired_stream_carried");
+        suite.expect(brain.updateSelfBundleIssuedPeerKeys.contains(otherPeerKey),
+                     "brain_close_handler_staged_accepted_replacement_keeps_other_peers_bundle_issued");
+        brain.updateSelfState = TestBrain::UpdateSelfState::idle;
+        brain.updateSelfBundleIssuedPeerKeys.clear();
 
         const int replacementFslot = peer->fslot;
         suite.expect(peer->connected, "brain_close_handler_stale_accepted_close_after_reaccept_keeps_replacement_connected");

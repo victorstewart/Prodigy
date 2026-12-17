@@ -24511,6 +24511,20 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  // A fresh peer stream starts with empty buffers, so a bundle or relinquish
+  // command issued on an earlier stream of this peer was discarded with it.
+  // closeHandler forgets those issues when a stream retires, but an accepted
+  // replacement staged while the old stream was live is activated from
+  // closeHandler before that point. Forget them on every activation as well,
+  // or the coordinator keeps the peer issued and never resends.
+  void forgetUpdateSelfIssuesCarriedByRetiredStream(BrainView *brain)
+  {
+    const uint128_t peerKey = updateSelfPeerTrackingKey(brain);
+    if (peerKey == 0) return;
+    updateSelfBundleIssuedPeerKeys.erase(peerKey);
+    updateSelfRelinquishIssuedPeerKeys.erase(peerKey);
+  }
+
   bool activateAcceptedBrainPeer(BrainView *brain, int fslot)
   {
     if (brain == nullptr || fslot < 0)
@@ -24534,6 +24548,7 @@ public:
     brain->currentStreamAccepted = true;
     brain->registrationFresh = false;
     brain->noteTransportActivated();
+    forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
     PRODIGY_DEBUG_LOG(
                  "prodigy debug brain accept-known private4=%u fd=%d fslot=%d updateState=%u oldConnected=%d oldQuarantined=%d generation=%llu priorGeneration=%llu transportEpoch=%u\n",
                  brain->private4,
@@ -24820,6 +24835,7 @@ public:
         brain->currentStreamAccepted = false;
         brain->connected = true;
         brain->noteTransportActivated();
+        forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
         brain->registrationFresh = false;
         PRODIGY_DEBUG_LOG(
                      "prodigy debug brain connect-ok private4=%u fd=%d fslot=%d updateState=%u weConnectToIt=%d transportEpoch=%u\n",
