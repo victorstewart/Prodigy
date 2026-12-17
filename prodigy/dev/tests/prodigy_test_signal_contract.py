@@ -26,7 +26,8 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
 tests = root / "prodigy" / "dev" / "tests"
-scan_roots = [tests, root / "prodigy" / "sdk"]
+scan_roots = [root / "prodigy", root / "services", root / "switchboard", root / "networking"]
+product_helper = root / "prodigy" / "child.process.signal.h"
 failures = []
 
 
@@ -89,7 +90,9 @@ if not header.is_file() or "pid <= 1" not in header.read_text() or "pgid <= 1" n
 
 # ---- 2. nothing signals a computed pid around the helpers -------------------
 
-helpers = {header, helper, tests / "prodigy_test_signal.py", tests / "prodigy_test_signal_contract.py"}
+helpers = {header, helper, tests / "prodigy_test_signal.py", tests / "prodigy_test_signal_contract.py", product_helper}
+if "pid <= 1" not in product_helper.read_text() or "pgid <= 1" not in product_helper.read_text():
+    fail("prodigy/child.process.signal.h must refuse pid <= 1 and pgid <= 1")
 
 # Direct shell kills inside generated sub-scripts, where the helper is not
 # sourced. Keyed by file name and a unique fragment of the line.
@@ -103,11 +106,16 @@ py_kill = re.compile(r"\bos\.(?:kill|killpg)\s*\(")
 # kill in command position (not an argument such as `faultTestCluster ... kill`).
 sh_kill = re.compile(r"(?:^|[;&|({!']|\bthen|\bdo|\belse)\s*kill\s+((?:-[A-Za-z0-9]+\s+)*)(?:--\s+)?[\"']*-?\$")
 inline_guard = re.compile(r"(>|-gt)\s*1\b|\|0\|1\)|<=\s*1\b")
+# The Mothership provider proves a pid with these before it signals it.
+provider_proof = re.compile(r"\bprovider_(machine_)?process\b")
 
 for scan in scan_roots:
     for path in sorted(scan.rglob("*")):
         if not path.is_file() or path in helpers or path.suffix not in (".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".sh", ".bash"):
             continue
+        if any(part in ("vendor", "third_party") for part in path.parts):
+            continue
+        in_tests = tests in path.parents
         lines = path.read_text(errors="replace").split("\n")
         for number, line in enumerate(lines, 1):
             stripped = line.strip()
@@ -115,7 +123,8 @@ for scan in scan_roots:
             if stripped.startswith(("//", "#", "*")):
                 continue
             if path.suffix in (".c", ".cc", ".cpp", ".h", ".hpp") and c_kill.search(line) and not re.match(r"kill\(\) \{", stripped):
-                fail(f"{where}: direct kill()/killpg(); use prodigyTestKill/prodigyTestKillGroup from tests/test_signal.h")
+                fail(f"{where}: direct kill()/killpg(); use " + ("prodigyTestKill/prodigyTestKillGroup from tests/test_signal.h" if in_tests
+                     else "prodigySignalProcess/prodigySignalProcessGroup from prodigy/child.process.signal.h"))
             if py_kill.search(line):
                 # The launcher embedded in Mothership cannot import the test helper; it proves pid > 1 itself.
                 guarded = path.name == "prodigy_dev_kvm_boundary.py" and "require(pid > 1" in "\n".join(lines[max(0, number - 25):number])
@@ -129,12 +138,16 @@ for scan in scan_roots:
                 previous = lines[number - 2] if number >= 2 else ""
                 if inline_guard.search(line) or inline_guard.search(previous):
                     continue
+                window = "\n".join(lines[max(0, number - 24):number])
+                if not in_tests and provider_proof.search(window):
+                    continue
                 if any(path.name == name and fragment in line for (name, fragment) in shell_allowed):
                     continue
-                fail(f"{where}: shell kill on a variable; use prodigy_test_signal from tests/prodigy_test_signal.sh")
+                fail(f"{where}: shell kill on a variable; " + ("use prodigy_test_signal from tests/prodigy_test_signal.sh" if in_tests
+                     else "prove the pid first (provider_process / provider_machine_process, or an explicit > 1 check)"))
 
 if failures:
     for failure in failures:
         print(f"FAIL: {failure}", file=sys.stderr)
     sys.exit(1)
-print("PASS: test signals go only to pids proven above 1")
+print("PASS: test and product signals go only to pids proven above 1")
