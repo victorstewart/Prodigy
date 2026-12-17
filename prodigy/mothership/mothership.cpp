@@ -2712,54 +2712,17 @@ static bool parseACMEAccountJSON(simdjson::dom::element value, MothershipACMEAcc
   return true;
 }
 
+// Prodigy's own DNS resolver is the one service a plan may name by a fixed
+// string. Every application's service is ${service:App/role[.groupN]},
+// resolved through the cluster's reservations; Mothership compiles no
+// application's IDs.
 static bool resolveServiceName(String serviceName, uint64_t& service)
 {
-  if (auto it = MeshRegistry::serviceMappings.find(serviceName); it != MeshRegistry::serviceMappings.end())
+  if (serviceName.equal("MeshRegistry::DNS::resolver"_ctv))
   {
-    service = it->second;
+    service = MeshRegistry::DNS::resolver;
     return true;
   }
-
-  int64_t dot = serviceName.rfindChar('.');
-  if (dot <= 0 || dot >= int64_t(serviceName.size() - 1))
-  {
-    return false;
-  }
-
-  String suffix = serviceName.substr(uint64_t(dot + 1), serviceName.size() - uint64_t(dot + 1), Copy::no);
-  if (suffix.size() <= 5 || memcmp(suffix.data(), "group", 5) != 0)
-  {
-    return false;
-  }
-
-  uint32_t group = 0;
-  for (uint64_t i = 5; i < suffix.size(); i++)
-  {
-    uint8_t c = suffix.data()[i];
-    if (c < '0' || c > '9')
-    {
-      return false;
-    }
-
-    group = (group * 10) + uint32_t(c - '0');
-    if (group >= maxStatefulShardGroups)
-    {
-      return false;
-    }
-  }
-
-  String baseService = serviceName.substr(0, uint64_t(dot), Copy::yes);
-  if (auto it = MeshRegistry::serviceMappings.find(baseService); it != MeshRegistry::serviceMappings.end())
-  {
-    if (MeshServices::isPrefix(it->second) == false)
-    {
-      return false;
-    }
-
-    service = MeshServices::constrainPrefixToGroup(it->second, group);
-    return MeshServices::isShard(service);
-  }
-
   return false;
 }
 
@@ -22662,9 +22625,9 @@ LOCAL_RUNTIME
     return socket.requestApplicationReport(applicationID, report);
   }
 
-  // A plan's service value: a MeshRegistry name (kept until those strings are
-  // retired), or ${service:App/<role>[.groupN]}, which takes a placeholder
-  // until resolveDeferredServiceReferences. Any other value is rejected.
+  // A plan's service value: Prodigy's DNS resolver by its fixed name, or
+  // ${service:App/<role>[.groupN]}, which takes a placeholder until
+  // resolveDeferredServiceReferences. Any other value is rejected.
   bool declareServiceReference(const String& reference, Vector<MothershipDeferredServiceReference>& deferred, uint64_t& service)
   {
     if (resolveServiceName(reference, service)) return true;
@@ -25919,10 +25882,6 @@ LOCAL_RUNTIME
     {
       applicationID = response.applicationID;
     }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
-    }
     else
     {
       basics_log("application name does not exist in reserved application registry\n");
@@ -26000,10 +25959,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
@@ -26094,10 +26049,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
@@ -33012,6 +32963,12 @@ public:
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
   std::function<bool(DeploymentVersionReserveRequest&, DeploymentVersionReserveResponse&)> unitTestReserveDeploymentVersionID;
   std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
+
+  bool unitTestReserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath, bool& createdVersion,
+                                              String& failure)
+  {
+    return reserveDeploymentPlanVersionID(plan, artifactPath, createdVersion, failure);
+  }
 
   bool unitTestResolveNamedDeployment(std::string_view text, uint64_t& deploymentID, String& failure)
   {

@@ -61,14 +61,16 @@ ln "${bundle_artifact}" "${bundle_home}/prodigy.${architecture}.bundle.tar.zst"
 ln "${bundle_sha256}" "${bundle_home}/prodigy.${architecture}.bundle.tar.zst.sha256"
 export XDG_DATA_HOME="${work_root}/share"
 plan="${work_root}/pingpong.plan.json"
+application_name="$(prodigy_dev_harness_application_name "$(prodigy_dev_harness_application_id)")"
 jq -n \
    --arg architecture "${architecture}" \
+   --arg name "${application_name}" \
    --argjson storageMB "${storage_mb}" \
    --argjson rootFilesystemReadOnly "${read_only_root}" \
    --argjson runAsID "${run_as_id}" \
    --argjson wormholes "$( (( skip_probe )) && echo '[]' || { echo '{'; prodigy_dev_public_endpoint_wormholes_json 19090 | sed '$ s/,$//'; echo '}'; } | jq -c .wormholes)" '
    {
-      name:"PingPongSmoke",
+      name:$name,
       config:{
          type:"ApplicationType::stateless",
          architecture:$architecture,
@@ -96,7 +98,7 @@ jq -n \
          moveableDuringCompaction:true
       },
       advertisements:[{
-         service:"${service:PingPongSmoke/clients}",
+         service:("${service:" + $name + "/clients}"),
          startAt:"ContainerState::scheduled",
          stopAt:"ContainerState::destroying",
          port:19090
@@ -108,7 +110,7 @@ jq -n \
 
 # The container proves its quota at the grant; wait for that line.
 receipt_args=()
-(( storage_mb )) && receipt_args=(--deploy-container-log-receipt="PingPongSmoke|pingpong-storage-quota|grantMB=${storage_mb}|result=held")
+(( storage_mb )) && receipt_args=(--deploy-container-log-receipt="${application_name}|pingpong-storage-quota|grantMB=${storage_mb}|result=held")
 public_args=()
 (( skip_probe )) || public_args=("${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}")
 "${launcher}" "${prodigy_bin}" \
@@ -122,7 +124,7 @@ public_args=()
    --test-storage-device-mb="$(( storage_mb ? 512 : 0 ))" \
    --deploy-plan-json="${plan}" \
    --deploy-container-zstd="${container_artifact}" \
-   --deploy-report-application=PingPongSmoke \
+   --deploy-report-application="${application_name}" \
    --deploy-report-min-healthy=1 \
    --deploy-report-min-target=1 \
    --deploy-report-min-deployed=1 \
