@@ -85,7 +85,7 @@ foreach(REQUIRED IN ITEMS
    "Ring::queueWaitid"
    "Ring::queueTimeout"
    "ProdigyHostSuspend"
-   "prodigySignalProcessGroup(pid, SIGKILL)"
+   "kill(-pid, SIGKILL)"
    "String diagnostic"
    "credential command deadline exceeded")
    string(FIND "${COMMAND_CAPTURE}" "${REQUIRED}" OFFSET)
