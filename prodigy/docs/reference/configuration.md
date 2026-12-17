@@ -22,9 +22,22 @@ A stateful plan scales through vertical CPU, memory and storage upscale rules. A
 
 Scalers have no plan bounds. Mothership rejects `minValue` and `maxValue` on every rule.
 
-Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field. `config.isolatedChildMemoryMB` gives each isolated child cgroup its memory limit. `config.isolatedChildCgroups` is how many such children Neuron creates beside the main process. Set it between 1 and 64 when `isolatedChildMemoryMB` is positive, and leave it at 0 (or omit it) otherwise. Mothership and Brain admission reject any other combination.
+## Per-container sizes and child limits
 
-`config.backgroundChildMemoryPercent` gives the container one `background` cgroup beside the main process, for a single forked child that does work in the background, such as writing a copy of the process's state. It is 0 (the default: no such cgroup), or 1 to 50, and the resulting share of `memoryMB` must be at least 64 MB; Mothership and Brain admission reject anything else.
+Use JSON integers for these `config` fields. For each base size, choose one unit and specify the field only once. Mothership converts 1 GB to 1,024 MB. The ranges include both endpoints.
+
+| Base size | MB field and range | GB field and range |
+| --- | --- | --- |
+| Memory | `memoryMB` 1–65,536 | `memoryGB` 1–64 |
+| Storage | `storageMB` 0–1,048,576 | `storageGB` 0–1,024 |
+| Filesystem | `filesystemMB` 1–1,024 | `filesystemGB` 1 |
+
+Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field.
+
+For isolated children, set `config.isolatedChildMemoryMB` to 1–1,024 MB per child and `config.isolatedChildCgroups` to 1–64. Both fields default to zero. If either is zero, the other must also be zero.
+
+For a single forked child that works in the background, such as writing a copy of the process’s state, set `config.backgroundChildMemoryPercent` to 1–50. The resulting share of the container's memory, rounded down to whole MB, must be at least 64 MB. The default of 0 disables the background cgroup.
+
 - **Memory:** the child's `memory.max` is that share of `memoryMB`, its `memory.high` is seven eighths of that, and it has no swap. Both are rewritten whenever the container's memory changes in place. The share itself may change in place, but adding or removing the cgroup needs a new container.
 - **CPU and processes:** the child holds one process and runs on `cpu.idle`, so it uses only CPU the main process leaves unused inside the container's grant.
 - **Starting the child:** the container receives the cgroup as `backgroundChildCgroup` (-1 when absent) and starts the child into it with `CLONE_INTO_CGROUP`.
