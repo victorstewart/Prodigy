@@ -911,7 +911,16 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
 // election a majority of receipts suffices: a peer that never acknowledges,
 // such as a returning master refusing a divergent revision, cannot hold
 // recovery forever.
-static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false)
+//
+// A superseded authority ticket (an older generation refused for writer
+// capacity and retried) can still count as pending when the final receipt
+// arrives, so that pass stops on durability. Its drain owes no receipt and is
+// the last event: it must resume recovery, but not after the epoch moved and
+// not before every required receipt is present.
+enum class RetirementReceiptTicket : uint8_t { none, drainsAfterFinalReceipt, drainsBeforeFinalReceipt, drainsAfterEpochLoss };
+
+static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false,
+    RetirementReceiptTicket ticket = RetirementReceiptTicket::none)
 {
   ScopedFreshRing ring = {};
   StreamingTestBrain brain = {};
@@ -1029,18 +1038,60 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
     acknowledgement.transitionDigest.assign(authorityDigest);
     brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
   };
-  acknowledge(peers[0]);
-  if (frontierElection)
+  auto drainSupersededTicket = [&](uint64_t writeEpoch) {
+    brain.settleMasterAuthorityCommit(writeEpoch, brain.masterAuthorityRuntimeState.generation - 1, false,
+                                      BrainBase::RuntimePersistenceResult::durable, {});
+  };
+  if (ticket != RetirementReceiptTicket::none)
+  {
+    const uint64_t writeEpoch = brain.masterAuthorityEpoch;
+    ++brain.masterAuthorityPersistencePending;
+    acknowledge(peers[0]);
+    if (ticket == RetirementReceiptTicket::drainsBeforeFinalReceipt)
+    {
+      drainSupersededTicket(writeEpoch);
+      suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                       !brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_ticket_drain_without_every_receipt_stays_held");
+      acknowledge(peers[1]);
+      suite.expect(brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_resumes_on_final_receipt_after_ticket_drained");
+    }
+    else
+    {
+      acknowledge(peers[1]);
+      suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                       !brain.deploymentsWaitingForDNS.contains(deploymentID) &&
+                       brain.recoveryAwaitingRetirementAuthorityAck,
+                   "recovery_final_receipt_held_by_superseded_authority_ticket");
+      if (ticket == RetirementReceiptTicket::drainsAfterEpochLoss) brain.masterAuthorityEpoch += 1;
+      drainSupersededTicket(writeEpoch);
+      if (ticket == RetirementReceiptTicket::drainsAfterEpochLoss)
+        suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                         !brain.deploymentsWaitingForDNS.contains(deploymentID),
+                     "recovery_ticket_drain_after_epoch_loss_does_not_resume");
+      else
+        suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                         brain.deploymentsWaitingForDNS.contains(deploymentID) &&
+                         !brain.recoveryAwaitingRetirementAuthorityAck,
+                     "recovery_resumes_when_superseded_authority_ticket_drains");
+    }
+  }
+  else
+  {
+    acknowledge(peers[0]);
+    if (frontierElection)
+      suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                       brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_resumes_on_majority_receipt_under_frontier_election");
+    else
+      suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_stays_held_until_every_peer_receipt");
+    acknowledge(peers[1]);
     suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
                      brain.deploymentsWaitingForDNS.contains(deploymentID),
-                 "recovery_resumes_on_majority_receipt_under_frontier_election");
-  else
-    suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
-                 "recovery_stays_held_until_every_peer_receipt");
-  acknowledge(peers[1]);
-  suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
-                   brain.deploymentsWaitingForDNS.contains(deploymentID),
-               "recovery_resumes_on_final_peer_retirement_authority_receipt");
+                 "recovery_resumes_on_final_peer_retirement_authority_receipt");
+  }
 
   brain.routableResourceLeaseRuntimeState.clear();
   brain.deploymentsWaitingForDNS.clear();

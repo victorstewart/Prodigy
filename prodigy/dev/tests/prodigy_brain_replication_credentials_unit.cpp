@@ -55087,6 +55087,10 @@ int main(void)
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsAfterFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true, RetirementReceiptTicket::drainsAfterFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsBeforeFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsAfterEpochLoss);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testAuthorityMajorityCommit(suite);
     testPersistedInventoryRecoveryBlockers(suite);

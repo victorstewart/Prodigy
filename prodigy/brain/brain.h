@@ -11129,7 +11129,13 @@ public:
                                    ? result : RuntimePersistenceResult::failed);
     if (lifetime.expired()) return;
     settleMasterAuthorityGenerationWaiters();
-    if (lifetime.expired() || masterAuthorityEpoch != epoch) return;
+    if (lifetime.expired()) return;
+    if (masterAuthorityEpoch != epoch)
+    {
+      // A write of an earlier epoch still counted as pending; see below.
+      resumeRecoveryHeldForRetirementReceipts();
+      return;
+    }
     flushProvisioningAcknowledgements();
     if (!lifetime.expired() && masterAuthorityEpoch == epoch && result == RuntimePersistenceResult::durable)
     {
@@ -11142,6 +11148,21 @@ public:
         generation < masterAuthorityRuntimeState.generation && boundedAuthorityEffects() &&
         weAreMaster && recoveryAuthoritySnapshotDurable())
       applyDeferredResizeObservations();
+    // The final retirement receipt may arrive while an older (superseded)
+    // ticket still counts as pending, so that pass stopped on durability.
+    // No further receipt is owed; this drain is the last wake-up.
+    if (!lifetime.expired()) resumeRecoveryHeldForRetirementReceipts();
+  }
+
+  // A recovery pass held only for the retirement authority receipts resumes
+  // once they are all present and the authority snapshot is durable: on the
+  // final receipt, or on the drain of the last pending authority write.
+  void resumeRecoveryHeldForRetirementReceipts(void)
+  {
+    if (recoveryAwaitingRetirementAuthorityAck && weAreMaster &&
+        recoveryAwaitingRetirementAuthorityAckEpoch == masterAuthorityEpoch &&
+        recoveryAuthoritySnapshotDurable() && containerRetirementAuthorityAcknowledged())
+      recoverDeploymentsAfterNeuronState();
   }
 
   void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
