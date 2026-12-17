@@ -4057,6 +4057,39 @@ public:
     if (!pendingReplacementGroups.empty())
       basics_log("recovered pending replacements deploymentID=%llu slots=%u: waiting for capacity or a seed source\n",
                  (unsigned long long)plan.config.deploymentID(), unsigned(pendingReplacementGroups.size()));
+    reportSeedlessPendingReplacements();
+  }
+
+  // Groups whose missing members wait on a seed source, each told to
+  // Mothership once while it waits. A group that lost every member stays
+  // here until one returns: nothing creates an empty store where data may
+  // have been served.
+  bytell_hash_set<uint32_t> seedlessPendingGroupsReported;
+
+  void reportSeedlessPendingReplacements(void)
+  {
+    bytell_hash_set<uint32_t> waiting;
+    for (uint32_t group : pendingReplacementGroups)
+      if (group < nShardGroups && !statefulSeedSourceAvailable(group) &&
+          (!previous || !previous->statefulSeedSourceAvailable(group))) waiting.insert(group);
+    bytell_hash_set<uint32_t> reported;
+    for (uint32_t group : seedlessPendingGroupsReported)
+      if (waiting.contains(group)) reported.insert(group);
+    seedlessPendingGroupsReported = std::move(reported);
+    if (thisBrain == nullptr) return;
+    for (uint32_t group : waiting)
+    {
+      if (seedlessPendingGroupsReported.contains(group)) continue;
+      seedlessPendingGroupsReported.insert(group);
+      const uint32_t missing = uint32_t(std::count(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), group));
+      const uint32_t present = uint32_t(containersByShardGroup.countEntriesFor(group));
+      String message;
+      message.snprintf<"shard group {itoa} has {itoa} missing members and {itoa} present: they wait for a healthy member of the group to seed them, and none is created empty"_ctv>(
+          group, missing, present);
+      basics_log("placePendingReplacements seedless deploymentID=%llu shardGroup=%u missing=%u present=%u\n",
+                 (unsigned long long)plan.config.deploymentID(), unsigned(group), unsigned(missing), unsigned(present));
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
   }
 
   bool recoveryNeedsSeed() const
@@ -4096,6 +4129,7 @@ public:
       groups.push_back(group);
       return true;
     });
+    reportSeedlessPendingReplacements();
     if (groups.empty()) co_return;
     basics_log("placePendingReplacements deploymentID=%llu slots=%u: ready to seed\n",
                (unsigned long long)plan.config.deploymentID(), unsigned(groups.size()));
@@ -7648,6 +7682,20 @@ private:
     if (queued)
     {
       schedule(nullptr);
+    }
+  }
+
+  void statefulWorkerTopologyGreenBootstrapCounts(uint32_t& expected, uint32_t& observed, uint32_t& ready, uint32_t& barrier) const
+  {
+    expected = uint32_t(statefulWorkerTopologyLockedShardGroups.size() * 3);
+    observed = ready = barrier = 0;
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) == false ||
+          containerUsesStatefulWorkerTopologyUpgradeTarget(container) == false) continue;
+      ++observed;
+      if (container->state == ContainerState::healthy && container->runtimeReady) ++ready;
+      if (containerHasStatefulWorkerTopologyCutoverBarrier(container)) ++barrier;
     }
   }
 
@@ -12345,7 +12393,17 @@ public:
     }
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup())
     {
-      if (reason) reason->assign("a worker topology upgrade is in progress"_ctv);
+      if (reason && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
+      {
+        // Cutover waits on every green member's own cutover barrier, with no
+        // deadline (a seed may take as long as the data needs). Say which
+        // part is missing, so a member that never publishes it is visible.
+        uint32_t expected = 0, observed = 0, ready = 0, barrier = 0;
+        statefulWorkerTopologyGreenBootstrapCounts(expected, observed, ready, barrier);
+        reason->snprintf<"a worker topology upgrade is in progress: {itoa} of {itoa} green members launched, {itoa} healthy and runtime-ready, {itoa} reporting the cutover barrier"_ctv>(
+            observed, expected, ready, barrier);
+      }
+      else if (reason) reason->assign("a worker topology upgrade is in progress"_ctv);
       return false;
     }
     if (!waitingOnContainers.empty() || !toSchedule.empty())

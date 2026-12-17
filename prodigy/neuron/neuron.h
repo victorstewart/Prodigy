@@ -10250,6 +10250,16 @@ public:
                                (unsigned long long)container->plan.uuid);
               }
               if (sliceFD >= 0) ::close(sliceFD);
+
+              // Only a launch opens these beside the leaf. An adopted member
+              // must reopen them too, or every later resize fails on the
+              // missing background child and the memory scaler counts the
+              // child's transient charge as the container's own.
+              String childFailure = {};
+              if (!ContainerManager::ensureIsolatedChildCgroupDescriptors(container, &childFailure) ||
+                  !ContainerManager::ensureBackgroundChildCgroupDescriptor(container, &childFailure))
+                std::fprintf(stderr, "restoreContainer child cgroup not reopened uuid=%llu reason=%s\n",
+                             (unsigned long long)container->plan.uuid, childFailure.c_str());
             }
 
             memset(container->lcores, 0, sizeof(container->lcores));
@@ -10276,6 +10286,10 @@ public:
                            configuredCPUs.c_str(),
                            effectiveCPUs.c_str(),
                            unsigned(container->plan.logicalCores()));
+                if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
+                for (int fd : container->isolatedChildCgroups) ::close(fd);
+                container->isolatedChildCgroups.clear();
+                if (container->backgroundChildCgroup >= 0) ::close(std::exchange(container->backgroundChildCgroup, -1));
                 delete container;
                 malformedStateUpload = true;
                 break;
