@@ -404,13 +404,19 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
                                        migration), "the TidesDB migration admits a retired retained-recovery schema")
         # A Neuron launch carries no retained storage source.
         validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        # Brain and Neuron share one decoder: replacement UUID, bootstrap, then
+        # an optional operation ID that must end the frame.
         case = validation[validation.index("case NeuronTopic::spinContainer:"):]
         case = case[:case.index("case NeuronTopic::", len("case NeuronTopic::spinContainer:"))]
-        self.assertIn("return decodeSpinContainer(", case, "spinContainer validation left the shared decoder")
+        self.assertIn("return decodeSpinContainer(", case, "spinContainer bypasses its shared decoder")
         spin = validation[validation.index("static bool decodeSpinContainer("):]
-        spin = spin[:spin.index("\n}\n")]
-        self.assertEqual(len(re.findall(r'extractVariable\w*\(|consumeVariable\(', spin)), 1,
-                         "spinContainer admits a trailing retained storage source")
+        spin = spin[:spin.index("\n}\n") + 3]
+        reads = len(re.findall(r'(?:extract|consume)Variable\w*\(', spin))
+        self.assertEqual(reads, 1, "spinContainer admits a trailing retained storage source")
+        self.assertIn("decodeLaunchOperationID(cursor, terminal, operationID)", spin)
+        operation = validation[validation.index("static bool decodeLaunchOperationID("):]
+        operation = operation[:operation.index("\n}\n")]
+        self.assertIn("cursor != terminal))", operation, "a launch operation ID no longer ends the frame")
 
     def test_materialized_recovery_and_retained_rearm_topics_stay_reserved(self):
         enums = (ROOT / "enums/datacenter.h").read_text()
