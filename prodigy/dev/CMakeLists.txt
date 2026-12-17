@@ -1041,11 +1041,14 @@ foreach(prodigy_target IN LISTS PRODIGY_ALL_BUILD_TARGETS)
    endif()
 endforeach()
 # Prodigy names no application beyond DNS. Without an owner's manifest the
-# presets unit proves the manifest hook against a neutral fixture, and the
-# empty unit proves the default names nothing else.
+# presets unit proves the manifest hook against a neutral fixture, the plan
+# admission unit checks Mothership's role numbers against that fixture's
+# compiled roles, and the empty unit proves the default names nothing else.
 if ("${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
-   target_compile_definitions(prodigy_mesh_presets_unit PRIVATE
-      PRODIGY_MESH_PRESET_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mesh.presets.fixture.inc")
+   foreach(prodigy_fixture_target IN ITEMS prodigy_mesh_presets_unit ${PRODIGY_PLAN_ADMISSION_TARGET})
+      target_compile_definitions(${prodigy_fixture_target} PRIVATE
+         PRODIGY_MESH_PRESET_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mesh.presets.fixture.inc")
+   endforeach()
 endif()
 
 # The authenticated stream owns this pinned handshake implementation; Cargo
