@@ -43978,6 +43978,90 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
 // inherited, moves the Brain left on the source, and records its own transfer
 // naming the failed incarnation. Until then the source owner keeps inventory
 // ownership so deployments recover.
+// A follower stages a peer bundle on the artifact worker. When its master
+// view moves meanwhile, it drops the bundle; the sender keeps that bundle
+// issued to this peer until the stream that carried it closes, so a silent
+// drop leaves the rollout waiting for an echo that never comes. The drop must
+// close the still-live delivering stream so the coordinator resends.
+static void testPeerBundleDroppedOnMasterChangeForcesResend(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestBrain follower = {};
+  NoopBrainIaaS iaas = {};
+  follower.iaas = &iaas;
+  ScopedSocketPair masterSockets = {};
+  if (masterSockets.create(suite, "peer_bundle_master_change_socket") == false) return;
+  const int fixedSlot = masterSockets.adoptLeftIntoFixedFileSlot();
+  if (suite.require(fixedSlot >= 0, "peer_bundle_master_change_adopts_fixed_slot") == false) return;
+  BrainView master = {};
+  authorizeMasterPeerForTest(follower, master, fixedSlot, uint128_t(0x5E1A3001ULL), 5'013'001);
+  master.pendingSend = true;
+  follower.brains.insert(&master);
+  suite.expect(follower.getExistingMasterUUID() == master.uuid,
+               "peer_bundle_master_change_fixture_follows_the_sender");
+  suite.expect(follower.queuePeerBundleArtifact(&master, "peer-bundle-master-change-bytes"_ctv) &&
+                   follower.pendingPeerBundleArtifact != nullptr,
+               "peer_bundle_master_change_fixture_stages_the_bundle");
+  const uint64_t deliveringGeneration = master.ioGeneration;
+  // While the worker stages it, this follower stops recognizing the sender.
+  master.isMasterBrain = false;
+  master.existingMasterUUID = 0;
+  follower.noMasterYet = true;
+  const bool settled = scopedRing.runUntil([&] { return follower.pendingPeerBundleArtifact == nullptr; });
+  // The close may already have completed inside the Ring run: either way the
+  // delivering stream generation is gone, which is what clears the sender's
+  // issued bundle and makes it resend.
+  suite.expect(settled && (Ring::socketIsClosing(&master) || master.ioGeneration != deliveringGeneration),
+               "peer_bundle_dropped_on_master_change_closes_the_delivering_stream_for_resend");
+  // Retire the worker's raw poll and the queued close before the Ring goes.
+  follower.stopArtifactIO();
+  scopedRing.runFor(10);
+}
+
+// A former coordinator prepares its own successor transaction on the artifact
+// worker. A full worker queue refuses that submission before any of it runs,
+// and nothing re-drives a cancelled preparation on that exec path, so the
+// refusal must wait for a worker slot and resubmit instead of cancelling.
+static void testBundleExecInstallWaitsForArtifactSlot(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  if (suite.require(brain.ensureArtifactIO(), "bundle_exec_install_slot_wait_worker_starts") == false) return;
+  std::atomic<bool> release = false;
+  uint32_t blockersDone = 0;
+  bool filled = true;
+  for (uint32_t index = 0; index < ProdigyArtifactIO::maximumJobs; ++index)
+  {
+    filled = brain.artifactIO->submit(0,
+        [&release] { while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+        [&blockersDone] { ++blockersDone; }, [](std::exception_ptr) {}) && filled;
+  }
+  suite.expect(filled && brain.artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity,
+               "bundle_exec_install_slot_wait_fixture_fills_the_worker");
+  auto preparation = std::make_shared<Brain::BundleExecInstallPreparation>();
+  // Under the unit's private staged-bundle path; neither entry exists.
+  preparation->installRoot.assign(prodigyStagedBundlePath());
+  preparation->installRoot.append(".slot-wait-install"_ctv);
+  preparation->stagedBundlePath.assign(prodigyStagedBundlePath());
+  preparation->stagedBundlePath.append(".slot-wait-missing"_ctv);
+  brain.bundleInstallPreparing = true;
+  brain.bundleExecInstall = preparation->install;
+  brain.submitBundleExecInstallPreparation(preparation, 0);
+  suite.expect(brain.bundleInstallPreparing && brain.bundleExecInstall == preparation->install,
+               "bundle_exec_install_full_worker_waits_instead_of_cancelling");
+  release = true;
+  const bool settled = scopedRing.runUntil([&] { return brain.bundleInstallPreparing == false; });
+  // The missing staged bundle fails approval: only a resubmitted job records it.
+  suite.expect(settled && blockersDone == ProdigyArtifactIO::maximumJobs && preparation->failure.empty() == false &&
+                   brain.bundleExecInstall == nullptr,
+               "bundle_exec_install_resubmits_once_a_worker_slot_frees");
+  release = true;
+  brain.stopArtifactIO();
+  scopedRing.runFor(10);
+}
+
 static void testInheritedUpgradeRolloutResumesOnTarget(TestSuite& suite)
 {
   using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
@@ -55299,6 +55383,7 @@ int main(void)
         "authority-replies",
         "async-recovery",
         "new-flow-ring-withdrawal",
+        "bundle-exec-backpressure",
         "deployment-replication-bound",
         "owed-recovery-redrive",
         "recovered-indexed-successor",
@@ -56173,6 +56258,13 @@ int main(void)
   {
     testPromotedMasterCompletesInheritedWorkerTransition(suite);
     std::printf("INHERITED_WORKER_RESUME_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "bundle-exec-backpressure") == 0)
+  {
+    testBundleExecInstallWaitsForArtifactSlot(suite);
+    testPeerBundleDroppedOnMasterChangeForcesResend(suite);
+    std::printf("BUNDLE_EXEC_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-rollout-resume") == 0)
@@ -57070,6 +57162,8 @@ int main(void)
   testMachineConstructionInitializesLifecycleState(suite);
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
   testInheritedUpgradeRolloutResumesOnTarget(suite);
+  testBundleExecInstallWaitsForArtifactSlot(suite);
+  testPeerBundleDroppedOnMasterChangeForcesResend(suite);
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
   testFollowerBrainMachineCarrierLifecycle(suite);
   testBrainMachineExecSealsBoundCarrier(suite);

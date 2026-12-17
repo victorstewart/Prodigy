@@ -40791,6 +40791,16 @@ public:
     }
   }
 
+  struct BundleExecInstallPreparation {
+    std::shared_ptr<ProdigyPreparedBundleInstall> install =
+        std::make_shared<ProdigyPreparedBundleInstall>();
+    String installRoot;
+    String stagedBundlePath;
+    String expectedBundle;
+    String failure;
+    bool ready = false;
+  };
+
   void prepareBundleExecInstall(void)
   {
     String installRoot;
@@ -40799,16 +40809,7 @@ public:
       cancelPreparedBundleExecInstall("cannot resolve the serving Brain install root");
       return;
     }
-    struct Preparation {
-      std::shared_ptr<ProdigyPreparedBundleInstall> install =
-          std::make_shared<ProdigyPreparedBundleInstall>();
-      String installRoot;
-      String stagedBundlePath;
-      String expectedBundle;
-      String failure;
-      bool ready = false;
-    };
-    auto preparation = std::make_shared<Preparation>();
+    auto preparation = std::make_shared<BundleExecInstallPreparation>();
     preparation->installRoot = std::move(installRoot);
     preparation->stagedBundlePath = prodigyStagedBundlePath();
     preparation->expectedBundle = bundleExecExpectedSHA256.empty() ?
@@ -40821,8 +40822,21 @@ public:
     }
     bundleInstallPreparing = true;
     bundleExecInstall = preparation->install;
+    submitBundleExecInstallPreparation(preparation, 0);
+  }
+
+  static constexpr uint32_t bundleExecInstallSlotWaitLimit = 20;
+
+  // A full artifact worker queue refuses the successor transaction before any
+  // of it runs. That is backpressure, not a failed preparation: wait for a
+  // slot and resubmit the same preparation (bounded). Nothing else re-drives a
+  // cancelled preparation on a former coordinator's own exec, so cancelling
+  // here would leave that machine on the source build and stall the rollout.
+  void submitBundleExecInstallPreparation(std::shared_ptr<BundleExecInstallPreparation> preparation,
+                                          uint32_t slotWaits)
+  {
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    if (!artifactIO->submitFinal(0,
+    if (artifactIO->submitFinal(0,
         [preparation] {
           ProdigyApprovedUpgradeBundle approved;
           if (!prodigyApproveBundleUpgradeContract(
@@ -40867,8 +40881,22 @@ public:
           if (lifetime.expired()) return;
           if (bundleExecInstall == preparation->install)
             cancelPreparedBundleExecInstall("successor transaction worker failed");
-        }))
-      cancelPreparedBundleExecInstall("successor transaction could not be queued");
+        })) return;
+    if (artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity &&
+        slotWaits < bundleExecInstallSlotWaitLimit)
+    {
+      artifactIO->whenJobSlotAvailable([this, preparation, lifetime, next = slotWaits + 1](bool available) {
+        if (lifetime.expired() || bundleExecInstall != preparation->install) return;
+        if (!available)
+        {
+          cancelPreparedBundleExecInstall("successor transaction worker stopped");
+          return;
+        }
+        submitBundleExecInstallPreparation(preparation, next);
+      });
+      return;
+    }
+    cancelPreparedBundleExecInstall("successor transaction could not be queued");
   }
 
   virtual void transitionToNewBundle(void)
@@ -42113,6 +42141,12 @@ public:
            getExistingMasterUUID() == operation->masterUUID;
   }
 
+  bool peerBundleArtifactStreamStillCurrent(const std::shared_ptr<PendingPeerBundleArtifact>& operation)
+  {
+    return brains.contains(operation->peer) && operation->peer->ioGeneration == operation->generation &&
+           operation->peer->uuid == operation->peerUUID && peerSocketActive(operation->peer);
+  }
+
   bool queuePeerBundleArtifact(BrainView *peer, const String& bundle)
   {
     if (!ensureArtifactIO() || bundle.empty()) return false;
@@ -42125,7 +42159,17 @@ public:
     operation->blob = bundle.substr(0, bundle.size(), Copy::yes);
     pendingPeerBundleArtifact = operation;
     auto discard = [this, operation] {
-      if (pendingPeerBundleArtifact == operation) pendingPeerBundleArtifact.reset();
+      if (pendingPeerBundleArtifact == operation)
+      {
+        pendingPeerBundleArtifact.reset();
+        // The sender cannot see this drop: it keeps the bundle issued to this
+        // peer until that stream closes and never resends otherwise. When the
+        // very stream that delivered the bundle is still live (only this
+        // follower's master view moved while staging), close it so whichever
+        // Brain still coordinates the rollout resends over a fresh stream.
+        if (peerBundleArtifactStreamStillCurrent(operation))
+          queueBrainCloseIfActive(operation->peer, "peer-bundle-master-changed", -ESTALE);
+      }
       (void)artifactIO->continueWith(
           [operation] { prodigyDiscardPreparedBundleArtifact(operation->prepared); },
           [] {}, [](std::exception_ptr) { std::fprintf(stderr, "peer bundle cleanup worker failed\n"); });
