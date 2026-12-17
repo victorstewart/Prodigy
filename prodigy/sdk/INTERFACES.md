@@ -206,7 +206,7 @@ Startup state rules:
 
 - seed your local pairing state from the startup pairing arrays before processing live control frames
 - `application_name` and `own_roles` identify this container; `own_roles` bit 5 (`sharding`) means the plan is sharded
-- `deployment_id` is carried on the wire but read and discarded by the SDKs; it is not exposed to applications (Rust still exposes it pending a decision)
+- `deployment_id` is the container's own deployment identity: nonzero, and stable for the container's whole life. Prodigy's C++ hub exposes it as `ContainerParameters::deploymentID` and the Rust SDK as `deployment_id`; the C, C++, Go, Python and TypeScript SDKs read past it. Applications use it to name their own deployment, for example in seed and replication requests
 - `private6` is the container's private IPv6 prefix for mesh traffic and local binding decisions
 - `datacenter_unique_tag` is mutable state and may later be updated by a control frame
 

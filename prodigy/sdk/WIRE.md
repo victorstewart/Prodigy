@@ -85,7 +85,7 @@ Field order:
 20. `flags: array<u64>` (index 2 is the initial-store disposition)
 21. `has_credential_bundle: bool`
 22. `credential_bundle` if present
-23. `deployment_id: u64`, the container's own deployment, an opaque identity; the SDKs read and discard it and do not expose it to applications (Rust still exposes it pending a decision)
+23. `deployment_id: u64`, the container's own deployment identity: nonzero, and stable for the container's whole life. Prodigy's C++ hub (`ContainerParameters::deploymentID`) and the Rust SDK (`deployment_id`) expose it; the C, C++, Go, Python and TypeScript SDKs read past it
 24. `task_attempt_number: u32`
 
 No byte may follow `task_attempt_number`.
