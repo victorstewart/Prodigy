@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 #endif
 
 class TestSuite {
@@ -734,7 +735,8 @@ static bool persistentInlineSnapshotMatches(const ProdigyPersistentBrainSnapshot
 // snapshot read back after a restart never depends on the value log.
 static void testPersistentStateKeepsValuesInline(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-persistent-inline-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-persistent-inline-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "persistent_inline_scratch_created");
   if (created == nullptr) return;
@@ -811,7 +813,8 @@ static void testPersistentStateKeepsValuesInline(TestSuite& suite)
 // separated values stay readable and its families are converted in place.
 static void testPersistentStateConvertsSeparatingStore(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-persistent-legacy-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-persistent-legacy-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "persistent_legacy_scratch_created");
   if (created == nullptr) return;
@@ -861,7 +864,8 @@ static void testPersistentStateConvertsSeparatingStore(TestSuite& suite)
 // exact.
 static int runPersistentReclaimRaceProof(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-persistent-reclaim-race-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-persistent-reclaim-race-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "persistent_reclaim_race_scratch_created");
   if (created == nullptr) return EXIT_FAILURE;
@@ -2834,7 +2838,8 @@ static void testWorkerBundleTransitionPersistentBinding(TestSuite& suite)
                    decoded.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty(),
                "worker_transition_older_codec_has_no_checkpoint_or_retirement_authority");
 
-  char scratch[] = "/tmp/prodigy-worker-bundle-transition-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-worker-bundle-transition-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *temp = mkdtemp(scratch);
   suite.expect(temp != nullptr, "worker_transition_persistent_binding_private_store");
   if (temp != nullptr)
@@ -3732,7 +3737,8 @@ int main(void)
   testPersistentStateKeepsValuesInline(suite);
   testPersistentStateConvertsSeparatingStore(suite);
 
-  char scratch[] = "/tmp/prodigy-prodigy-persistent-state-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-state-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)
@@ -5474,7 +5480,8 @@ int main(void)
                      legacyAuthorityV3.sourceAuthorityRecordsSHA256,
                  "legacy_bootstrap_authority_digest_selects_snapshot_for_v1_v2_and_raw_records_for_v3");
 
-    char authorityScratch[] = "/tmp/prodigy-prodigy-persistent-authority-records-XXXXXX";
+    std::string authorityScratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-authority-records-XXXXXX");
+    char *authorityScratch = authorityScratchTemplate.data();
     char *authorityDirectory = mkdtemp(authorityScratch);
     suite.expect(authorityDirectory != nullptr, "create_authority_records_digest_fixture");
     if (authorityDirectory != nullptr)
@@ -5921,7 +5928,8 @@ int main(void)
             bool expectedLoad,
             const String& expectedFailure,
             const char *name) {
-          char scratch[] = "/tmp/prodigy-prodigy-persistent-retirement-zero-sidecar-XXXXXX";
+          std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-retirement-zero-sidecar-XXXXXX");
+          char *scratch = scratchTemplate.data();
           char *created = mkdtemp(scratch);
           suite.expect(created != nullptr, name);
           if (created == nullptr)
@@ -6119,7 +6127,8 @@ int main(void)
   }
 
   {
-    char freshScratch[] = "/tmp/prodigy-prodigy-persistent-state-fresh-XXXXXX";
+    std::string freshScratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-state-fresh-XXXXXX");
+    char *freshScratch = freshScratchTemplate.data();
     char *freshCreated = mkdtemp(freshScratch);
     suite.expect(freshCreated != nullptr, "fresh_mkdtemp_created");
     if (freshCreated != nullptr)
@@ -7256,7 +7265,8 @@ int main(void)
             !prodigyApplyPersistentLocalBrainStateSecrets(publicBrainState, swappedRootSecrets),
         "local_transport_credentials_reject_identity_cluster_and_root_sidecar_mismatch");
 
-    char credentialScratch[] = "/tmp/prodigy-prodigy-persistent-transport-credentials-XXXXXX";
+    std::string credentialScratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-transport-credentials-XXXXXX");
+    char *credentialScratch = credentialScratchTemplate.data();
     char *credentialCreated = mkdtemp(credentialScratch);
     suite.expect(credentialCreated != nullptr, "local_transport_credentials_mkdtemp_created");
     if (credentialCreated != nullptr)
@@ -7347,7 +7357,8 @@ int main(void)
       suite.expect(cleanupPersistentStateRoots(credentialPath), "local_transport_credentials_cleanup_state_directory");
     }
 
-    char missingScratch[] = "/tmp/prodigy-prodigy-persistent-transport-missing-sidecar-XXXXXX";
+    std::string missingScratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-transport-missing-sidecar-XXXXXX");
+    char *missingScratch = missingScratchTemplate.data();
     char *missingCreated = mkdtemp(missingScratch);
     suite.expect(missingCreated != nullptr, "local_transport_credentials_missing_sidecar_mkdtemp_created");
     if (missingCreated != nullptr)

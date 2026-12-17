@@ -10,6 +10,7 @@
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 // First-boot inputs carry bootstrap SSH keys and transport TLS keys.
 
@@ -134,7 +135,8 @@ int main(void)
   TestSuite suite;
   testBootJSONArgumentRejected(suite);
 
-  char scratch[] = "/tmp/prodigy-startup-inputs-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-startup-inputs-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (::mkdtemp(scratch) == nullptr)
   {
     std::fprintf(stderr, "mkdtemp failed\n");

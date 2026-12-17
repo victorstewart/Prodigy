@@ -19,6 +19,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 #include <prodigy/deployment.plan.admission.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -540,7 +541,8 @@ int main(void)
 
   // The generic role plans resolve "local" by checking the socket path.
   // Their Brain requests use the in-memory callbacks below.
-  char directory[] = "/tmp/prodigy-plan-XXXXXX";
+  std::string directoryTemplate = prodigyTestScratchTemplate("prodigy-plan-XXXXXX");
+  char *directory = directoryTemplate.data();
   if (::mkdtemp(directory) == nullptr) return EXIT_FAILURE;
   std::string socketPath = std::string(directory) + "/control.sock";
   sockaddr_un address = {};

@@ -28,6 +28,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 extern char **environ;
 
@@ -963,7 +964,8 @@ int main(int argc, char **argv)
   (void)tidesdb_raise_open_file_limit(16'384);
   // Fixed short root, not TMPDIR: each case's daemon socket lives at
   // <base>/<case>/daemon/sock and must fit sockaddr_un::sun_path.
-  char scratch[] = "/tmp/prodigy-mothership-daemon-unit-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-mothership-daemon-unit-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (::mkdtemp(scratch) == nullptr) return EXIT_FAILURE;
   const std::string base = scratch;
   ::chmod(base.c_str(), 0700);

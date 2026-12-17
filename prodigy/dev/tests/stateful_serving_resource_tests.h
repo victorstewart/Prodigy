@@ -3,6 +3,7 @@
 #include <sys/un.h>
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 // Container half of the in-place vertical round trip: the resourceDelta
 // request Neuron forwards after it resizes the container, and the container's
@@ -28,7 +29,8 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
 {
   acknowledged = false;
   appliedMemoryMB = 0;
-  char path[] = "/tmp/prodigy-resource-delta-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-resource-delta-XXXXXX");
+  char *path = pathTemplate.data();
   if (::mkdtemp(path) == nullptr) return false;
   String socketPath = {};
   socketPath.assign(path);

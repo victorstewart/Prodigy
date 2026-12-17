@@ -39,6 +39,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 
 // Brain-to-Neuron pairing controls as the Brain sends them: the peer is named
@@ -3385,7 +3386,8 @@ public:
 
   ScopedTempDir()
   {
-    char pattern[] = "/tmp/prodigy-neuron-XXXXXX";
+    std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-XXXXXX");
+    char *pattern = patternTemplate.data();
     if (char *created = ::mkdtemp(pattern))
     {
       path = created;
@@ -9486,7 +9488,8 @@ static void testClusterReportIncludesMothershipConnectivityStatus(TestSuite& sui
 
 static void testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(TestSuite& suite)
 {
-  char scratchTemplate[] = "/tmp/prodigy-cluster-report-bundle-XXXXXX";
+  std::string scratchTemplateTemplate = prodigyTestScratchTemplate("prodigy-cluster-report-bundle-XXXXXX");
+  char *scratchTemplate = scratchTemplateTemplate.data();
   char *scratch = ::mkdtemp(scratchTemplate);
   suite.require(scratch != nullptr, "cluster_report_creates_private_bundle_fixture");
   if (scratch == nullptr)
@@ -16481,7 +16484,8 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   pending->digest = brain.updateSelfWorkerExpectedBundleSHA256;
   // The prepare completion started this renewal, so the artifact is staged
   // but unpublished: publication must continue an ArtifactIO job.
-  char stageDirectory[] = "/tmp/prodigy-admitted-renewal-XXXXXX";
+  std::string stageDirectoryTemplate = prodigyTestScratchTemplate("prodigy-admitted-renewal-XXXXXX");
+  char *stageDirectory = stageDirectoryTemplate.data();
   const bool staged = ::mkdtemp(stageDirectory) != nullptr;
   String stagedBundlePath = {};
   stagedBundlePath.assign(stageDirectory);
@@ -17716,7 +17720,8 @@ static void testCompletedLegacyControllerBootstrap(TestSuite& suite)
   sourceAuthority.hasCompletedInitialMasterElection = true;
   sourceAuthority.machineFragmentAssignments.push_back({brainUUID, brainFragment});
 
-  char scratch[] = "/tmp/prodigy-completed-controller-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-completed-controller-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (!suite.require(::mkdtemp(scratch) != nullptr, "completed_legacy_controller_has_private_fixture_store")) return;
   String path;
   path.snprintf<"{}/state"_ctv>(String(scratch));
@@ -18272,7 +18277,8 @@ static void testStagedWorkerRegistrationReplaysTargetForFreshGeneration(TestSuit
 static void testExactWorkerBundleStageRejectsMissingUpgradeContract(
     TestSuite& suite, bool requireApprovedFixture = false)
 {
-  char scratch[] = "/tmp/prodigy-worker-stage-contract-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-worker-stage-contract-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.require(created != nullptr, "worker_stage_contract_creates_scratch");
   if (created == nullptr) return;
@@ -25973,7 +25979,8 @@ static void testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(Te
 // hardware profile, then refreshed hours later and never sooner.
 static void testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(TestSuite& suite)
 {
-  char pattern[] = "/tmp/prodigy-neuron-inetbench-XXXXXX";
+  std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-inetbench-XXXXXX");
+  char *pattern = patternTemplate.data();
   suite.expect(::mkdtemp(pattern) != nullptr, "neuron_internet_benchmark_tempdir");
   String directory = {};
   directory.assign(pattern);
@@ -30545,7 +30552,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
     String root = {};
     ScopedArtifactStore()
     {
-      char pattern[] = "/tmp/prodigy-neuron-artifact-XXXXXX";
+      std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-artifact-XXXXXX");
+      char *pattern = patternTemplate.data();
       if (char *created = ::mkdtemp(pattern)) root.assign(created);
     }
     ~ScopedArtifactStore()
@@ -30606,7 +30614,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
 
 static void testContainerStoreEvictsExternallyRemovedCachedImage(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-container-store-cache-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-container-store-cache-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *scratchPath = ::mkdtemp(scratch);
   suite.expect(scratchPath != nullptr, "container_store_stale_cache_create_root");
   if (scratchPath == nullptr)
@@ -31191,7 +31200,8 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
     return;
   }
   const int pidfd = int(syscall(SYS_pidfd_open, rogue, 0));
-  char cgroupRoot[] = "/tmp/prodigy-drain-cgroup.XXXXXX";
+  std::string cgroupRootTemplate = prodigyTestScratchTemplate("prodigy-drain-cgroup.XXXXXX");
+  char *cgroupRoot = cgroupRootTemplate.data();
   const bool cgroupCreated = mkdtemp(cgroupRoot) != nullptr;
   const int cgroupFD = cgroupCreated ? open(cgroupRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
   suite.expect(pidfd >= 0 && cgroupFD >= 0, "neuron_drain_rogue_fixture_opens_pidfd_and_cgroup");
@@ -31473,7 +31483,8 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
       getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0;
   const uint16_t port = bound ? ntohs(address.sin_port) : 0;
   const int pidfd = child > 0 ? int(syscall(SYS_pidfd_open, child, 0)) : -1;
-  char recordRootTemplate[] = "/tmp/prodigy-ingress-admission.XXXXXX";
+  std::string recordRootTemplateTemplate = prodigyTestScratchTemplate("prodigy-ingress-admission.XXXXXX");
+  char *recordRootTemplate = recordRootTemplateTemplate.data();
   const char *recordRoot = mkdtemp(recordRootTemplate);
   suite.expect(child > 0 && port && pidfd >= 0 && recordRoot != nullptr, "local_ingress_admission_fixture_ready");
   String recordPath = {};

@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite
 {
@@ -220,7 +221,8 @@ int main(void)
                     output.empty() && failure == "credential command output exceeds 1 MiB"_ctv,
                 "command_capture_enforces_output_cap");
 
-   char pidPath[] = "/tmp/prodigy-command-capture-XXXXXX";
+   std::string pidPathTemplate = prodigyTestScratchTemplate("prodigy-command-capture-XXXXXX");
+   char *pidPath = pidPathTemplate.data();
    int pidFile = ::mkstemp(pidPath);
    suite.expect(pidFile >= 0, "command_capture_timeout_pid_file");
    if (pidFile >= 0)

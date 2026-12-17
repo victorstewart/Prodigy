@@ -15,6 +15,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -234,7 +235,8 @@ int main(void)
 
   basics_log("GPU model=%s bus=%s minor=%u\n", gpu.model.c_str(), gpu.busAddress.c_str(), gpu.deviceMinor);
 
-  char workspaceTemplate[] = "/tmp/prodigy-gpu-mount-smoke.XXXXXX";
+  std::string workspaceTemplateTemplate = prodigyTestScratchTemplate("prodigy-gpu-mount-smoke.XXXXXX");
+  char *workspaceTemplate = workspaceTemplateTemplate.data();
   char *workspacePath = mkdtemp(workspaceTemplate);
   suite.expect(workspacePath != nullptr, "mkdtemp_workspace_created");
   if (workspacePath == nullptr)

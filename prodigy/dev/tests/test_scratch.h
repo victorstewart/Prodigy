@@ -61,6 +61,14 @@ class ProdigyTestOwnedScratch
 public:
   explicit ProdigyTestOwnedScratch(const char *unit)
   {
+    // This scratch holds gigabytes, so it never falls back to a shared /tmp:
+    // the caller (ctest, or whoever runs the unit by hand) names its own root.
+    const char *configured = std::getenv("TMPDIR");
+    if (configured == nullptr || configured[0] == '\0')
+    {
+      std::fprintf(stderr, "FAIL: %s writes large scratch; set TMPDIR to a directory you own\n", unit);
+      std::exit(EXIT_FAILURE);
+    }
     root_ = prodigyTestScratchTemplate(unit) + ".scratch";
     std::string failure;
     if (claim(root_, lock_, failure) == false)

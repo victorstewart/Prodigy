@@ -49,6 +49,7 @@
 #include <utility>
 #include <unistd.h>
 #include <simdjson.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite;
 
@@ -976,9 +977,11 @@ public:
 
   String path = {};
 
-  bool create(const char *parent = "/tmp")
+  // Without a parent the directory goes under TMPDIR (test_scratch.h).
+  bool create(const char *parent = nullptr)
   {
-    std::string scratch = std::string(parent) + "/prodigy-deployments-unit-XXXXXX";
+    std::string scratch = parent ? std::string(parent) + "/prodigy-deployments-unit-XXXXXX"
+                                 : prodigyTestScratchTemplate("prodigy-deployments-unit-XXXXXX");
     char *created = ::mkdtemp(scratch.data());
     if (created == nullptr)
     {
