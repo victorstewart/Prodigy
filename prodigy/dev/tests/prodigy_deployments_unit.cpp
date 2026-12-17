@@ -20188,6 +20188,12 @@ int main(void)
     suite.expect(deployment.statefulWorkerTopologyUpgradeLocksShardGroup(3) == false, "stateful_worker_topology_upgrade_does_not_lock_out_of_range_group");
     suite.expect(deployment.desiredReplicaCountForShardGroup(0) == 6, "stateful_worker_topology_upgrade_doubles_desired_replicas_per_group");
     suite.expect(deployment.maxReplicasPerRackForShardGroup(0) == 2, "stateful_worker_topology_upgrade_allows_second_replica_per_rack");
+    // Cutover waits on every green member's barrier without a deadline; the
+    // growth hold says how far green bootstrap has come.
+    String heldReason = {};
+    suite.expect(deployment.statefulShardGroupGrowthReady(&heldReason) == false &&
+                     stringContains(heldReason, "0 of 9 green members launched, 0 healthy and runtime-ready, 0 reporting the cutover barrier"),
+                 "stateful_worker_topology_green_bootstrap_hold_names_missing_cutover_barriers");
   }
 
   {

@@ -7685,6 +7685,20 @@ private:
     }
   }
 
+  void statefulWorkerTopologyGreenBootstrapCounts(uint32_t& expected, uint32_t& observed, uint32_t& ready, uint32_t& barrier) const
+  {
+    expected = uint32_t(statefulWorkerTopologyLockedShardGroups.size() * 3);
+    observed = ready = barrier = 0;
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) == false ||
+          containerUsesStatefulWorkerTopologyUpgradeTarget(container) == false) continue;
+      ++observed;
+      if (container->state == ContainerState::healthy && container->runtimeReady) ++ready;
+      if (containerHasStatefulWorkerTopologyCutoverBarrier(container)) ++barrier;
+    }
+  }
+
   bool statefulWorkerTopologyUpgradeGreenReadyForCutover(void) const
   {
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false || statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap)
@@ -12379,7 +12393,17 @@ public:
     }
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup())
     {
-      if (reason) reason->assign("a worker topology upgrade is in progress"_ctv);
+      if (reason && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
+      {
+        // Cutover waits on every green member's own cutover barrier, with no
+        // deadline (a seed may take as long as the data needs). Say which
+        // part is missing, so a member that never publishes it is visible.
+        uint32_t expected = 0, observed = 0, ready = 0, barrier = 0;
+        statefulWorkerTopologyGreenBootstrapCounts(expected, observed, ready, barrier);
+        reason->snprintf<"a worker topology upgrade is in progress: {itoa} of {itoa} green members launched, {itoa} healthy and runtime-ready, {itoa} reporting the cutover barrier"_ctv>(
+            observed, expected, ready, barrier);
+      }
+      else if (reason) reason->assign("a worker topology upgrade is in progress"_ctv);
       return false;
     }
     if (!waitingOnContainers.empty() || !toSchedule.empty())
