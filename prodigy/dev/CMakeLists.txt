@@ -1312,12 +1312,6 @@ add_custom_command(OUTPUT "${TCX_HANDOFF_FIXTURE}"
 add_custom_target(tcx_handoff_fixture DEPENDS "${TCX_HANDOFF_FIXTURE}")
 add_dependencies(prodigy_switchboard_host_tcx_retention_unit tcx_handoff_fixture)
 
-add_custom_command(OUTPUT tunnel_to_nic.ebpf.o
-                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -MMD -MF tunnel_to_nic.ebpf.o.d -c ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c -o tunnel_to_nic.ebpf.o
-                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c
-                   DEPFILE tunnel_to_nic.ebpf.o.d)
-
-add_custom_target(tunnel_to_nic ALL DEPENDS tunnel_to_nic.ebpf.o)
 
 # Build the switchboard balancer object used by the neuron-owned switchboard runtime.
 add_custom_command(OUTPUT balancer.ebpf.o
@@ -1431,7 +1425,6 @@ add_custom_target(vdc_peer_pass DEPENDS vdc_peer_pass.ebpf.o)
 add_dependencies(mothership vdc_peer_pass)
 
 add_dependencies(prodigy
-   tunnel_to_nic
    balancer_router
    host_ingress_router
    host_egress_router
@@ -1690,7 +1683,6 @@ add_custom_command(
            container.ingress.router.declared.ebpf.o
            container.egress.router.ebpf.o
            container.egress.router.declared.ebpf.o
-           tunnel_to_nic.ebpf.o
            fake_ipv4_boundary_nat.ebpf.o
            ${_prodigy_retained_bundle_ebpf}
            "${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_SOURCE}"

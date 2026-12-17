@@ -559,7 +559,7 @@ int main(int argc, char *argv[])
   suite.expect(stringContains(tarListing, "container.ingress.router.declared.ebpf.o"), "bundle_contains_declared_container_ingress_ebpf");
   suite.expect(stringContains(tarListing, "container.egress.router.ebpf.o"), "bundle_contains_container_egress_ebpf");
   suite.expect(stringContains(tarListing, "container.egress.router.declared.ebpf.o"), "bundle_contains_declared_container_egress_ebpf");
-  suite.expect(stringContains(tarListing, "tunnel_to_nic.ebpf.o"), "bundle_contains_tunnel_to_nic_ebpf");
+  suite.expect(!stringContains(tarListing, "tunnel_to_nic"), "bundle_omits_unused_tunnel_to_nic_ebpf");
   suite.expect(stringContains(tarListing, "tools/fio"), "bundle_contains_fio_tool");
   suite.expect(stringContains(tarListing, "tools/iperf3"), "bundle_contains_iperf3_tool");
   suite.expect(stringContains(tarListing, "tools/sysbench"), "bundle_contains_sysbench_tool");
@@ -1305,8 +1305,7 @@ int main(int argc, char *argv[])
       "container.ingress.router.ebpf.o",
       "container.ingress.router.declared.ebpf.o",
       "container.egress.router.ebpf.o",
-      "container.egress.router.declared.ebpf.o",
-      "tunnel_to_nic.ebpf.o"};
+      "container.egress.router.declared.ebpf.o"};
 
   for (const char *requiredObject : requiredObjects)
   {

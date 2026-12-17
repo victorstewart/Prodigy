@@ -105,7 +105,7 @@ inline constexpr const char *prodigyRetainedRuntimeObjects[] = {
   "balancer.ebpf.o", "host.ingress.router.ebpf.o", "host.egress.router.ebpf.o",
   "container.ingress.router.ebpf.o", "container.ingress.router.declared.ebpf.o",
   "container.egress.router.ebpf.o", "container.egress.router.declared.ebpf.o",
-  "tunnel_to_nic.ebpf.o", "host.ingress.router.dev.ebpf.o", "fake_ipv4_boundary_nat.ebpf.o",
+  "host.ingress.router.dev.ebpf.o", "fake_ipv4_boundary_nat.ebpf.o",
   "vdc_peer_pass.ebpf.o"
 };
 
