@@ -9882,28 +9882,27 @@ enum class MothershipDeployWait : uint8_t {
   outcome
 };
 
-// --wait never waits without bound: with no seconds given it waits this long
-// for the outcome, and --wait=<seconds> names its own bound.
+// Every CLI outcome wait uses this limit unless --wait=<seconds> overrides it.
 constexpr uint32_t mothershipDeployWaitDefaultSeconds = 1800;
 constexpr uint32_t mothershipDeployWaitMaxSeconds = 86'400;
 
-// argv holds the deploy arguments after the command name.  waitSeconds is
-// --wait's bound, and 0 for every other form.
+// argv holds the deploy arguments after the command name. Targets that
+// return on acceptance skip the outcome wait entirely.
 static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWait& wait, uint32_t& waitSeconds)
 {
   wait = MothershipDeployWait::targetDefault;
-  waitSeconds = 0;
+  waitSeconds = mothershipDeployWaitDefaultSeconds;
   if (argc == 3) return true;
   if (argc != 4 || argv == nullptr || argv[3] == nullptr) return false;
   if (std::strcmp(argv[3], "--submit-only") == 0)
   {
     wait = MothershipDeployWait::submitOnly;
+    waitSeconds = 0;
     return true;
   }
   if (std::strcmp(argv[3], "--wait") == 0)
   {
     wait = MothershipDeployWait::outcome;
-    waitSeconds = mothershipDeployWaitDefaultSeconds;
     return true;
   }
   if (std::strncmp(argv[3], "--wait=", 7) == 0)
@@ -9932,12 +9931,9 @@ enum class MothershipDeployOutcome : uint8_t {
   timedOut
 };
 
-// Reads the spinApplication frames that follow the Brain's acceptance of
-// `deploymentID` until its terminal frame.  With waitMs > 0 the wait is
-// bounded from the call: past it the deployment fails with a named reason
-// and the last progress the Brain reported.  A stream that ends or breaks
-// before the terminal frame fails by name too.  waitMs == 0 keeps the
-// unbounded wait of a target's default.
+// Read the deployment's progress after acceptance until its terminal frame
+// or the deadline. Report the last progress on timeout and name the deployment
+// if the stream ends early.
 static MothershipDeployOutcome mothershipAwaitDeploymentOutcome(MothershipSocket& socket, uint64_t deploymentID,
                                                                 int64_t waitMs, bool emitCLIOutput, String& failure)
 {
@@ -9951,16 +9947,13 @@ static MothershipDeployOutcome mothershipAwaitDeploymentOutcome(MothershipSocket
   };
   for (;;)
   {
-    if (waitMs > 0)
-    {
-      const int64_t remainingMs = deadlineMs - Time::now<TimeResolution::ms>();
-      if (remainingMs <= 0) return timedOut();
-      socket.setRemoteIOTimeoutMs(int(std::min<int64_t>(remainingMs, INT_MAX)));
-    }
+    const int64_t remainingMs = deadlineMs - Time::now<TimeResolution::ms>();
+    if (remainingMs <= 0) return timedOut();
+    socket.setRemoteIOTimeoutMs(int(std::min<int64_t>(remainingMs, INT_MAX)));
     Message *response = socket.recvExpectedTopic(MothershipTopic::spinApplication);
     if (response == nullptr || MothershipTopic(response->topic) != MothershipTopic::spinApplication)
     {
-      if (waitMs > 0 && Time::now<TimeResolution::ms>() >= deadlineMs) return timedOut();
+      if (Time::now<TimeResolution::ms>() >= deadlineMs) return timedOut();
       const String& detail = socket.ioFailureDetail();
       failure.snprintf<"the Brain's deployment stream ended before deployment {itoa} reached an outcome: {}"_ctv>(
           deploymentID, detail.size() > 0 ? detail : String("terminal spinApplication response missing or unexpected"_ctv));
@@ -22402,7 +22395,7 @@ LOCAL_RUNTIME
                                    bool returnAfterInitialSpinOkay,
                                    bool emitCLIOutput,
                                    DeploymentDispatchResult& result,
-                                   int64_t outcomeWaitMs = 0)
+                                   int64_t outcomeWaitMs)
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
     auto debugLog = [debugDeploy](const char *stage) -> void {
@@ -25685,7 +25678,7 @@ LOCAL_RUNTIME
     DeploymentPlan candidate = {};
     String ignoredArtifactPath = {}, failure = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
-    // A comparison only reads: it must not reserve a version ID.
+    // Resolve application names without reserving a deployment version.
     if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
                               ignoredReturnAfterInitialSpinOkay, failure, false) == false)
     {
@@ -33404,9 +33397,9 @@ int main(int argc, char *argv[])
     message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]]\n");
     message.append("\t--submit-only returns after the initial accepted spin response; readiness remains unverified\n");
     message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
-    message.append("\tdeploys an application on the cluster\n");
+    message.append("\tDev and test clusters return on acceptance by default. Other targets wait up to 1800 seconds after acceptance.\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
-    message.append("\tread-only: validates JSON with the deployment parser and compares its normalized Bitsery plan to an accepted plan after masking version and artifact identity\n");
+    message.append("\tcompares normalized plans ignoring version and artifact identity. Resolving names can reserve application IDs.\n");
     message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");
