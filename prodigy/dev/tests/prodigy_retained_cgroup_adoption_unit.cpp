@@ -264,6 +264,36 @@ static void testAdoptionThawsAContainerLeftFrozen()
   std::filesystem::remove_all(root.c_str());
 }
 
+// A member adopted after a Neuron restart reopens its background and
+// isolated child cgroups exactly as a launch does. Without them every later
+// resize of the member fails on the missing background child.
+static void testAdoptionReopensChildCgroups()
+{
+  const pid_t self = getpid();
+  String root = makeRoot("adopt-children");
+  ContainerPlan plan = retainedPlan(0x771501, 7);
+  plan.config.memoryMB = 1'024;
+  plan.config.backgroundChildMemoryPercent = 25;
+  plan.config.isolatedChildCgroups = 1;
+  plan.config.isolatedChildMemoryMB = 192;
+  writeRetainedCgroup(std::filesystem::path(root.c_str()), plan.uuid, self);
+  const auto slice = std::filesystem::path(root.c_str()) / (std::to_string(uint64_t(plan.uuid)) + ".slice");
+  std::filesystem::create_directory(slice / "background");
+  std::filesystem::create_directory(slice / "isolated.0");
+
+  RetainedCgroupNeuron neuron = {};
+  neuron.seed(root, 1, 0x160001);
+  neuron.restoreSucceeds = true;
+  neuron.receiveBootstrap(plan);
+  assert(neuron.publishedExact(plan.uuid, self));
+  const Container *adopted = neuron.containers.find(plan.uuid)->second;
+  assert(adopted->backgroundChildCgroup >= 0);
+  assert(std::filesystem::equivalent("/proc/self/fd/" + std::to_string(adopted->backgroundChildCgroup), slice / "background"));
+  assert(adopted->isolatedChildCgroups.size() == 1);
+  assert(std::filesystem::equivalent("/proc/self/fd/" + std::to_string(adopted->isolatedChildCgroups[0]), slice / "isolated.0"));
+  std::filesystem::remove_all(root.c_str());
+}
+
 static void testRetainedIsolatedChildDescriptors()
 {
   String root = makeRoot("children");
@@ -379,5 +409,6 @@ int main()
   testRejectsUnprovenCgroupVariants();
   testAdoptionReappliesSharedCPUGrant();
   testAdoptionThawsAContainerLeftFrozen();
+  testAdoptionReopensChildCgroups();
   return 0;
 }
