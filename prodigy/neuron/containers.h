@@ -11925,7 +11925,11 @@ public:
       co_return false;
     }
 
-    if (findAvailableCoreSpan(container) == false && co_await defragIsolatedCores(container) == false)
+    if (findAvailableCoreSpan(container))
+    {
+      bookIsolatedCoreSpan(container);
+    }
+    else if (co_await defragIsolatedCores(container) == false)
     {
       std::fprintf(stderr,
                    "allocateCores rejected request=%u lcoreCount=%u reserved=%u reason=no-contiguous-span lcores[0..7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
@@ -11944,21 +11948,27 @@ public:
       co_return false;
     }
 
+    co_return true;
+  }
+
+  // Books the span findAvailableCoreSpan() just chose. It runs in the same
+  // Ring turn as that choice, so no other requester can choose those cores.
+  static void bookIsolatedCoreSpan(Container *container)
+  {
+    const uint32_t requestedCores = container->plan.logicalCores();
     for (uint16_t index = 0; index < requestedCores; index++)
     {
       thisNeuron->lcores[container->lcores[index]] = requestedCores;
     }
     container->isolatedCoresHeld = true;
-
-    co_return true;
   }
 
   // One defrag at a time; later requesters wait for it, then look again.
   static inline bool isolatedCoreDefragRunning = false;
   static inline std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> isolatedCoreDefragWaiters;
 
-  // Compacts the isolated-core table until the requester's span fits; false
-  // when no owner can move further. Each move freezes the owner's slice and
+  // Compacts the isolated-core table until the requester's span fits and
+  // books it; false when no owner can move further. Each move freezes the owner's slice and
   // waits up to a second for the kernel, so it runs on the artifact worker
   // and Ring only books the table. The mover holds the owner's storage turn,
   // so a resize grant waits for it; an owner whose turn is busy keeps its
@@ -11976,7 +11986,11 @@ public:
         isolatedCoreDefragWaiters.emplace_back(waiting, std::move(wake));
       });
       if (!woke) co_return false;
-      if (findAvailableCoreSpan(requester)) co_return true;
+      if (findAvailableCoreSpan(requester))
+      {
+        bookIsolatedCoreSpan(requester);
+        co_return true;
+      }
     }
     isolatedCoreDefragRunning = true;
     struct Finish {
@@ -12054,6 +12068,9 @@ public:
         fixed.push_back(owner);
       }
     }
+    // Book before Finish wakes the queued requesters: a woken requester
+    // resumes inline and would otherwise choose cores in this span.
+    bookIsolatedCoreSpan(requester);
     co_return true;
   }
 
