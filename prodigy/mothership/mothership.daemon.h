@@ -89,7 +89,6 @@
 #include <openssl/rand.h>
 
 #include <prodigy/mothership/mothership.tidesdb.inline.store.h>
-#include <prodigy/child.process.signal.h>
 
 extern char **environ;
 
@@ -2022,11 +2021,9 @@ inline int stopCommand(void)
     {
       ::close(lockFD);
       // The daemon releases its lock before closing its stores; report it
-      // stopped once the process itself has finished. The daemon is not this
-      // process's child, and whatever adopted it may never reap it, so an
-      // exited daemon left as a zombie counts as finished.
+      // stopped once the process itself is gone.
       const int64_t exitDeadline = nowMs() + 10'000;
-      while (result.pid > 1 && nowMs() < exitDeadline && !prodigyProcessFinished(result.pid)) ::usleep(5'000);
+      while (result.pid > 1 && nowMs() < exitDeadline && !(::kill(result.pid, 0) != 0 && errno == ESRCH)) ::usleep(5'000);
       std::printf("stop success=1 running=1 pid=%lld\n", (long long)result.pid);
       return EXIT_SUCCESS;
     }
