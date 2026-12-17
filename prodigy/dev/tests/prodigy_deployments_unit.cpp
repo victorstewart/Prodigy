@@ -1927,7 +1927,11 @@ static void testRequiredStorageMount(TestSuite& suite)
 static void testStorageParentTraversal(TestSuite& suite)
 {
   TemporaryDirectory fixture;
-  suite.expect(fixture.create(), "storage_parent_fixture_created");
+  // The fixture stands in for /containers, so a mapped uid must be able to
+  // traverse every directory above it. TMPDIR may sit under a private home
+  // (/root is 0700); /tmp is world-traversable, and this fixture holds only
+  // empty directories.
+  suite.expect(fixture.create("/tmp"), "storage_parent_fixture_created");
   if (fixture.path.size() == 0) return;
   int root = open(fixture.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   suite.expect(root >= 0, "storage_parent_fixture_opened");
