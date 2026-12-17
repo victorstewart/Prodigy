@@ -686,6 +686,27 @@ provider_process()
    esac
 }
 
+# Proves a pid (read from virtual-datacenter.runtime, or $! after the job may
+# have exited) still names this workspace's fake machine <index> before anyone
+# signals it. As root, kill -- -1 signals every process on the host, kill 0
+# the caller's own group, and a pid reused after exit names whatever process
+# now holds it. A machine is a decimal pid above 1 that leads its own process
+# group (it starts under setsid), sits in its machine cgroup (or, before it has
+# entered it, is still this provider's own child), and is signalled by group.
+provider_machine_process()
+{
+   local candidate="$1" index="$2" cgroup="" stat=""
+   [[ "${candidate}" =~ ^[1-9][0-9]*$ && "${index}" =~ ^[1-9][0-9]*$ ]] || return 1
+   (( candidate > 1 )) || return 1
+   stat="$(cat "/proc/${candidate}/stat" 2>/dev/null)" || return 1
+   local rest="${stat##*) }"
+   local -a fields=( ${rest} )
+   # fields: state, ppid, pgrp
+   [[ "${fields[2]:-}" == "${candidate}" ]] || return 1
+   cgroup="$(cat "/proc/${candidate}/cgroup" 2>/dev/null)" || return 1
+   [[ "${cgroup}" == 0::*/machine${index} || "${cgroup}" == 0::*/machine${index}/* || "${fields[1]:-}" == "$$" ]]
+}
+
 # Names the provider that holds the public test boundary, for a provider that
 # could not acquire it.  The owner record is advisory: it never releases the
 # boundary.  A provider killed before its cleanup leaves host routes and NAT
@@ -897,7 +918,7 @@ fault_datacenter()
    do
       marker="${workspace}/fault-machine-${index}"
       fault_pid="${machine_pids[$((index - 1))]}"
-      [[ "${fault_pid}" =~ ^[0-9]+$ ]] || return 1
+      provider_machine_process "${fault_pid}" "${index}" || return 1
       # Bind a timed whole-machine fault to the exact runtime it killed. A
       # timed fault carries its own boot-clock deadline: the long-lived
       # supervisor turns it into the reset ticket once the deadline passes,
@@ -3060,17 +3081,27 @@ cleanup()
    fi
    set +e
 
+   # In adopted mode these pids came from the runtime file; in either mode a
+   # machine may have exited and its pid been reused. Signal only proven ones.
+   local machine_index=0
    for machine_pid in "${machine_pids[@]}"
    do
+      machine_index=$((machine_index + 1))
+      provider_machine_process "${machine_pid}" "${machine_index}" || continue
       kill -TERM -- "-${machine_pid}" >/dev/null 2>&1 || true
       kill -TERM "${machine_pid}" >/dev/null 2>&1 || true
    done
    sleep 0.2
+   machine_index=0
    for machine_pid in "${machine_pids[@]}"
    do
-      kill -KILL -- "-${machine_pid}" >/dev/null 2>&1 || true
-      kill -KILL "${machine_pid}" >/dev/null 2>&1 || true
-      wait "${machine_pid}" >/dev/null 2>&1 || true
+      machine_index=$((machine_index + 1))
+      if provider_machine_process "${machine_pid}" "${machine_index}"
+      then
+         kill -KILL -- "-${machine_pid}" >/dev/null 2>&1 || true
+         kill -KILL "${machine_pid}" >/dev/null 2>&1 || true
+      fi
+      [[ ! "${machine_pid}" =~ ^[1-9][0-9]*$ ]] || wait "${machine_pid}" >/dev/null 2>&1 || true
    done
 
    if [[ "${boundary_owned}" == 1 ]]
@@ -3534,7 +3565,7 @@ reboot_machine_for_os_update()
    rm -f "${workspace}/machines/${index}/os-update/reboot-request"
    # A pending fault or reset already owns this machine's teardown.
    [[ ! -e "${workspace}/fault-machine-${index}" && ! -e "${marker}" ]] || return 0
-   kill -0 "${machine_pid}" >/dev/null 2>&1 || return 0
+   provider_machine_process "${machine_pid}" "${index}" || return 0
    printf '%s\n' "${machine_pid}" > "${marker}.${pid}.tmp"
    mv -f "${marker}.${pid}.tmp" "${marker}"
    printf 'MOTHERSHIP_RUNTIME_OS_UPDATE_REBOOT epoch=%(%s)T machine=%s pid=%s\n' \
@@ -3647,6 +3678,10 @@ else
    [[ -d "${cgroup_control}" && ! -L "${cgroup_control}" ]] || failed 1 "$LINENO"
    mapfile -t machine_pids < "${runtime_path}"
    [[ "${#machine_pids[@]}" -eq "${machine_count}" ]] || failed 1 "$LINENO"
+   for machine_pid in "${machine_pids[@]}"
+   do
+      [[ "${machine_pid}" =~ ^[1-9][0-9]*$ ]] && (( machine_pid > 1 )) || failed 1 "$LINENO"
+   done
    if [[ -r "${workspace}/virtual-datacenter.forwarding" ]]
    then
       read -r host_ipv4_forward host_ipv6_forward < "${workspace}/virtual-datacenter.forwarding"

@@ -1241,7 +1241,7 @@ private:
     terminateDeadlineMs = nowMs() + terminateGraceMs;
     for (auto& connection : connections)
       if (!connection->finished.load() && connection->session && connection->pid > 1 && connection->pid != ::getpid())
-        (void)::kill(connection->pid, SIGINT);
+        (void)prodigySignalProcess(connection->pid, SIGINT);
   }
 
   // Runs hooks.ownsLiveResources on its own thread and never waits for it.
