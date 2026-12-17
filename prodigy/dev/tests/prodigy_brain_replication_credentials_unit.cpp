@@ -50111,9 +50111,30 @@ static void testDeploymentCommitReceipts(TestSuite& suite, DeploymentCommitCase 
     BitseryEngine::serialize(bytes, ack);
     brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeDeploymentCancellation, bytes));
   };
+  // A phase the follower dropped is resent until acknowledged, and only then.
+  auto resentPhases = [&] {
+    const bool pendingSend = peer.pendingSend;
+    peer.pendingSend = true;
+    peer.wBuffer.clear();
+    brain.resendUnacknowledgedCancellationPhases();
+    unsigned resent = 0;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateDeploymentCancellation) return;
+      String bytes;
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      FailedDeploymentRecord sent = {};
+      if (BitseryEngine::deserializeSafe(bytes, sent) && sent.operationID.equals(record.operationID) &&
+          sent.cancellationGeneration == record.cancellationGeneration) ++resent;
+    });
+    peer.wBuffer.clear();
+    peer.pendingSend = pendingSend;
+    return resent;
+  };
   stage();
   transition();
   const uint64_t accepted = record.cancellationGeneration;
+  suite.expect(resentPhases() == 1, "cancellation_unacknowledged_phase_is_resent_on_heartbeat");
   phase("123e4567-e89b-42d3-a456-426614174022"_ctv, accepted);
   suite.expect(brain.committedAuthorityGeneration == accepted && !released && brain.pendingCancellationPersistence.contains(id),
                "cancellation_transition_and_another_operation_cannot_release_phase");
@@ -50121,6 +50142,7 @@ static void testDeploymentCommitReceipts(TestSuite& suite, DeploymentCommitCase 
   phase(record.operationID, accepted);
   suite.expect(released == 1 && brain.pendingCancellationPersistence.empty() && brain.authorityCommitWaiters.empty(),
                "cancellation_matching_phase_releases_once");
+  suite.expect(resentPhases() == 0, "cancellation_acknowledged_phase_is_not_resent");
   record.cancellationPhase = CancelDeploymentPhase::containersTerminated;
   stage();
   phase(record.operationID, accepted);
