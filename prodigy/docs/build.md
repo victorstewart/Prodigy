@@ -42,10 +42,14 @@ must have a hard `nofile` limit of at least 16,384; a systemd launcher can set
 opening a registry. This provides recovery headroom for the cluster and
 provider-credential registries while retaining their short exclusive-lock scopes.
 
-TidesDB is pinned to upstream master commit `3f2ca62f` (10.2.1), which includes
-[PR #703](https://github.com/tidesdb/tidesdb/pull/703). Recovery removes validated
-header-only segments before adopting files into its fixed table, so idle reopens
-do not accumulate them.
+Prodigy and Basics use the same checksummed [TidesDB fork](https://github.com/victorstewart/tidesdb/commit/c958a26b6a979df0695d1efa60f8c040c028c23b).
+It includes upstream 10.3.0 at `0a02953`, with the fix for value-log reclamation
+during a concurrent flush. Both recipes set `TIDESDB_ALLOW_ROOT=ON` for services
+that own their stores as root. The fork defaults to OFF. Prodigy still keeps
+new values inline.
+
+Recovery removes validated header-only segments before adopting files into its
+fixed table, so idle reopens do not accumulate them.
 The 4,096-segment limit still applies to retained data-bearing or damaged files.
 Mothership leaves segment cleanup to TidesDB and keeps its descriptor policy
 separate from that storage limit.
