@@ -1132,7 +1132,7 @@ void stop(Owner& owner)
   {
     // Later children inherited this pipe's write end, so the close alone
     // need not wake it; the process is this test's own child.
-    (void)::kill(owner.pid, SIGKILL);
+    (void)prodigyTestKill(owner.pid, SIGKILL);
     int status = 0;
     (void)::waitpid(owner.pid, &status, 0);
     owner.pid = -1;
