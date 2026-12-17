@@ -789,6 +789,7 @@ add_executable(prodigy_retained_container_recovery_unit ${CMAKE_CURRENT_SOURCE_D
 target_compile_options(prodigy_retained_container_recovery_unit PRIVATE -UNDEBUG)
 add_executable(prodigy_retained_cgroup_adoption_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_retained_cgroup_adoption_unit.cpp)
 target_compile_options(prodigy_retained_cgroup_adoption_unit PRIVATE -UNDEBUG)
+add_executable(prodigy_runtime_bpf_handoff_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_handoff_unit.cpp)
 add_executable(prodigy_mothership_retained_recovery_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_retained_recovery_unit.cpp)
 target_compile_options(prodigy_mothership_retained_recovery_unit PRIVATE -UNDEBUG)
 add_executable(prodigy_container_retirement_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_retirement_unit.cpp)
@@ -927,6 +928,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_restart_persistence_unit
    prodigy_retained_container_recovery_unit
    prodigy_retained_cgroup_adoption_unit
+   prodigy_runtime_bpf_handoff_unit
    prodigy_mothership_retained_recovery_unit
    prodigy_container_retirement_unit
    prodigy_mothership_upgrade_contract_unit
@@ -3231,6 +3233,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    add_test(NAME prodigy_retained_container_recovery_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_retained_container_recovery_unit)
    add_test(NAME prodigy_retained_cgroup_adoption_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_retained_cgroup_adoption_unit)
+   add_test(NAME prodigy_runtime_bpf_handoff_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_runtime_bpf_handoff_unit)
    add_test(NAME prodigy_mothership_retained_recovery_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_retained_recovery_unit)
    add_test(NAME prodigy_retained_quorum_observer_unit
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_retained_quorum_observer_unit.py)
