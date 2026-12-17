@@ -1112,9 +1112,12 @@ std::vector<int> pinnedCores(pid_t pid)
   std::error_code error;
   for (const auto& task : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/task", error))
   {
+    // The main thread is not pinned; in a one-core cpuset it still reads as one core.
+    const pid_t tid = pid_t(std::atoi(task.path().filename().c_str()));
+    if (tid == pid) continue;
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(pid_t(std::atoi(task.path().filename().c_str())), sizeof(set), &set) != 0) continue;
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0) continue;
     if (CPU_COUNT(&set) != 1) continue;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
       if (CPU_ISSET(cpu, &set)) cores.push_back(cpu);
@@ -1126,8 +1129,11 @@ std::vector<int> pinnedCores(pid_t pid)
 void stop(Owner& owner)
 {
   if (owner.quit >= 0) { ::close(owner.quit); owner.quit = -1; }
-  if (owner.pid > 0)
+  if (owner.pid > 1)
   {
+    // Later children inherited this pipe's write end, so the close alone
+    // need not wake it; the process is this test's own child.
+    (void)::kill(owner.pid, SIGKILL);
     int status = 0;
     (void)::waitpid(owner.pid, &status, 0);
     owner.pid = -1;
@@ -1179,13 +1185,17 @@ static int testIsolatedCoreDefragLive(TestSuite& suite)
   }
   const std::string base = "/sys/fs/cgroup";
   prodigyTestRequireCgroupBoundary(base.c_str());
-  if (readText(base + "/cpuset.cpus.effective") != "0-13" || readText(base + "/cgroup.subtree_control").find("cpuset") == std::string::npos)
+  if (readText(base + "/cpuset.cpus.effective") != "0-13")
   {
-    std::fprintf(stderr, "FAIL: needs a 14-CPU guest root with cpuset enabled\n");
+    std::fprintf(stderr, "FAIL: needs a 14-CPU guest root\n");
     return EXIT_FAILURE;
   }
+  // systemd may have turned the root's cpuset off; enable it for the test
+  // and put it back as found.
+  const bool cpusetWasEnabled = readText(base + "/cgroup.subtree_control").find("cpuset") != std::string::npos;
   const std::string runner = base + "/defrag-live-runner", pool = base + "/defrag-live-pool";
-  const bool built = ::mkdir(runner.c_str(), 0755) == 0 && writeText(runner + "/cgroup.procs", "0") &&
+  const bool built = (cpusetWasEnabled || writeText(base + "/cgroup.subtree_control", "+cpuset")) &&
+                     ::mkdir(runner.c_str(), 0755) == 0 && writeText(runner + "/cgroup.procs", "0") &&
                      ::mkdir(pool.c_str(), 0755) == 0 && writeText(pool + "/cpuset.cpus", "2-13") &&
                      writeText(pool + "/cpuset.cpus.partition", "root") && writeText(pool + "/cgroup.subtree_control", "+cpuset");
   suite.expect(built && readText(pool + "/cpuset.cpus.partition") == "root", "defrag_live_builds_a_root_partition_pool");
@@ -1355,7 +1365,8 @@ static int testIsolatedCoreDefragLive(TestSuite& suite)
   ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
   (void)writeText(pool + "/cpuset.cpus.partition", "member");
   (void)writeText(base + "/cgroup.procs", "0");
-  const bool cleaned = ::rmdir(pool.c_str()) == 0 && ::rmdir(runner.c_str()) == 0;
+  bool cleaned = ::rmdir(pool.c_str()) == 0 && ::rmdir(runner.c_str()) == 0;
+  if (!cpusetWasEnabled) cleaned = writeText(base + "/cgroup.subtree_control", "-cpuset") && cleaned;
   suite.expect(cleaned, "defrag_live_removes_its_cgroups");
   std::fprintf(stderr, "ISOLATED_DEFRAG_LIVE passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -1802,6 +1802,11 @@ public:
   // not a failed exec preparation, so wait for a slot and resubmit (bounded).
   // A refused prepare is never retried by anyone else on the coordinator's own
   // exec path, so failing here would strand the rollout on the source build.
+  // Each wait ends when the worker releases a job slot, not on a timer; after
+  // this many refusals in a row the exec preparation fails with "approved
+  // staged bundle digest admission rejected".
+  static constexpr uint32_t maximumStagedBundleDigestSlotWaits = 20;
+
   void submitStagedBundleDigestForExec(String expectedDigest, std::function<void()> persistForExec,
                                        std::function<void(bool, String)> finish, uint32_t slotWaits)
   {
@@ -1832,7 +1837,7 @@ public:
         });
     if (admitted) return;
     if (artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity &&
-        slotWaits < maximumUpdateSelfPersistenceBackpressureDeferrals)
+        slotWaits < maximumStagedBundleDigestSlotWaits)
     {
       const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
       artifactIO->whenJobSlotAvailable(
