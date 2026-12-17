@@ -6,10 +6,8 @@ its deployment plan declares, and pairings arrive by application name and
 role. No product code, test, script, fixture or document in this repository
 may name a particular application (its product, services or stores), declare
 a mesh application of its own beyond DNS, compare against a fixed application
-ID, or carry a file named for one.
-
-The only exception is the operator instruction file AGENTS.md, which is not
-Prodigy source; it may hold at most the one line counted below. Tests reach
+ID, or carry a file named for one. There is no exception, the operator
+instruction file AGENTS.md included. Tests reach
 applications through prodigy/dev/tests/test_mesh_applications.h and the
 fixture manifest prodigy/dev/tests/fixtures/mesh.presets.fixture.inc.
 """
@@ -45,11 +43,6 @@ PRODUCT_NAMES = re.compile(
 FIXED_APPLICATION_ID = re.compile(
     r'(?:applicationID|appID)\s*[!=]=\s*(?:[2-9]|1[01])\b'
     r'|extractApplicationID\([^)]*\)\s*[!=]=\s*\d')
-
-# path -> findings allowed. Only the operator instruction file is listed.
-ALLOWED = {
-    "AGENTS.md": 1,
-}
 
 # Mothership learns every application ID from the cluster's reservations and
 # compiles none: it may not look a name up in a compiled name-to-ID table.
@@ -162,14 +155,8 @@ class ApplicationNeutralityContract(unittest.TestCase):
         self.assertFalse(FIXED_APPLICATION_ID.search("applicationID == 0"))
 
     def test_no_file_names_an_application(self):
-        unlisted = [hit for path, hits in sorted(self.findings.items()) if path not in ALLOWED for hit in hits]
-        self.assertEqual(unlisted, [], "\n".join(unlisted))
-
-    def test_operator_file_does_not_grow(self):
-        grown = [f"{path}: {len(hits)} > {ALLOWED[path]}\n  " + "\n  ".join(hits)
-                 for path, hits in sorted(self.findings.items())
-                 if path in ALLOWED and len(hits) > ALLOWED[path]]
-        self.assertEqual(grown, [], "\n".join(grown))
+        hits = [hit for path, found in sorted(self.findings.items()) for hit in found]
+        self.assertEqual(hits, [], "\n".join(hits))
 
 
 if __name__ == "__main__":
