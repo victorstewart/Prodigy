@@ -923,6 +923,7 @@ static inline void prodigyResetWormholeRuntimeRetries(ContainerView *container,
   if (container->wormholeRuntimeRetryRevision.equals(revision) == false)
   {
     container->wormholeRuntimeRetryAttempts.clear();
+    container->wormholeRuntimeRetryIOGenerations.clear();
     container->wormholeRuntimeRetryRevision.assign(revision);
   }
 }
@@ -1115,6 +1116,9 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     {
       continue;
     }
+    // A withdrawn replica re-enters new-flow rings only through
+    // containerIsHealthy, never through a reconnecting router's replay.
+    if (container->switchboardAdmissionWithheld) continue;
 
     // Preserve the applied endpoint set across replay. A retained legacy raw
     // desired state is re-encoded canonically, but mutable container
@@ -1187,6 +1191,10 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
     return;
   }
 
+  // Withdrawn from new-flow rings after a machine loss or Neuron process
+  // replacement: only containerIsHealthy clears this and re-admits it.
+  if (container->switchboardAdmissionWithheld) return;
+
   bool refreshHostedIngressPrefixes = false;
   for (const Wormhole& wormhole : wormholes)
   {
@@ -1221,6 +1229,7 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
   container->wormholeRuntimeDesired = operation.desired;
   prodigyCancelWormholeRuntimeAckDeadline(container);
   container->wormholeRuntimeRetryAttempts.clear();
+  container->wormholeRuntimeRetryIOGenerations.clear();
   container->wormholeRuntimeRetryRevision.assign(operation.revision);
   container->wormholeRuntimePendingMachines.clear();
   container->wormholeRuntimeFailedMachines.clear();
@@ -2055,6 +2064,12 @@ public:
   uint32_t brainPeerHeartbeatIntervalMs = prodigyBrainPeerHeartbeatIntervalMs;
   uint32_t brainPeerHeartbeatTimeoutMs = prodigyBrainPeerHeartbeatTimeoutMs;
   int64_t lastBrainPeerHeartbeatTickMs = 0;
+  // Each attempt to obtain one Brain peer's durable blob receipt waits this
+  // long plus the artifact's transfer time at the floor rate below. After the
+  // last attempt expires the master fails the deployment with that reason.
+  uint32_t deploymentReplicationAttemptBaseTimeoutMs = 30'000;
+  uint64_t deploymentReplicationFloorBytesPerSecond = 4ull * 1024ull * 1024ull;
+  uint32_t deploymentReplicationMaxAttempts = 4;
   // This Brain's boot identity. getBrains() assigns it only while it is zero,
   // so an uninitialised value would leak heap garbage into peer registrations.
   int64_t boottimens = 0;
@@ -21219,6 +21234,203 @@ public:
            expectedPeerUUIDs.size() + 1 == expectedBrains;
   }
 
+  // The authoritative remote Brain peers that have not yet durably stored this
+  // deployment's blob. Empty does not imply acknowledgement: the topology may
+  // be unavailable or disagree with nBrains.
+  void collectDeploymentReplicationMissingPeers(const ApplicationDeployment *deployment,
+                                                Vector<uint128_t>& missing) const
+  {
+    missing.clear();
+    ClusterTopology topology = {};
+    const uint128_t localUUID = selfBrainUUID();
+    if (deployment == nullptr || loadAuthoritativeClusterTopology(topology) == false)
+    {
+      return;
+    }
+    for (const ClusterMachine& machine : topology.machines)
+    {
+      if (machine.isBrain == false || machine.uuid == 0 || machine.uuid == localUUID ||
+          deployment->brainBlobEchoPeerKeys.contains(machine.uuid) ||
+          std::find(missing.begin(), missing.end(), machine.uuid) != missing.end())
+      {
+        continue;
+      }
+      missing.push_back(machine.uuid);
+    }
+  }
+
+  int64_t deploymentReplicationAttemptTimeoutMs(const ApplicationDeployment *deployment) const
+  {
+    const uint64_t blobBytes = deployment ? deployment->plan.config.containerBlobBytes : 0;
+    const uint64_t rate = deploymentReplicationFloorBytesPerSecond ? deploymentReplicationFloorBytesPerSecond : 1;
+    return int64_t(deploymentReplicationAttemptBaseTimeoutMs) + int64_t((blobBytes * 1000ull) / rate);
+  }
+
+  static void appendDeploymentReplicationPeerText(String& text, uint128_t uuid, const BrainView *peer)
+  {
+    // peerKey matches the existing stage-blob log line's low 64 bits.
+    text.snprintf_add<"peerKey={itoa}"_ctv>(uint64_t(uuid));
+    if (peer == nullptr)
+    {
+      text.append(" (no live stream)"_ctv);
+      return;
+    }
+    const uint32_t a = peer->private4;
+    text.snprintf_add<" ({itoa}.{itoa}.{itoa}.{itoa})"_ctv>(a & 0xffu, (a >> 8) & 0xffu, (a >> 16) & 0xffu, (a >> 24) & 0xffu);
+  }
+
+  void failDeploymentReplication(ApplicationDeployment *deployment, const String& reason)
+  {
+    if (deployment == nullptr || deployment->state != DeploymentState::none) return;
+    const uint64_t deploymentID = deployment->plan.config.deploymentID();
+    std::fprintf(stderr, "prodigy replicateDeployment failed deploymentID=%llu reason=%.*s\n",
+                 (unsigned long long)deploymentID, int(reason.size()), reinterpret_cast<const char *>(reason.data()));
+    std::fflush(stderr);
+    deploymentsWaitingForDNS.erase(deploymentID);
+    deployment->state = DeploymentState::failed;
+    deployment->stateChangedAtMs = Time::now<TimeResolution::ms>();
+    deployment->brainReplicationWaitStartedMs = 0;
+    deployment->brainReplicationAttempts.clear();
+    DeploymentStatusReport report = deployment->generateReport();
+    FailureReport failure = {};
+    failure.containerUUID = 0;
+    failure.report.assign(reason);
+    failure.approxTimeMs = deployment->stateChangedAtMs;
+    failure.nthCrash = 0;
+    failure.signal = 0;
+    failure.restarted = false;
+    failure.wasCanary = false;
+    report.failureReports.push_back(std::move(failure));
+    deploymentFailed(deployment, deployment->plan.config.applicationID, deploymentID, reason, std::move(report));
+  }
+
+  // Master heartbeat owner for the authoritative-replication gate. A blob
+  // frame or its durable receipt can be lost without a transport close (a
+  // receiver that discards it, a dropped stream turn, a peer whose control
+  // credential is not current). The per-transport store marker would then
+  // suppress every replay on that live stream, so the deployment would wait
+  // forever. Re-stage the exact stored artifact after each bounded attempt
+  // and fail the deployment, with the missing peers named, after the last.
+  // Bounded admission has its own authority deadline and never arms this wait.
+  void driveDeploymentReplicationDeadlines(int64_t nowMs)
+  {
+    if (isActiveMaster() == false || nBrains <= 1 || deploymentReplicationMaxAttempts == 0)
+    {
+      return;
+    }
+
+    Vector<uint64_t> waitingDeploymentIDs = {};
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment != nullptr && deployment->state == DeploymentState::none &&
+          deployment->brainReplicationWaitStartedMs > 0 && deploymentAdmissionPending(deploymentID) == false)
+      {
+        waitingDeploymentIDs.push_back(deploymentID);
+      }
+    }
+
+    Vector<uint128_t> missing = {};
+    for (uint64_t deploymentID : waitingDeploymentIDs)
+    {
+      auto it = deployments.find(deploymentID);
+      if (it == deployments.end() || it->second == nullptr || it->second->state != DeploymentState::none)
+      {
+        continue;
+      }
+      ApplicationDeployment *deployment = it->second;
+      if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
+      {
+        // The remaining DNS or chain gates have their own owners.
+        deployment->brainReplicationWaitStartedMs = 0;
+        deployment->brainReplicationAttempts.clear();
+        continue;
+      }
+
+      const int64_t attemptTimeoutMs = deploymentReplicationAttemptTimeoutMs(deployment);
+      collectDeploymentReplicationMissingPeers(deployment, missing);
+      String exhaustedPeers = {};
+      uint32_t exhausted = 0;
+      for (uint128_t peerUUID : missing)
+      {
+        auto& attempt = deployment->brainReplicationAttempts[peerUUID];
+        if (attempt.attempts == 0)
+        {
+          // Admission (or the first wait observed by this master) is attempt one.
+          attempt.attempts = 1;
+          attempt.lastAttemptMs = deployment->brainReplicationWaitStartedMs;
+        }
+        if (nowMs - attempt.lastAttemptMs < attemptTimeoutMs)
+        {
+          continue;
+        }
+
+        BrainView *peer = findBrainViewByUUID(peerUUID);
+        if (attempt.attempts >= deploymentReplicationMaxAttempts)
+        {
+          if (exhausted++ > 0) exhaustedPeers.append(", "_ctv);
+          appendDeploymentReplicationPeerText(exhaustedPeers, peerUUID, peer);
+          if (deployment->brainBlobQueuedPeerKeys.contains(peerUUID))
+          {
+            exhaustedPeers.append(" stored the plan but never acknowledged the staged blob"_ctv);
+          }
+          else
+          {
+            exhaustedPeers.append(" never acknowledged the deployment frame"_ctv);
+          }
+          continue;
+        }
+
+        bool queued = false;
+        if (peer != nullptr && brains.contains(peer) && peer->canQueueSend())
+        {
+          String serializedPlan = {};
+          BitseryEngine::serialize(serializedPlan, deployment->plan);
+          // The marker records only that this transport was handed a frame.
+          // The receipt never arrived, so permit exactly one fresh store read.
+          peer->queuedStoreArtifactTransportEpochs.erase(deploymentID);
+          queued = deployment->plan.config.containerBlobBytes > 0
+                       ? queueBrainDeploymentReplicationFromStoreToPeer(
+                             peer, serializedPlan, deploymentID, deployment->plan.config.containerBlobBytes)
+                       : queueBrainDeploymentReplicationToPeer(peer, serializedPlan, ""_ctv);
+        }
+        attempt.attempts += 1;
+        attempt.lastAttemptMs = nowMs;
+
+        String peerText = {};
+        appendDeploymentReplicationPeerText(peerText, peerUUID, peer);
+        String progress = {};
+        progress.snprintf<"retrying deployment replication to Brain peer {} (attempt {itoa} of {itoa}, {}): no durable blob receipt within {itoa} ms"_ctv>(
+            peerText, attempt.attempts, deploymentReplicationMaxAttempts,
+            queued ? String("re-staged"_ctv) : String("peer stream unavailable"_ctv), uint64_t(attemptTimeoutMs));
+        std::fprintf(stderr,
+                     "prodigy replicateDeployment stage-blob retry deploymentID=%llu peer=%.*s attempt=%u/%u queued=%d blobBytes=%llu timeoutMs=%lld\n",
+                     (unsigned long long)deploymentID, int(peerText.size()), reinterpret_cast<const char *>(peerText.data()), attempt.attempts,
+                     deploymentReplicationMaxAttempts, int(queued),
+                     (unsigned long long)deployment->plan.config.containerBlobBytes, (long long)attemptTimeoutMs);
+        std::fflush(stderr);
+        pushSpinApplicationProgressToMothership(deployment, progress);
+      }
+
+      const int64_t overallDeadlineMs = deployment->brainReplicationWaitStartedMs +
+                                        attemptTimeoutMs * int64_t(deploymentReplicationMaxAttempts);
+      if (exhausted > 0 || (missing.empty() && nowMs >= overallDeadlineMs))
+      {
+        String reason = {};
+        if (exhausted > 0)
+        {
+          reason.snprintf<"deployment replication failed: Brain peer {} after {itoa} attempts of {itoa} ms; the master requires every Brain to durably store the artifact before scheduling"_ctv>(
+              exhaustedPeers, deploymentReplicationMaxAttempts, uint64_t(attemptTimeoutMs));
+        }
+        else
+        {
+          reason.snprintf<"deployment replication failed: the authoritative Brain topology does not match {itoa} Brains after {itoa} ms"_ctv>(
+              uint32_t(nBrains), uint64_t(nowMs - deployment->brainReplicationWaitStartedMs));
+        }
+        failDeploymentReplication(deployment, reason);
+      }
+    }
+  }
+
   bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const
   {
     if (deployment == nullptr)
@@ -21497,11 +21709,35 @@ public:
 
     if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment) == false)
     {
+      if (deployment->brainReplicationWaitStartedMs == 0)
+      {
+        // driveDeploymentReplicationDeadlines owns this wait from here on.
+        deployment->brainReplicationWaitStartedMs = Time::msSinceBoot();
+#if PRODIGY_DEBUG
+        Vector<uint128_t> missing = {};
+        collectDeploymentReplicationMissingPeers(deployment, missing);
+        String peers = {};
+        for (uint128_t peerUUID : missing)
+        {
+          if (peers.size() > 0) peers.append(","_ctv);
+          appendDeploymentReplicationPeerText(peers, peerUUID, findBrainViewByUUID(peerUUID));
+        }
+        std::fprintf(stderr,
+                     "prodigy replicateDeployment waiting deploymentID=%llu blobBytes=%llu missing=%zu peers=[%.*s] attemptTimeoutMs=%lld maxAttempts=%u\n",
+                     (unsigned long long)deployment->plan.config.deploymentID(),
+                     (unsigned long long)deployment->plan.config.containerBlobBytes, size_t(missing.size()),
+                     int(peers.size()), reinterpret_cast<const char *>(peers.data()),
+                     (long long)deploymentReplicationAttemptTimeoutMs(deployment), deploymentReplicationMaxAttempts);
+        std::fflush(stderr);
+#endif
+      }
       pushSpinApplicationProgressToMothership(
           deployment,
           "waiting for durable deployment replication to authoritative Brain peers"_ctv);
       return false;
     }
+    deployment->brainReplicationWaitStartedMs = 0;
+    deployment->brainReplicationAttempts.clear();
 
     if (deploymentDNSReady(deployment->plan.config.deploymentID()) == false)
     {
@@ -24270,6 +24506,20 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  // A fresh peer stream starts with empty buffers, so a bundle or relinquish
+  // command issued on an earlier stream of this peer was discarded with it.
+  // closeHandler forgets those issues when a stream retires, but an accepted
+  // replacement staged while the old stream was live is activated from
+  // closeHandler before that point. Forget them on every activation as well,
+  // or the coordinator keeps the peer issued and never resends.
+  void forgetUpdateSelfIssuesCarriedByRetiredStream(BrainView *brain)
+  {
+    const uint128_t peerKey = updateSelfPeerTrackingKey(brain);
+    if (peerKey == 0) return;
+    updateSelfBundleIssuedPeerKeys.erase(peerKey);
+    updateSelfRelinquishIssuedPeerKeys.erase(peerKey);
+  }
+
   bool activateAcceptedBrainPeer(BrainView *brain, int fslot)
   {
     if (brain == nullptr || fslot < 0)
@@ -24293,6 +24543,7 @@ public:
     brain->currentStreamAccepted = true;
     brain->registrationFresh = false;
     brain->noteTransportActivated();
+    forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
     PRODIGY_DEBUG_LOG(
                  "prodigy debug brain accept-known private4=%u fd=%d fslot=%d updateState=%u oldConnected=%d oldQuarantined=%d generation=%llu priorGeneration=%llu transportEpoch=%u\n",
                  brain->private4,
@@ -24579,6 +24830,7 @@ public:
         brain->currentStreamAccepted = false;
         brain->connected = true;
         brain->noteTransportActivated();
+        forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
         brain->registrationFresh = false;
         PRODIGY_DEBUG_LOG(
                      "prodigy debug brain connect-ok private4=%u fd=%d fslot=%d updateState=%u weConnectToIt=%d transportEpoch=%u\n",
@@ -26228,6 +26480,7 @@ public:
     if (weAreMaster)
     {
       for (BrainView *peer : brains) replayUnacknowledgedDeploymentsToRegisteredBrain(peer);
+      driveDeploymentReplicationDeadlines(nowMs);
     }
   }
 
@@ -33389,6 +33642,22 @@ public:
     observingAuthorityCommits = false;
     auto abandoned = std::move(authorityCommitWaiters);
     authorityCommitWaiters.clear();
+    // A live Neuron control stream keeps the projection capability it proved
+    // at registration for its I/O generation, but a promotion preserves the
+    // stream and never makes it register again. Rebind it to this epoch and
+    // drop the earlier epoch's nonce and acknowledgement. Otherwise the peer
+    // projection is never sent to it and its Brain never becomes durable.
+    for (Machine *machine : machines)
+    {
+      if (machine == nullptr) continue;
+      NeuronView& neuron = machine->neuron;
+      if (!neuron.transportPeerProjectionCapable ||
+          neuron.transportPeerProjectionIOGeneration != neuron.ioGeneration) continue;
+      neuron.transportPeerProjectionAuthorityEpoch = masterAuthorityEpoch;
+      neuron.transportPeerProjectionNonce = 0;
+      neuron.transportPeerProjectionFingerprint.clear();
+      neuron.transportPeerProjectionAcknowledgedFingerprint.clear();
+    }
     pendingPeerMasterElectionPersistence = {};
     pendingLateLaunchHealthGraceProgress.clear();
     // Detached fragment candidates belong to the exact authority epoch that
@@ -37066,14 +37335,17 @@ public:
   }
 
   // A rollout step or deployment completion held on a member's routes must
-  // end. Once a target machine has refused or timed out the current revision
-  // through every bounded retry, the member is failed through the ordinary
-  // member-failure owner with that machine named: its process is killed and
-  // it is judged like a launch that never became healthy (a first rollout
-  // fails by name, an update stops with its predecessor still serving and
-  // still routed, a deployment that has served replaces it). A machine whose
-  // control stream is down is not retried and not failed here: it either
-  // returns and replays the revision, or is retired, which clears it.
+  // end. Once the member's own host, over a live control stream, has refused
+  // or timed out the current revision through every bounded retry, the
+  // member cannot be served: it is failed through the ordinary member-failure
+  // owner with that machine named. Its process is killed and it is judged
+  // like a launch that never became healthy (a first rollout fails by name,
+  // an update stops with its predecessor still serving and still routed, a
+  // deployment that has served replaces it).
+  // Another machine's routes are owed to that machine, not a fault of this
+  // member: a router whose stream is down, or that exhausted its retries, is
+  // re-delivered the whole revision by its reconnect replay, and is cleared
+  // when the machine-failure owner retires it (retireWormholeRuntimeMachine).
   void failMemberWithExhaustedWormholeRoutes(ContainerView *container)
   {
     if (weAreMaster == false || container == nullptr || container->wormholeRuntimeFailedMachines.empty() ||
@@ -37082,20 +37354,19 @@ public:
     {
       return;
     }
-    bool exhausted = false;
-    uint32_t machineFragment = 0;
-    for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
+    Machine *host = container->machine;
+    if (host == nullptr || host->fragment == 0 || neuronControlStreamActive(host) == false ||
+        container->wormholeRuntimeFailedMachines.contains(host->fragment) == false)
     {
-      auto attempt = container->wormholeRuntimeRetryAttempts.find(fragment);
-      if (attempt != container->wormholeRuntimeRetryAttempts.end() &&
-          attempt->second >= prodigyWormholeRuntimeMaximumRetryAttempts)
-      {
-        exhausted = true;
-        machineFragment = fragment;
-        break;
-      }
+      return;
     }
-    if (exhausted == false)
+    const uint32_t machineFragment = host->fragment;
+    auto attempt = container->wormholeRuntimeRetryAttempts.find(machineFragment);
+    auto countedOn = container->wormholeRuntimeRetryIOGenerations.find(machineFragment);
+    if (attempt == container->wormholeRuntimeRetryAttempts.end() ||
+        attempt->second < prodigyWormholeRuntimeMaximumRetryAttempts ||
+        countedOn == container->wormholeRuntimeRetryIOGenerations.end() ||
+        countedOn->second != host->neuron.ioGeneration)
     {
       return;
     }
@@ -37149,7 +37420,7 @@ public:
 
   void retryFailedWormholeRuntimeAcknowledgements(ContainerView *container)
   {
-    if (weAreMaster == false || container == nullptr ||
+    if (weAreMaster == false || container == nullptr || container->switchboardAdmissionWithheld ||
         container->wormholeRuntimeFailedMachines.empty() ||
         container->wormholeRuntimeRetryRevision.equals(container->wormholeRuntimeRevision) == false)
     {
@@ -37178,6 +37449,14 @@ public:
         continue;
       }
       uint8_t& attempt = container->wormholeRuntimeRetryAttempts[machine->fragment];
+      uint64_t& countedOn = container->wormholeRuntimeRetryIOGenerations[machine->fragment];
+      if (countedOn != machine->neuron.ioGeneration)
+      {
+        // Attempts spent on an earlier stream proved nothing about this
+        // one: a flapping Neuron must not exhaust the budget across streams.
+        attempt = 0;
+        countedOn = machine->neuron.ioGeneration;
+      }
       if (attempt >= prodigyWormholeRuntimeMaximumRetryAttempts)
       {
         continue;
@@ -37235,6 +37514,7 @@ public:
       changed = container->wormholeRuntimeFailedMachines.erase(machine->fragment) > 0 || changed;
       container->wormholeRuntimePendingIOGenerations.erase(machine->fragment);
       container->wormholeRuntimeRetryAttempts.erase(machine->fragment);
+      container->wormholeRuntimeRetryIOGenerations.erase(machine->fragment);
       if (changed == false)
       {
         continue;
@@ -39632,6 +39912,98 @@ public:
     return true;
   }
 
+  // Other machines' Switchboards admit a remote replica into their new-flow
+  // rings only from this Brain's publication. Once its process may be gone,
+  // close its endpoints on every other Switchboard with destroy's message, so
+  // established-flow handling is identical, but keep the container: whether
+  // it is destroyed stays with the inventory and machine-failure owners. Only
+  // containerIsHealthy re-admits it.
+  bool withdrawReplicaFromNewFlowRings(ContainerView *container, const char *reason)
+  {
+    if (weAreMaster == false || container == nullptr || container->switchboardAdmissionWithheld ||
+        container->machine == nullptr)
+    {
+      return false;
+    }
+    if (container->state != ContainerState::scheduled && container->state != ContainerState::healthy &&
+        container->state != ContainerState::crashedRestarting)
+    {
+      return false;
+    }
+    auto deployment = deployments.find(container->deploymentID);
+    if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.isStateful)
+    {
+      return false;
+    }
+    // A draining replacement source is already out of every router's new-flow
+    // admission; its drain owner retires it and its router acknowledgements.
+    if (container->replacementTCPDrain != 0)
+    {
+      return false;
+    }
+    container->switchboardAdmissionWithheld = true;
+    // The closed endpoints have no publication in flight: a late failure or
+    // timeout must not retry the open, and the re-admission starts a fresh one.
+    prodigyCancelWormholeRuntimeAckDeadline(container);
+    container->wormholeRuntimePendingMachines.clear();
+    container->wormholeRuntimeFailedMachines.clear();
+    container->wormholeRuntimePendingIOGenerations.clear();
+    container->wormholeRuntimeRetryAttempts.clear();
+    container->wormholeRuntimeRetryIOGenerations.clear();
+    container->wormholeRuntimeFailure.clear();
+#if PRODIGY_DEBUG
+    basics_log("brain new-flow ring withdrawal uuid=%llu deploymentID=%llu machine=%llu state=%u reason=%s\n",
+               (unsigned long long)container->uuid,
+               (unsigned long long)container->deploymentID,
+               (unsigned long long)container->machine->uuid,
+               unsigned(container->state),
+               reason);
+#else
+    (void)reason;
+#endif
+    // The host's own Switchboard already withholds a local container that has
+    // not proven its current process healthy, and keeps the endpoints that
+    // carry its egress bindings, so only the other machines are told.
+    const uint32_t containerID = container->generateContainerID();
+    for (Machine *machine : machines)
+    {
+      if (machine == container->machine || neuronControlStreamActive(machine) == false) continue;
+      Message::construct(machine->neuron.wBuffer, NeuronTopic::closeSwitchboardWormholesToContainer, containerID);
+      Ring::queueSend(&machine->neuron);
+    }
+    return true;
+  }
+
+  uint32_t withdrawMachineReplicasFromNewFlowRings(Machine *machine, const char *reason)
+  {
+    if (weAreMaster == false || machine == nullptr) return 0;
+    Vector<ContainerView *> hosted = {};
+    for (const auto& [deploymentID, machineContainers] : machine->containersByDeploymentID)
+    {
+      (void)deploymentID;
+      for (ContainerView *container : machineContainers)
+      {
+        if (container != nullptr && container->machine == machine) hosted.push_back(container);
+      }
+    }
+    uint32_t withdrawn = 0;
+    for (ContainerView *container : hosted)
+    {
+      if (withdrawReplicaFromNewFlowRings(container, reason)) ++withdrawn;
+    }
+    return withdrawn;
+  }
+
+  // A Neuron process replaced by a planned in-place transition keeps its
+  // containers, so its changed boot identity alone does not prove them gone.
+  // Its fresh inventory decides instead.
+  bool machineInPlannedInPlaceTransition(const Machine *machine) const
+  {
+    return machine != nullptr &&
+           (machine->inBinaryUpdate || workerBundleUpgradeTransitionPending(machine) ||
+            updateSelfFollowerTransitionPending(machine) || inheritedBundleExecPending(machine));
+  }
+
   void handleMachineStateChange(Machine *machine, MachineState newState)
   {
     if (machine == nullptr)
@@ -40172,6 +40544,10 @@ public:
             machine->stateUploadPendingRequestSequence = 0;
             machine->stateUploadAcceptedRequestSequence = 0;
             requestNeuronPersistedInventory(machine);
+            // Keeping the owners is not admitting them: until the machine's
+            // Neuron proves a replica healthy again, other machines must stop
+            // sending it new flows.
+            withdrawMachineReplicasFromNewFlowRings(machine, "machine-missing-during-recovery");
           }
           else
           {
@@ -40427,6 +40803,16 @@ public:
     }
   }
 
+  struct BundleExecInstallPreparation {
+    std::shared_ptr<ProdigyPreparedBundleInstall> install =
+        std::make_shared<ProdigyPreparedBundleInstall>();
+    String installRoot;
+    String stagedBundlePath;
+    String expectedBundle;
+    String failure;
+    bool ready = false;
+  };
+
   void prepareBundleExecInstall(void)
   {
     String installRoot;
@@ -40435,16 +40821,7 @@ public:
       cancelPreparedBundleExecInstall("cannot resolve the serving Brain install root");
       return;
     }
-    struct Preparation {
-      std::shared_ptr<ProdigyPreparedBundleInstall> install =
-          std::make_shared<ProdigyPreparedBundleInstall>();
-      String installRoot;
-      String stagedBundlePath;
-      String expectedBundle;
-      String failure;
-      bool ready = false;
-    };
-    auto preparation = std::make_shared<Preparation>();
+    auto preparation = std::make_shared<BundleExecInstallPreparation>();
     preparation->installRoot = std::move(installRoot);
     preparation->stagedBundlePath = prodigyStagedBundlePath();
     preparation->expectedBundle = bundleExecExpectedSHA256.empty() ?
@@ -40457,8 +40834,22 @@ public:
     }
     bundleInstallPreparing = true;
     bundleExecInstall = preparation->install;
+    submitBundleExecInstallPreparation(preparation, 0);
+  }
+
+  // The digest check and successor install share the same artifact worker.
+  static constexpr uint32_t maximumBundleExecSlotWaits = 20;
+
+  // A full artifact worker queue refuses the successor transaction before any
+  // of it runs. That is backpressure, not a failed preparation: wait for a
+  // slot and resubmit the same preparation (bounded). Nothing else re-drives a
+  // cancelled preparation on a former coordinator's own exec, so cancelling
+  // here would leave that machine on the source build and stall the rollout.
+  void submitBundleExecInstallPreparation(std::shared_ptr<BundleExecInstallPreparation> preparation,
+                                          uint32_t slotWaits)
+  {
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    if (!artifactIO->submitFinal(0,
+    if (artifactIO->submitFinal(0,
         [preparation] {
           ProdigyApprovedUpgradeBundle approved;
           if (!prodigyApproveBundleUpgradeContract(
@@ -40503,8 +40894,22 @@ public:
           if (lifetime.expired()) return;
           if (bundleExecInstall == preparation->install)
             cancelPreparedBundleExecInstall("successor transaction worker failed");
-        }))
-      cancelPreparedBundleExecInstall("successor transaction could not be queued");
+        })) return;
+    if (artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity &&
+        slotWaits < maximumBundleExecSlotWaits)
+    {
+      artifactIO->whenJobSlotAvailable([this, preparation, lifetime, next = slotWaits + 1](bool available) {
+        if (lifetime.expired() || bundleExecInstall != preparation->install) return;
+        if (!available)
+        {
+          cancelPreparedBundleExecInstall("successor transaction worker stopped");
+          return;
+        }
+        submitBundleExecInstallPreparation(preparation, next);
+      });
+      return;
+    }
+    cancelPreparedBundleExecInstall("successor transaction could not be queued");
   }
 
   virtual void transitionToNewBundle(void)
@@ -41749,6 +42154,12 @@ public:
            getExistingMasterUUID() == operation->masterUUID;
   }
 
+  bool peerBundleArtifactStreamStillCurrent(const std::shared_ptr<PendingPeerBundleArtifact>& operation)
+  {
+    return brains.contains(operation->peer) && operation->peer->ioGeneration == operation->generation &&
+           operation->peer->uuid == operation->peerUUID && peerSocketActive(operation->peer);
+  }
+
   bool queuePeerBundleArtifact(BrainView *peer, const String& bundle)
   {
     if (!ensureArtifactIO() || bundle.empty()) return false;
@@ -41761,7 +42172,17 @@ public:
     operation->blob = bundle.substr(0, bundle.size(), Copy::yes);
     pendingPeerBundleArtifact = operation;
     auto discard = [this, operation] {
-      if (pendingPeerBundleArtifact == operation) pendingPeerBundleArtifact.reset();
+      if (pendingPeerBundleArtifact == operation)
+      {
+        pendingPeerBundleArtifact.reset();
+        // The sender cannot see this drop: it keeps the bundle issued to this
+        // peer until that stream closes and never resends otherwise. When the
+        // very stream that delivered the bundle is still live (only this
+        // follower's master view moved while staging), close it so whichever
+        // Brain still coordinates the rollout resends over a fresh stream.
+        if (peerBundleArtifactStreamStillCurrent(operation))
+          queueBrainCloseIfActive(operation->peer, "peer-bundle-master-changed", -ESTALE);
+      }
       (void)artifactIO->continueWith(
           [operation] { prodigyDiscardPreparedBundleArtifact(operation->prepared); },
           [] {}, [](std::exception_ptr) { std::fprintf(stderr, "peer bundle cleanup worker failed\n"); });
@@ -45208,6 +45629,13 @@ public:
       if (found == containers.end() || !found->second ||
           (local && !inventory->second.present.contains(state.plan.uuid))) return false;
       auto *container = found->second;
+      // A withdrawn remote replica is not retained on this router; it is
+      // re-published only once containerIsHealthy accepts its process.
+      if (container->switchboardAdmissionWithheld)
+      {
+        if (local) return false;
+        continue;
+      }
       if (!container->machine || container->machine->uuid != state.machineUUID ||
           !container->fragment || container->fragment != state.plan.fragment ||
           container->deploymentID != state.plan.config.deploymentID() ||
@@ -47476,6 +47904,32 @@ public:
            (failed == failedDeployments.end() || failed->second.hasOperatorCancellation == false);
   }
 
+  // A peer artifact store that outlives its master authority used to end
+  // silently: no durable receipt, no close. The master marks a store-backed
+  // frame as queued for the life of its transport, so that silence stranded
+  // the deployment on a live stream. Report it and, when the same stream is
+  // still open, close it so the master's registration replay resends.
+  void abandonPeerArtifactStore(const std::shared_ptr<PeerArtifactStore>& operation, const char *stage, bool discard)
+  {
+    if (discard) discardPeerArtifactStore(operation);
+    const uint64_t deploymentID = operation->plan.config.deploymentID();
+    auto failed = failedDeployments.find(deploymentID);
+    const bool cancelled = failed != failedDeployments.end() && failed->second.hasOperatorCancellation;
+    const bool sameTransport = operation->peer != nullptr && brains.contains(operation->peer) &&
+                               operation->peer->ioGeneration == operation->transportGeneration &&
+                               operation->peer->uuid == operation->peerUUID &&
+                               operation->peer->boottimens == operation->peerBootTime &&
+                               operation->peer->fslot == operation->peerSlot;
+    std::fprintf(stderr,
+                 "prodigy replicateDeployment peer-store abandoned deploymentID=%llu stage=%s cancelled=%d sameTransport=%d\n",
+                 (unsigned long long)deploymentID, stage ? stage : "unknown", int(cancelled), int(sameTransport));
+    std::fflush(stderr);
+    if (cancelled == false && sameTransport)
+    {
+      queueBrainCloseIfActive(operation->peer, "artifact-store-authority-changed", -EACCES);
+    }
+  }
+
   void discardPeerArtifactStore(const std::shared_ptr<PeerArtifactStore>& operation)
   {
     if (artifactIO && !artifactIO->continueWith(
@@ -47536,12 +47990,12 @@ public:
         },
         [this, operation, failure] {
           if (!operation->success) { failure({}); return; }
-          if (!peerArtifactStoreStillCurrent(*operation)) { discardPeerArtifactStore(operation); return; }
+          if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "prepared", true); return; }
           if (!artifactIO->continueWith(
               [operation] { operation->success = ContainerStore::publishPreparedAppArtifact(operation->prepared, &operation->failure); },
               [this, operation, failure] {
                 if (!operation->success) { failure({}); return; }
-                if (!peerArtifactStoreStillCurrent(*operation)) { discardPeerArtifactStore(operation); return; }
+                if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "published", true); return; }
                 if (!ContainerStore::adoptPreparedAppArtifact(operation->prepared)) { failure({}); return; }
                 releasePeerArtifactStore(operation);
                 const uint64_t deploymentID = operation->plan.config.deploymentID();
@@ -47552,7 +48006,8 @@ public:
                 persistLocalRuntimeStateAsync([this, lifetime, operation, deploymentID](bool durable) {
                   if (!durable)
                   {
-                    if (lifetime.expired() || !peerArtifactStoreStillCurrent(*operation)) return;
+                    if (lifetime.expired()) return;
+                    if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "persistence-backpressure", false); return; }
                     if (!deferPeerArtifactReconciliation(
                             operation->peer, deploymentID, operation->plan.config.containerBlobBytes))
                     {
@@ -47565,8 +48020,13 @@ public:
                     // callback releases its ArtifactIO admission lease.
                     return;
                   }
-                  if (lifetime.expired() || !peerArtifactStoreStillCurrent(*operation)) return;
+                  if (lifetime.expired()) return;
+                  if (!peerArtifactStoreStillCurrent(*operation)) { abandonPeerArtifactStore(operation, "durable", false); return; }
                   if (!completeDeferredPeerArtifactReconciliation(*operation)) return;
+                  PRODIGY_DEBUG_LOG("prodigy replicateDeployment stored private4=%u deploymentID=%llu blobBytes=%llu\n",
+                                    operation->peer->private4, (unsigned long long)deploymentID,
+                                    (unsigned long long)operation->plan.config.containerBlobBytes);
+                  PRODIGY_DEBUG_FLUSH();
                   Message::construct(operation->peer->wBuffer, BrainTopic::replicateDeployment, deploymentID);
                   Ring::queueSend(operation->peer);
                 });
@@ -47654,6 +48114,17 @@ public:
         // startup frames before learning that this replica still needs catchup.
         // Ignore those frames without authority or side effects; keep the
         // authenticated snapshot path open so the two ledgers can converge.
+#if PRODIGY_DEBUG
+        if (incomingTopic == BrainTopic::replicateDeployment)
+        {
+          // The master's replication deadline re-stages this frame; record
+          // that it never reached the deployment owner.
+          std::fprintf(stderr,
+                       "prodigy replicateDeployment dropped during transport credential catchup private4=%u payloadBytes=%u\n",
+                       bv ? bv->private4 : 0u, unsigned(message->payloadSize()));
+          std::fflush(stderr);
+        }
+#endif
         return;
       }
     }
@@ -47976,6 +48447,8 @@ public:
                 }
                 else
                 {
+                  // driveDeploymentReplicationDeadlines re-stages this peer
+                  // after its bounded attempt expires.
                   basics_log(
                       "replicateDeployment stage-blob failed private4=%u deploymentID=%llu peerKey=%llu blobBytes=%llu\n",
                       bv->private4,
@@ -48001,6 +48474,10 @@ public:
                    bv->existingMasterUUID != selfBrainUUID())) break;
               deployment->brainBlobEchoPeerKeys.insert(peerKey);
               deployment->brainEchos += 1;
+              PRODIGY_DEBUG_LOG("prodigy replicateDeployment blob-ack private4=%u deploymentID=%llu peerKey=%llu echos=%u\n",
+                                bv->private4, (unsigned long long)deploymentID, (unsigned long long)peerKey,
+                                deployment->brainEchos);
+              PRODIGY_DEBUG_FLUSH();
               if (admitting)
               {
                 observeAuthorityCommits();
@@ -48035,6 +48512,13 @@ public:
                 peerRepresentsCurrentMaster(bv) == false ||
                 peerHasFreshMasterOwnershipClaim(bv) == false || peerSocketActive(bv) == false)
             {
+              std::fprintf(stderr,
+                           "prodigy replicateDeployment rejected noncurrent master private4=%u weAreMaster=%d noMasterYet=%d consistentMaster=%d representsMaster=%d ownershipClaim=%d\n",
+                           bv ? bv->private4 : 0u, int(weAreMaster), int(noMasterYet),
+                           int(bv != nullptr && consistentMasterUUID != 0 && bv->uuid == consistentMasterUUID),
+                           int(bv != nullptr && peerRepresentsCurrentMaster(bv)),
+                           int(bv != nullptr && brains.contains(bv) && peerHasFreshMasterOwnershipClaim(bv)));
+              std::fflush(stderr);
               queueBrainCloseIfActive(bv, "replicate-deployment-noncurrent-master", -EACCES);
               break;
             }
@@ -48045,6 +48529,9 @@ public:
             DeploymentPlan plan;
             if (BitseryEngine::deserializeSafe(serializedPlan, plan) == false)
             {
+              std::fprintf(stderr, "prodigy replicateDeployment rejected undecodable plan private4=%u planBytes=%llu\n",
+                           bv->private4, (unsigned long long)serializedPlan.size());
+              std::fflush(stderr);
               break;
             }
 
@@ -48418,6 +48905,15 @@ public:
                   (unsigned long long)bv->uuid, (long long)previousPeerBootNs,
                   (long long)bv->boottimens, int(wasActive));
               PRODIGY_DEBUG_FLUSH();
+              // The co-resident Neuron was replaced too. Unless a planned
+              // in-place exec owns this machine (its containers survive and
+              // the fresh inventory decides), its replicas may be gone: stop
+              // other machines' rings from sending them new flows now, before
+              // the replacement Neuron re-registers.
+              if (!machineInPlannedInPlaceTransition(bv->machine))
+              {
+                withdrawMachineReplicasFromNewFlowRings(bv->machine, "brain-boot-changed");
+              }
               // A current authenticated Brain registration proves that this
               // exact host process returned. Any earlier SSH/soft/hard
               // remediation therefore belongs to its prior boot and must not
@@ -59648,6 +60144,7 @@ public:
 
           Machine *machine = neuron->machine;
           bool needsStateRefresh = machineNeedsNeuronStateRefresh(machine);
+          const int64_t previousNeuronBootTimeMs = machine->neuronBootTimeMs;
 
           Message::extractArg<ArgumentNature::fixed>(args, machine->lastUpdatedOSMs);
           // The Neuron stamps this from its own wall clock at start.
@@ -59661,6 +60158,17 @@ public:
                      machine->osID.c_str(),
                      machine->osVersionID.c_str(),
                      (long long)machine->lastUpdatedOSMs);
+
+          // A changed boot identity means this Neuron process was replaced.
+          // Outside a planned in-place exec its replicas may be gone, and the
+          // machine can return well before the connect budget would declare
+          // it missing: stop new flows to them now. containerIsHealthy
+          // re-admits each one its fresh inventory proves healthy.
+          if (previousNeuronBootTimeMs > 0 && machine->neuronBootTimeMs != previousNeuronBootTimeMs &&
+              !machineInPlannedInPlaceTransition(machine))
+          {
+            withdrawMachineReplicasFromNewFlowRings(machine, "neuron-boot-changed");
+          }
 
           bool haveData;
           Message::extractArg<ArgumentNature::fixed>(args, haveData);
@@ -60372,8 +60880,20 @@ public:
               mesh->stopAllAdvertisments(container);
             }
 
-            if (uploadedState == ContainerState::healthy && previousState != ContainerState::healthy)
+            if (previousState == ContainerState::healthy && uploadedState != ContainerState::healthy)
             {
+              // The Neuron's current process inventory no longer reports this
+              // replica healthy (for example a relaunch after a machine
+              // crash). Other machines must stop sending it new flows until
+              // containerIsHealthy accepts the new process.
+              withdrawReplicaFromNewFlowRings(container, "inventory-not-healthy");
+            }
+
+            if (uploadedState == ContainerState::healthy &&
+                (previousState != ContainerState::healthy || container->switchboardAdmissionWithheld))
+            {
+              // A withdrawn replica the fresh inventory proves healthy is
+              // re-admitted through the one health owner.
               container->state = previousState;
               deployment->containerIsHealthy(container);
             }
@@ -60505,6 +61025,9 @@ public:
             else if (recoveringPersistedNeuronInventory)
             {
               stale->runtimeReady = false;
+              // Its routes leave the new-flow rings with its mesh state; the
+              // recovery barrier still owns the view until replacement.
+              withdrawReplicaFromNewFlowRings(stale, "inventory-absent-during-recovery");
               persistedInventoryConfirmedAbsentContainers.insert(stale->uuid);
               continue;
             }
@@ -60836,6 +61359,7 @@ public:
               container->wormholeRuntimeFailedMachines.erase(machineFragment);
               container->wormholeRuntimePendingIOGenerations.erase(machineFragment);
               container->wormholeRuntimeRetryAttempts.erase(machineFragment);
+              container->wormholeRuntimeRetryIOGenerations.erase(machineFragment);
             }
             else
             {
