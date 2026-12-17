@@ -10859,9 +10859,13 @@ public:
     {
       const uint64_t generation = it->first;
       const auto& waiter = it->second;
-      const bool expired = nowMs - waiter.startedMs >= waiter.timeoutMs;
-      if (!expired && (generation > committedAuthorityGeneration ||
-                       (waiter.evidenceReady && !waiter.evidenceReady()))) { ++it; continue; }
+      // A waiter whose change committed with its evidence in hand completes
+      // committed even when the heartbeat that observes it is past the
+      // deadline: reporting it indeterminate would needlessly withdraw.
+      const bool ready = generation <= committedAuthorityGeneration &&
+                         (!waiter.evidenceReady || waiter.evidenceReady());
+      const bool expired = !ready && nowMs - waiter.startedMs >= waiter.timeoutMs;
+      if (!ready && !expired) { ++it; continue; }
       String failure;
       if (expired)
       {

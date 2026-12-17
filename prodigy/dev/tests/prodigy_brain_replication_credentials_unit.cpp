@@ -22153,6 +22153,26 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
   brain.finishRuntimePersistence(true);
   suite.expect(released == std::vector<uint64_t>{17, promotion} && failures.empty(),
                "majority_authority_one_brain_promotion_releases_prior_term_in_order");
+  {
+    // Evidence that becomes ready after the commit, observed only by a
+    // heartbeat past the deadline, still releases the change as committed.
+    bool evidence = false;
+    const uint64_t late = stage();
+    brain.awaitAuthorityCommit(brain.masterAuthorityEpoch, late, 30'000,
+        [&, late](Outcome outcome, const String& failure) {
+          if (outcome == Outcome::committed) released.push_back(late);
+          else failures.emplace_back(failure.size() ? reinterpret_cast<const char *>(failure.data()) : "", failure.size());
+        }, [&] { return evidence; });
+    brain.finishRuntimePersistence(true);
+    suite.expect(brain.committedAuthorityGeneration == late && released.size() == 2 && brain.authorityCommitWaiters.size() == 1,
+                 "majority_authority_committed_waiter_holds_for_evidence");
+    evidence = true;
+    brain.observeAuthorityCommits(Time::msSinceBoot() + 60'000);
+    suite.expect(released.size() == 3 && released.back() == late && failures.empty() && brain.authorityCommitWaiters.empty(),
+                 "majority_authority_committed_waiter_with_evidence_is_not_indeterminate_past_deadline");
+    released = {17, promotion};
+  }
+  const uint64_t settled = brain.committedAuthorityGeneration;
 
   BrainView peer;
   peer.uuid = 0x7632;
@@ -22190,7 +22210,7 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
   brain.observeAuthorityCommits(Time::msSinceBoot() + 30'000);
   suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 30'000) && brain.weAreMaster,
                "majority_authority_peer_timeout_is_not_a_local_writer_stall");
-  suite.expect(brain.committedAuthorityGeneration == promotion && failures.size() == 1 &&
+  suite.expect(brain.committedAuthorityGeneration == settled && failures.size() == 1 &&
                    failures[0].find("1 of 2 Brains") != std::string::npos &&
                    failures[0].find("indeterminate") != std::string::npos &&
                    failures[0].find("both Brains") != std::string::npos,
