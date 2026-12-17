@@ -78,7 +78,8 @@ cleanup()
 }
 trap cleanup EXIT
 
-# Use a named registry application so mothership applicationReport can resolve it.
+# The harness application's ID and name; Mothership's application report
+# resolves the name.
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 ping_port=19090
