@@ -13,6 +13,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_mesh_applications.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29716,135 +29717,6 @@ static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
       !neuron.credentialedPreparationMatchesForTest(owner + 1, owner + 1),
       "hot_preparation_rejects_owner_enrollment_disagreement");
 }
-static void testNeuronSourceBaselineRelayRequiresApp11(TestSuite& suite)
-{
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  ProdigyNametagSourceBaselineEnvelope envelope = {};
-  auto& command = envelope.command;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = 0x5300;
-  command.probeDeploymentID = (uint64_t(11) << 48) | 0x5302;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-
-  for (uint16_t appID : {uint16_t(11), uint16_t(MeshRegistry::Nametag::applicationID)})
-  {
-    TestNeuron neuron = {};
-    neuron.seedBrainStreamForTest(false);
-    neuron.setControlClusterUUIDForTest(uint128_t(0x5300));
-    Container container = {};
-    container.plan.uuid = 0x5301; container.plan.runtimeReady = true;
-    container.plan.config.applicationID = appID; container.plan.config.versionID = 0x5302;
-    neuron.registerContainerForTest(&container);
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::execute;
-    envelope.receipt = {};
-    String encoded = {}, frame = {};
-    BitseryEngine::serialize(encoded, envelope);
-    Message *executeFrame = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline,
-                                               container.plan.uuid, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal()),
-                 "neuron_source_baseline_execute_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal() - 1),
-                 "neuron_source_baseline_execute_frame_truncated");
-    neuron.dispatchBrainMessageForTest(executeFrame);
-    suite.expect((container.wBuffer.size() != 0) == (appID == 11),
-                 "neuron_source_baseline_execute_only_app11");
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::receipt;
-    auto& receipt = envelope.receipt;
-    receipt.operationUUID = command.operationUUID; receipt.ewrClusterUUID = command.ewrClusterUUID;
-    receipt.localContainerUUID = container.plan.uuid; receipt.probeDeploymentID = command.probeDeploymentID;
-    receipt.fixtureManifestSHA256 = digest; receipt.canonicalReadbackDigest = digest;
-    receipt.deadlineAtMilliseconds = 100; receipt.observedAtMilliseconds = 99;
-    for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-      for (uint32_t group = 0; group < 3; ++group) receipt.storeDigests.push_back({id, group, digest});
-    for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-      receipt.storeDigests.push_back({id, 0, digest});
-    encoded.clear(); frame.clear(); BitseryEngine::serialize(encoded, envelope);
-    Message *brainReceipt = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal()),
-                 "brain_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal() - 1),
-                 "brain_source_baseline_receipt_frame_truncated");
-    frame.clear();
-    Message *containerReceipt = buildContainerMessage(frame, ContainerTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal()),
-                 "neuron_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal() - 1),
-                 "neuron_source_baseline_receipt_frame_truncated");
-    const uint64_t before = neuron.brainOutboundForTest().size();
-    neuron.containerHandler(&container, containerReceipt);
-    suite.expect((neuron.brainOutboundForTest().size() > before) == (appID == 11),
-                 "neuron_source_baseline_receipt_only_app11");
-  }
-}
-
-static void testBrainSourceBaselineQueryRecoversReceipt(TestSuite& suite)
-{
-  ScopedRing ring = {};
-  TestBrain brain = {}; brain.weAreMaster = true; brain.masterAuthorityEpoch = 1;
-  brain.brainConfig.clusterUUID = 0x5300;
-  Machine machine = {}; machine.uuid = 0x5309; machine.neuron.machine = &machine;
-  machine.neuron.connected = true; machine.neuron.isFixedFile = true; machine.neuron.fslot = 19;
-  machine.neuron.ioGeneration = 3; brain.machines.insert(&machine);
-  ApplicationDeployment deployment = {}; deployment.plan = makeDeploymentPlan(11, 0x5302);
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  ContainerView container = {}; container.uuid = 0x5301; container.applicationID = 11;
-  container.deploymentID = deployment.plan.config.deploymentID(); container.machine = &machine;
-  container.runtimeReady = true; brain.containers.insert_or_assign(container.uuid, &container);
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  MothershipNametagSourceBaselineExchange request = {}, response = {};
-  auto& command = request.command;
-  command.action = ProdigyNametagSourceBaselineAction::query;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = brain.brainConfig.clusterUUID;
-  command.probeDeploymentID = container.deploymentID;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-  auto legacyExecute = request;
-  legacyExecute.command.action = ProdigyNametagSourceBaselineAction::execute;
-  suite.expect(!brain.mothershipNametagSourceBaselineResponse(legacyExecute, response),
-      "brain_source_baseline_legacy_protocol_cannot_start_a_fresh_execution");
-  bool accepted = brain.mothershipNametagSourceBaselineResponse(request, response);
-  bool queryForwarded = false;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
-    if (NeuronTopic(message->topic) != NeuronTopic::nametagSourceBaseline) return;
-    uint8_t *args = message->args; uint128_t uuid = 0; String encoded;
-    Message::extractArg<ArgumentNature::fixed>(args, uuid); Message::extractToStringView(args, encoded);
-    ProdigyNametagSourceBaselineEnvelope envelope;
-    queryForwarded = args == message->terminal() && uuid == container.uuid &&
-        BitseryEngine::deserializeSafe(encoded, envelope) &&
-        envelope.direction == ProdigyNametagSourceBaselineDirection::query &&
-        prodigyNametagSourceBaselineCommandSameOperation(envelope.command, command);
-  });
-  suite.expect(accepted && response.success && !response.completed && queryForwarded,
-               "brain_source_baseline_cache_loss_forwards_query_without_completion");
-  ProdigyNametagSourceBaselineEnvelope receipt = {}; receipt.direction = ProdigyNametagSourceBaselineDirection::receipt;
-  receipt.command = command; receipt.receipt.operationUUID = command.operationUUID;
-  receipt.receipt.ewrClusterUUID = command.ewrClusterUUID; receipt.receipt.localContainerUUID = container.uuid;
-  receipt.receipt.probeDeploymentID = command.probeDeploymentID; receipt.receipt.fixtureManifestSHA256 = digest;
-  receipt.receipt.canonicalReadbackDigest = digest; receipt.receipt.deadlineAtMilliseconds = 100;
-  receipt.receipt.observedAtMilliseconds = 99;
-  for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-    for (uint32_t group = 0; group < 3; ++group) receipt.receipt.storeDigests.push_back({id, group, digest});
-  for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-    receipt.receipt.storeDigests.push_back({id, 0, digest});
-  String encoded, frame; BitseryEngine::serialize(encoded, receipt);
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
-  response = {};
-  suite.expect(brain.mothershipNametagSourceBaselineResponse(request, response) && response.completed &&
-               mothershipNametagSourceBaselineExchangeResponseValid(request, response),
-               "brain_source_baseline_query_completes_only_after_authenticated_receipt");
-  brain.containers.erase(container.uuid); brain.deployments.erase(container.deploymentID); brain.machines.erase(&machine);
-}
-
 static void testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -54450,7 +54322,6 @@ int main(void)
         "managed-machine-demand",
         "master-machine-loss",
         "missing-owner-inventory-observation",
-        "source-baseline-relay",
         "neuron-accept-control",
         "neuron-internet-benchmark",
         "neuron-kill-pending-restart",
@@ -55738,14 +55609,6 @@ int main(void)
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "source-baseline-relay") == 0)
-  {
-    testNeuronSourceBaselineRelayRequiresApp11(suite);
-    testBrainSourceBaselineQueryRecoversReceipt(suite);
-    if (createdRing) Ring::shutdownForExec();
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (std::getenv("PRODIGY_TEST_TASK_LIFECYCLE_ONLY") != nullptr)
   {
     testNeuronCloseHandlerPaths(suite);
@@ -56019,8 +55882,6 @@ int main(void)
   testNeuronRecvAndSendSocketWrappers(suite);
   testNeuronContainerHandlerForwardsHealthyToBrain(suite);
   testNeuronStatefulPreparationBindsPersistedOwner(suite);
-  testNeuronSourceBaselineRelayRequiresApp11(suite);
-  testBrainSourceBaselineQueryRecoversReceipt(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithoutBrainStream(suite);
   testNeuronContainerHandlerRelaysHealthyToMasterPeerWithoutBrainStream(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithActiveBrainStream(suite);

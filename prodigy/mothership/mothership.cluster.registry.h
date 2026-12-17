@@ -20,10 +20,8 @@
 #include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
-#include <prodigy/mothership/mothership.nametag.all.masters.h>
 #include <prodigy/mothership/mothership.stateful.reseed.h>
 #include <prodigy/mothership/mothership.physical.fault.h>
-#include <prodigy/mothership/mothership.nametag.qualification.h>
 #include <prodigy/retained.container.recovery.h>
 
 // Provider BGP is a public-origin plane.  ULA prefixes are private and must
@@ -991,8 +989,6 @@ private:
   // "nametag_qualification_executions" belonged to the retired three-site
   // qualification. They are no longer declared, read or written. An existing
   // registry keeps them as inert orphan families.
-  constexpr static auto statefulStoreSourceBaselineRecordsColumnFamily = "nametag_source_baseline_records"_ctv;
-  constexpr static auto statefulStoreSourceBaselineIntentsColumnFamily = "nametag_source_baseline_intents"_ctv;
   constexpr static auto clusterRecordV2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
   constexpr static auto clusterRecordV3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
   constexpr static auto clusterRecordV4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
@@ -1077,9 +1073,6 @@ private:
     lock.section = std::make_unique<MothershipStoreSection>();
     return true;
   }
-
-  static bool statefulStoreSourceBaselineKey(uint128_t operationUUID, String& key)
-  { if (operationUUID == 0) return false; key.assignItoh(operationUUID); return true; }
 
   static bool requireRootBootstrapSSHUser(const MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
@@ -3642,9 +3635,7 @@ public:
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
         localAuthorityRecoveryCohortsColumnFamily,
-        localMembershipCleanupColumnFamily,
-        statefulStoreSourceBaselineRecordsColumnFamily,
-        statefulStoreSourceBaselineIntentsColumnFamily};
+        localMembershipCleanupColumnFamily};
     std::vector<std::string> names;
     for (const String& family : families) names.push_back(MothershipInlineTidesDBStore::text(family));
     return names;
@@ -5451,89 +5442,6 @@ public:
     if (!db.write(localVMBoundariesColumnFamily, key, encoded, failure)) { recorded = {}; return false; }
     if (failure) failure->clear();
     return true;
-  }
-
-  bool loadStatefulStoreSourceBaseline(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineRecord& recorded,
-                                 bool& found, String *failure = nullptr)
-  {
-    recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(operationUUID, key)) { if (failure) failure->assign("source baseline operation identity is invalid"_ctv); return false; }
-    if (!db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
-      if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
-      if (failure) *failure = readFailure; return false;
-    }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded) ||
-        recorded.command.operationUUID != operationUUID) {
-      recorded = {}; if (failure) failure->assign("source baseline record is corrupt or unsupported"_ctv); return false;
-    }
-    found = true; if (failure) failure->clear(); return true;
-  }
-
-  bool persistStatefulStoreSourceBaselineIntent(const MothershipStatefulStoreSourceBaselineIntent& proposed,
-      MothershipStatefulStoreSourceBaselineIntent& recorded,
-      bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!mothershipStatefulStoreSourceBaselineIntentValid(proposed)) { if (failure) failure->assign("source baseline intent is invalid"_ctv); return false; }
-    G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
-    String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(proposed.command.operationUUID, key)) return false;
-    if (db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded)) {
-        recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false;
-      }
-      String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = proposed;
-      resumed = BitseryEngine::serialize(oldBytes, oldCopy) && BitseryEngine::serialize(newBytes, newCopy) && oldBytes.equal(newBytes);
-      if (!resumed && failure) failure->assign("source baseline intent conflicts with durable operation"_ctv);
-      return resumed;
-    }
-    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    if (!mothershipStatefulStoreSourceBaselineCanStart(proposed, failure)) return false;
-    recorded = proposed; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, failure);
-  }
-
-  bool loadStatefulStoreSourceBaselineIntent(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineIntent& recorded,
-      bool& found, String *failure = nullptr)
-  {
-    recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(operationUUID, key)) return false;
-    if (!db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
-      if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
-      if (failure) *failure = readFailure; return false;
-    }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded) ||
-        recorded.command.operationUUID != operationUUID) { recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false; }
-    found = true; if (failure) failure->clear(); return true;
-  }
-
-  bool recordStatefulStoreSourceBaseline(const MothershipStatefulStoreSourceBaselineRecord& requested,
-                                   MothershipStatefulStoreSourceBaselineRecord& recorded, bool& resumed,
-                                   String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!mothershipStatefulStoreSourceBaselineRecordValid(requested)) {
-      if (failure) failure->assign("source baseline record does not bind an exact completed EWR command"_ctv); return false;
-    }
-    G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
-    String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(requested.command.operationUUID, key)) return false;
-    if (db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded)) {
-        recorded = {}; if (failure) failure->assign("source baseline durable record is corrupt"_ctv); return false;
-      }
-      String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = requested;
-      resumed = BitseryEngine::serialize(oldBytes, oldCopy) && BitseryEngine::serialize(newBytes, newCopy) && oldBytes.equal(newBytes);
-      if (!resumed && failure) failure->assign("source baseline operation conflicts with immutable completed receipt"_ctv);
-      return resumed;
-    }
-    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    MothershipStatefulStoreSourceBaselineIntent intent; bool found = false;
-    const bool loaded = loadStatefulStoreSourceBaselineIntent(requested.command.operationUUID, intent, found, failure);
-    if (!mothershipStatefulStoreSourceBaselineCanComplete(requested, loaded && found ? &intent : nullptr, failure))
-      return false;
-    recorded = requested; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, failure);
   }
 
   bool admitLocalVMMachineFault(const MothershipLocalVMMachineFaultRequest& requested,

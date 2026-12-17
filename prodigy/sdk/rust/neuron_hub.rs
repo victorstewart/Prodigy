@@ -1258,13 +1258,12 @@ pub enum ContainerTopic
    WormholesRefresh = 13,
    RuntimeReady = 14,
    TaskResult = 15,
-   // 16-21, 24 and 25 carried retired multi-cluster topics (cousin sessions,
-   // cousin carrier frames, cross-cluster stateful data authority,
-   // single-writer mesh receipts, three-site qualification).  They are never
+   // 16-21, 24, 25 and 26 carried retired topics (cousin sessions, cousin
+   // carrier frames, cross-cluster stateful data authority, single-writer mesh
+   // receipts, three-site qualification, single-site source baseline).  They are never
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   StatefulStoreSourceBaseline = 26,
    StatefulStoreSourceCut = 27,
    StatefulStoreProofRecovery = 28,
    // 29-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects

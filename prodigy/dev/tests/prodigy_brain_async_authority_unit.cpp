@@ -1181,15 +1181,14 @@ static bool applicationIDMappingConverges(unsigned voters)
 static void testAutomaticApplicationID(Suite& suite)
 {
   EffectProbeBrain brain;
-  constexpr uint16_t probe = MeshRegistry::sourceBaselineProbeID;
-  // A saved cursor can still point at a free probe ID after a preset upgrade.
+  constexpr uint16_t probe = 11;
+  // A saved cursor may point at any free ID; Prodigy sets none aside.
   brain.reservedApplicationNamesByID.clear();
   brain.reservedApplicationIDsByName.clear();
   brain.nextReservableApplicationID = probe;
   const auto automatic = brain.takeNextReservableApplicationID();
-  const uint16_t expected = MeshRegistry::sourceBaselineProbeDeclared ? uint16_t(probe + 1) : probe;
-  suite.expect(automatic == expected,
-               "application_id_automatic_skips_only_declared_probe");
+  suite.expect(automatic == probe,
+               "application_id_automatic_takes_the_next_free_id");
   const String name = "explicitProbe"_ctv;
   uint16_t resolved = 0;
   suite.expect(brain.reserveApplicationIDMapping(name, probe) &&

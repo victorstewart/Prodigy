@@ -3157,10 +3157,10 @@ int main(int argc, char **argv)
     // The retired three-site qualification left; its positional Mothership,
     // Neuron and container topics stay reserved and every payload is rejected.
     static_assert(uint16_t(MothershipTopic::reserved63) == 63);
-    static_assert(uint16_t(MothershipTopic::statefulStoreSourceBaseline) == 64);
+    static_assert(uint16_t(MothershipTopic::reserved64) == 64);
     static_assert(uint16_t(NeuronTopic::reserved63) == 63);
     static_assert(uint16_t(NeuronTopic::reserved64) == 64);
-    static_assert(uint16_t(NeuronTopic::statefulStoreSourceBaseline) == 66);
+    static_assert(uint16_t(NeuronTopic::reserved66) == 66);
     static_assert(uint16_t(NeuronTopic::reserved69) == 69);
     static_assert(uint16_t(NeuronTopic::reserved70) == 70);
     static_assert(uint16_t(NeuronTopic::reserved72) == 72);
@@ -3169,7 +3169,7 @@ int main(int argc, char **argv)
     static_assert(uint16_t(NeuronTopic::reserved75) == 75);
     static_assert(uint16_t(ContainerTopic::reserved24) == 24);
     static_assert(uint16_t(ContainerTopic::reserved25) == 25);
-    static_assert(uint16_t(ContainerTopic::statefulStoreSourceBaseline) == 26);
+    static_assert(uint16_t(ContainerTopic::reserved26) == 26);
     static_assert(uint16_t(ContainerTopic::reserved29) == 29);
     static_assert(uint16_t(ContainerTopic::reserved30) == 30);
     static_assert(uint16_t(ContainerTopic::reserved31) == 31);
@@ -3206,6 +3206,27 @@ int main(int argc, char **argv)
     }
     suite.expect(mothershipRejected && neuronRejected && containerRejected,
                  "retired_three_site_qualification_topics_rejected");
+
+    // The single-site source baseline left Prodigy; its three slots stay
+    // reserved and every ingress boundary rejects them.
+    frame.clear();
+    Message::construct(frame, MothershipTopic::reserved64, encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    bool baselineRejected =
+        !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, NeuronTopic::reserved66, uint128_t(1), encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    baselineRejected = baselineRejected &&
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, ContainerTopic::reserved26, encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    baselineRejected = baselineRejected &&
+        !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    suite.expect(baselineRejected, "retired_source_baseline_topics_rejected");
 
     // Seed authority version 5 carried the qualification seed-fault tail. A
     // persisted or delivered v5 authority must fail closed on decode.

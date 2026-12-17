@@ -385,6 +385,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved68:
     // Retired three-site qualification matrix.
     case MothershipTopic::reserved63:
+    // Retired single-site source baseline.
+    case MothershipTopic::reserved64:
     // Retired cluster-pair enrollment, revocation and epoch rotation.
     case MothershipTopic::reserved41:
     case MothershipTopic::reserved42:
@@ -902,6 +904,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
     case NeuronTopic::reserved65:
+    // Retired single-site source baseline.
+    case NeuronTopic::reserved66:
     // Retired cross-cluster path fault.
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
@@ -928,7 +932,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::statefulStoreReceipt:
     case NeuronTopic::statefulStoreProofRecovery:
-    case NeuronTopic::statefulStoreSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case NeuronTopic::registration:
       {
@@ -1286,12 +1289,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::statefulStoreSourceBaseline:
-      {
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
-      }
     case NeuronTopic::statefulStoreProofRecovery:
       {
         uint128_t containerUUID = 0;
@@ -1348,6 +1345,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
     case NeuronTopic::reserved65:
+    // Retired single-site source baseline.
+    case NeuronTopic::reserved66:
     // Retired cross-cluster path fault.
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
@@ -1735,6 +1734,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
     case ContainerTopic::reserved25:
+    case ContainerTopic::reserved26:
     case ContainerTopic::reserved29:
     case ContainerTopic::reserved30:
     case ContainerTopic::reserved31:
@@ -1763,8 +1763,6 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
-    case ContainerTopic::statefulStoreSourceBaseline:
-      return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::ping:
     case ContainerTopic::pong:
     case ContainerTopic::runtimeReady:
@@ -1832,6 +1830,7 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
     case ContainerTopic::reserved25:
+    case ContainerTopic::reserved26:
     case ContainerTopic::reserved29:
     case ContainerTopic::reserved30:
     case ContainerTopic::reserved31:
@@ -1859,7 +1858,6 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
-    case ContainerTopic::statefulStoreSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::statefulShardGroups:
       return validateShardGroups(cursor, terminal, false);

@@ -99,7 +99,7 @@ class SdkTopicTableContract(unittest.TestCase):
 
     def test_stateful_store_wire_slots(self):
         # Cross-language agreement alone would miss a coordinated renumbering.
-        self.assertEqual(self.cpp[26], "statefulStoreSourceBaseline")
+        self.assertEqual(self.cpp[26], "reserved26")
         self.assertEqual(self.cpp[27], "statefulStoreSourceCut")
         self.assertEqual(self.cpp[28], "statefulStoreProofRecovery")
 

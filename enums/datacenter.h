@@ -114,9 +114,9 @@ enum class MothershipTopic : uint16_t {
   // 63 carried the retired three-site qualification matrix. The slot
   // stays reserved (never reuse or renumber); Brain ingress rejects it.
   reserved63,
-  // Single-site source population. A legacy Brain must reject this framed
-  // request.
-  statefulStoreSourceBaseline,
+  // 64 carried the retired single-site source baseline. The slot stays
+  // reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved64,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   // 67 carried the retired cross-cluster gateway path fault. The slot stays
@@ -311,8 +311,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "applyNametagAllMastersSeedAuthority";
     case MothershipTopic::reserved63:
       return "reserved63";
-    case MothershipTopic::statefulStoreSourceBaseline:
-      return "nametagSourceBaseline";
+    case MothershipTopic::reserved64:
+      return "reserved64";
     case MothershipTopic::statefulStoreSourceCut:
       return "statefulStoreSourceCut";
     case MothershipTopic::statefulStoreProofRecovery:
@@ -469,8 +469,8 @@ enum class NeuronTopic : uint16_t {
   reserved63,
   reserved64,
   reserved65,
-  statefulStoreSourceBaseline,
-  nametagSourceBaseline = statefulStoreSourceBaseline, // Legacy spelling of the same wire slot.
+  // 66 carried the retired single-site source baseline (reserved, never reused).
+  reserved66,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   reserved69,
@@ -569,8 +569,8 @@ enum class ContainerTopic : uint16_t {
   // (never reuse or renumber); ingress rejects them.
   reserved24,
   reserved25,
-  statefulStoreSourceBaseline,
-  nametagSourceBaseline = statefulStoreSourceBaseline, // Legacy spelling of the same wire slot.
+  // 26 carried the retired single-site source baseline (reserved, never reused).
+  reserved26,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   reserved29,
