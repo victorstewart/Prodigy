@@ -114,7 +114,9 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
     // distinct, ascending IDs; neither is answered until it is durable.
     sendDeploymentVersionReservation(brain, mothership, applicationID, 'e', 'f');
     sendDeploymentVersionReservation(brain, mothership, applicationID, 'a', '1');
-    suite.expect(takeDeploymentVersionReplies(mothership).empty() && brain.pendingRuntimePersistence.size() == 2,
+    // The second reservation's revision queues behind the first write.
+    suite.expect(takeDeploymentVersionReplies(mothership).empty() && brain.pendingRuntimePersistence.size() == 1 &&
+                     brain.masterAuthorityCommitQueue.size() == 1,
                  "concurrent_deployment_version_reservations_wait_for_durability");
     brain.finishRuntimePersistence(true);
     brain.finishRuntimePersistence(true);

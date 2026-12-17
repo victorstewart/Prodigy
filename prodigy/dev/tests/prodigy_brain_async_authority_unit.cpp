@@ -1280,6 +1280,9 @@ static void testBoundedApplicationID(Suite& suite)
   if (delayed) delayed(true);
   suite.expect(replies == 9 && !reply.success && !reply.applicationID && !brain.isApplicationIDReserved(41010),
                "application_id_late_receipt_cannot_settle_expired_reply");
+  // The commit queued behind the delayed write is issued once that write
+  // settles; drain it so the retry below has its own write.
+  brain.finishWrite();
   submit();
   brain.finishWrite();
   suite.expect(replies == 10 && reply.success && !reply.created && reply.applicationID == 41010 &&
@@ -1350,8 +1353,14 @@ static int runBoundedAuthorityEffects()
     brain.fenceUnconfirmedSnapshot();
     suite.expect(!brain.applicationIDFrontierReady(), "unconfirmed_cursor_cannot_escape_on_reconnect");
     unsigned callbacks = 0;
-    brain.settleMasterAuthorityCommit(7, 1, false, Receipt::indeterminate,
-        [&](Receipt result) { if (result == Receipt::indeterminate && brain.authorityWriterFenced()) ++callbacks; });
+    // The outstanding write admitted in epoch 7 covers the one pending request.
+    EffectProbeBrain::MasterAuthorityCommitRequest request = {};
+    request.epoch = 7;
+    request.generation = 1;
+    request.completion = [&](Receipt result) { if (result == Receipt::indeterminate && brain.authorityWriterFenced()) ++callbacks; };
+    brain.masterAuthorityCommitCovers.push_back(std::move(request));
+    brain.masterAuthorityCommitInFlight = true;
+    brain.settleMasterAuthorityCommit(7, 1, Receipt::indeterminate);
     brain.fenceUnconfirmedSnapshot();
     suite.expect(callbacks == 1 && brain.masterAuthorityEpoch == 8 &&
                      !brain.masterAuthorityRuntimeStateDurable && !brain.masterAuthorityPersistencePending &&

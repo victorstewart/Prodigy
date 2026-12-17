@@ -145,7 +145,10 @@ static void testTlsResumptionPromotionPushSurvivesBackToBackCommits(TestSuite& s
     brain.holdRuntimePersistence = true;
     const bool first = brain.promoteTlsResumptionIssueEpochIfAcked(plan, plan.wormholes[0], 1'700'200'011'000, true, &failure);
     const bool next = brain.promoteTlsResumptionIssueEpochIfAcked(plan, plan.wormholes[1], 1'700'200'011'000, true, &failure);
-    suite.expect(first && next && brain.pendingRuntimePersistence.size() == 2 && machine.neuron.wBuffer.empty(),
+    // The second revision queues behind the first write and is issued when
+    // that write settles.
+    suite.expect(first && next && brain.pendingRuntimePersistence.size() == 1 &&
+                     brain.masterAuthorityCommitQueue.size() == 1 && machine.neuron.wBuffer.empty(),
                  "tls_back_to_back_promotions_commit_two_revisions");
 
     brain.finishRuntimePersistence(true);

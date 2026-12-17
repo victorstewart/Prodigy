@@ -10714,8 +10714,7 @@ public:
     {
       masterAuthorityRuntimeStateDurable = false;
       const uint64_t generation = masterAuthorityRuntimeState.generation;
-      ++masterAuthorityPersistencePending;
-      persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, replicate, 0,
+      enqueueMasterAuthorityCommit(replicate,
           [this, generation, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
             if (completion)
               completion(result == RuntimePersistenceResult::durable &&
@@ -10991,29 +10990,159 @@ public:
       ++masterAuthorityRuntimeState.generation;
     }
     masterAuthorityRuntimeStateDurable = false;
-    ++masterAuthorityPersistencePending;
-    persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, true, 0, std::move(completion));
+    enqueueMasterAuthorityCommit(true, std::move(completion));
   }
 
-  // A backpressured authority write is waiting, not failed: the snapshot
-  // writer refused admission synchronously while earlier writes held its
-  // capacity, so nothing reached storage. The commit owner keeps it pending
-  // and persists the current revision again on each writer capacity edge (the
-  // heartbeat retry stands in where the writer cannot report one). The wait is
-  // bounded in time, not in attempts: a writer that frees no capacity for
-  // masterAuthorityCommitBackpressureLimitMs is stalled, and the commit then
-  // completes failed with its own error log. Callers never see backpressured.
-  struct BackpressuredMasterAuthorityCommit {
-    uint64_t authorityEpoch = 0;
-    bool replicate = true;
+  // A write the snapshot writer refused synchronously, because earlier
+  // writes held its capacity, is waiting, not failed: nothing reached storage.
+  // This is the one owner of that wait for every caller that needs a durable
+  // receipt. It retries on the writer's next capacity edge and on the
+  // heartbeat retry list (whichever comes first; the heartbeat also covers a
+  // writer that reports no edge). The wait is bounded in time, not attempts:
+  // a writer that frees no capacity for persistenceCapacityWaitLimitMs is
+  // stalled, and the waiter then completes failed with its own error log.
+  struct PersistenceCapacityWait {
     int64_t firstRefusalMs = 0;
+    std::function<void()> retry;
+    std::function<void(int64_t)> stalled;
+  };
+
+  static constexpr int64_t persistenceCapacityWaitLimitMs = 30'000;
+  bytell_hash_map<uint64_t, PersistenceCapacityWait> persistenceCapacityWaits;
+  uint64_t nextPersistenceCapacityWaitTicket = 0;
+
+  // Arms one wait. firstRefusalMs is when this operation was first refused
+  // (now on its first refusal). Returns false, having called nothing, when no
+  // retry edge can be armed; the caller then reports the write failed. Once
+  // the limit has passed it calls stalled(waitedMs) instead of waiting again.
+  // armedTicket, when given, receives the ticket of a wait still armed on
+  // return, or 0.
+  bool waitForPersistenceCapacity(int64_t firstRefusalMs, std::function<void()> retry,
+                                  std::function<void(int64_t)> stalled, uint64_t *armedTicket = nullptr)
+  {
+    if (armedTicket) *armedTicket = 0;
+    const int64_t nowMs = Time::msSinceBoot();
+    if (firstRefusalMs == 0) firstRefusalMs = nowMs;
+    if (nowMs - firstRefusalMs >= persistenceCapacityWaitLimitMs)
+    {
+      stalled(nowMs - firstRefusalMs);
+      return true;
+    }
+    const uint64_t ticket = ++nextPersistenceCapacityWaitTicket;
+    persistenceCapacityWaits.insert_or_assign(ticket,
+        PersistenceCapacityWait{firstRefusalMs, std::move(retry), std::move(stalled)});
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    auto resume = [this, lifetime, ticket] {
+      if (!lifetime.expired()) resumePersistenceCapacityWait(ticket);
+    };
+    const bool edge = deferUpdateSelfPersistenceBackpressureContinuation([resume](bool) { resume(); });
+    if (lifetime.expired()) return true;
+    const bool heartbeat = deferPersistenceBackpressureContinuation(resume);
+    if (edge || heartbeat)
+    {
+      // A stopping writer resumes its edge at once; the wait is then gone.
+      if (armedTicket && persistenceCapacityWaits.find(ticket) != persistenceCapacityWaits.end())
+        *armedTicket = ticket;
+      return true;
+    }
+    persistenceCapacityWaits.erase(ticket);
+    return false;
+  }
+
+  void resumePersistenceCapacityWait(uint64_t ticket)
+  {
+    auto entry = persistenceCapacityWaits.find(ticket);
+    if (entry == persistenceCapacityWaits.end()) return;
+    auto retry = std::move(entry->second.retry);
+    persistenceCapacityWaits.erase(entry);
+    retry();
+  }
+
+  // Heartbeat owner: a writer whose admitted writes never complete reports no
+  // capacity edge, so a waiting write would otherwise never settle.
+  void expirePersistenceCapacityWaits(int64_t nowMs)
+  {
+    Vector<uint64_t> expired = {};
+    for (const auto& [ticket, waiting] : persistenceCapacityWaits)
+    {
+      if (nowMs - waiting.firstRefusalMs >= persistenceCapacityWaitLimitMs) expired.push_back(ticket);
+    }
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    for (uint64_t ticket : expired)
+    {
+      auto entry = persistenceCapacityWaits.find(ticket);
+      if (entry == persistenceCapacityWaits.end()) continue;
+      PersistenceCapacityWait waiting = std::move(entry->second);
+      persistenceCapacityWaits.erase(entry);
+      waiting.stalled(nowMs - waiting.firstRefusalMs);
+      if (lifetime.expired()) return;
+    }
+  }
+
+  static void reportStalledPersistence(const char *operation, uint64_t generation, int64_t waitedMs)
+  {
+    std::fprintf(stderr, "ProdigyBrain %s stalled: generation=%llu waited %lld ms for snapshot writer capacity; reporting it not durable\n",
+                 operation, static_cast<unsigned long long>(generation), static_cast<long long>(waitedMs));
+    std::fflush(stderr);
+  }
+
+  // Authority commits coalesce. Each change asks for a durable receipt of the
+  // generation it produced, and every snapshot holds the whole current
+  // authority, so a write of generation g covers every request for g or less.
+  // At most one authority snapshot is in flight; requests that arrive while it
+  // is in flight wait in masterAuthorityCommitQueue, and the next write
+  // (issued when the in-flight one settles, or reissued when a refused one
+  // retries) carries the current generation and covers all of them. A burst
+  // of N changes therefore costs at most two snapshot writes instead of N in
+  // FIFO order. Receipts complete in request order.
+  //
+  // Every request stays counted in masterAuthorityPersistencePending until its
+  // write settles; callers never see backpressured.
+  //
+  // Bounds: the in-flight write's capacity wait is timed from its oldest
+  // request, so a request is reported failed (stalled) at most
+  // persistenceCapacityWaitLimitMs after it was made while the writer frees
+  // no capacity; a stalled write fails the requests queued behind it too.
+  // Requests queued behind an admitted write that does not complete fail at
+  // the same bound, from the heartbeat. An admitted write that never completes
+  // keeps its own requests waiting, as any admitted snapshot does (the
+  // authority writer stall limit owns that case).
+  struct MasterAuthorityCommitRequest {
+    uint64_t epoch = 0;
     uint64_t generation = 0;
+    bool replicate = false;
+    int64_t requestedMs = 0;
     RuntimePersistenceCompletion completion;
   };
 
-  static constexpr int64_t masterAuthorityCommitBackpressureLimitMs = 30'000;
-  bytell_hash_map<uint64_t, BackpressuredMasterAuthorityCommit> backpressuredMasterAuthorityCommits;
-  uint64_t nextBackpressuredMasterAuthorityCommitTicket = 0;
+  // One settled write (or one batch of requests failed without a write) and
+  // the post-receipt work that follows its receipts.
+  struct MasterAuthorityCommitSettlement {
+    std::vector<MasterAuthorityCommitRequest> requests;
+    RuntimePersistenceResult result = RuntimePersistenceResult::failed;
+    uint64_t epoch = 0;
+    uint64_t generation = 0;
+    bool promoted = false;
+  };
+
+  std::vector<MasterAuthorityCommitRequest> masterAuthorityCommitQueue;
+  std::vector<MasterAuthorityCommitRequest> masterAuthorityCommitCovers;
+  bool masterAuthorityCommitInFlight = false;
+  uint64_t masterAuthorityCommitInFlightEpoch = 0;
+  uint64_t masterAuthorityCommitInFlightGeneration = 0;
+  // Nonzero while the in-flight write was refused for capacity and waits in
+  // persistenceCapacityWaits under this ticket; it is then not admitted.
+  uint64_t masterAuthorityCommitCapacityWait = 0;
+  // Receipts complete in request order even when a receipt's completion
+  // requests another commit that settles at once: later settlements wait here
+  // until the earlier ones (and their post-receipt work) have completed.
+  std::vector<MasterAuthorityCommitSettlement> masterAuthorityCommitSettlements;
+  bool masterAuthorityCommitSettling = false;
+
+  bool masterAuthorityCommitAdmitted() const
+  {
+    return masterAuthorityCommitInFlight && masterAuthorityCommitCapacityWait == 0;
+  }
 
   // Opt in before submitting writes. Leave this disabled until the commit
   // latency measurements establish a budget. A command's majority deadline
@@ -11039,13 +11168,13 @@ public:
     else advanceMasterAuthorityEpoch();
     if (lifetime.expired()) return;
     settleMasterAuthorityGenerationWaiters();
-    if (!lifetime.expired()) expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+    if (!lifetime.expired()) expireMasterAuthorityCommits(Time::msSinceBoot());
   }
 
   bool stepDownForStalledAuthorityWriter(int64_t nowMs)
   {
     if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced() ||
-        masterAuthorityPersistencePending <= backpressuredMasterAuthorityCommits.size() ||
+        !masterAuthorityCommitAdmitted() ||
         nowMs - authorityWriterProgressMs < authorityWriterStallLimitMs) return false;
 #if PRODIGY_DEBUG
     traceAuthorityCommit("writer-stalled", masterAuthorityRuntimeState.generation);
@@ -11057,49 +11186,130 @@ public:
     authorityWriterFence = AuthorityWriterFence::draining;
     forfeitMasterStatus();
     settleMasterAuthorityGenerationWaiters();
-    expireBackpressuredMasterAuthorityCommits(nowMs);
+    expireMasterAuthorityCommits(nowMs);
     return true;
   }
 
-  // The caller has already counted this write in masterAuthorityPersistencePending;
-  // it stays counted while the write waits for capacity.
-  void persistMasterAuthorityRevisionAsync(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
-                                           RuntimePersistenceCompletion completion)
+  void enqueueMasterAuthorityCommit(bool replicate, RuntimePersistenceCompletion completion)
   {
-    const uint64_t generation = masterAuthorityRuntimeState.generation;
-    // Start the clock on the first submission only. More enqueues cannot
-    // disguise a stall. Synchronous capacity refusals rejoin the wait map.
-    if (authorityWriterStallLimitMs &&
-        masterAuthorityPersistencePending == backpressuredMasterAuthorityCommits.size() + 1)
-      authorityWriterProgressMs = Time::msSinceBoot();
+    ++masterAuthorityPersistencePending;
+    masterAuthorityCommitQueue.push_back(MasterAuthorityCommitRequest{masterAuthorityEpoch,
+        masterAuthorityRuntimeState.generation, replicate, Time::msSinceBoot(), std::move(completion)});
+    if (!masterAuthorityCommitInFlight) issueMasterAuthorityCommit();
+  }
+
+  // Takes every queued request into the write about to be issued; the
+  // requests of a refused write that now retries come first. Requests of an
+  // earlier authority epoch can no longer commit: they complete failed.
+  void issueMasterAuthorityCommit(void)
+  {
+    masterAuthorityCommitInFlight = true;
+    masterAuthorityCommitCapacityWait = 0;
 #if PRODIGY_DEBUG
-    traceAuthorityCommit(firstRefusalMs ? "retry" : "enqueue", generation);
+    const bool retry = !masterAuthorityCommitCovers.empty();
 #endif
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation, replicate, firstRefusalMs,
-                                            completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-      if (lifetime.expired()) return;
-      const bool currentAuthority = masterAuthorityEpoch == epoch;
-      if (result == RuntimePersistenceResult::backpressured && currentAuthority)
+    for (;;)
+    {
+      std::vector<MasterAuthorityCommitRequest> queued = std::move(masterAuthorityCommitCovers);
+      masterAuthorityCommitCovers.clear();
+      for (MasterAuthorityCommitRequest& request : masterAuthorityCommitQueue) queued.push_back(std::move(request));
+      masterAuthorityCommitQueue.clear();
+      std::vector<MasterAuthorityCommitRequest> stale;
+      for (MasterAuthorityCommitRequest& request : queued)
       {
-        const int64_t nowMs = Time::msSinceBoot();
-        if (deferBackpressuredMasterAuthorityCommit(epoch, replicate, firstRefusalMs ? firstRefusalMs : nowMs,
-                                                   generation, nowMs, completion)) return;
+        if (request.epoch == masterAuthorityEpoch) masterAuthorityCommitCovers.push_back(std::move(request));
+        else stale.push_back(std::move(request));
+      }
+      if (stale.empty()) break;
+      // A completion run here may request another commit; it queues behind
+      // this write and joins it.
+      settleMasterAuthorityCommitRequests(std::move(stale), RuntimePersistenceResult::failed);
+      if (lifetime.expired()) return;
+    }
+    if (masterAuthorityCommitCovers.empty())
+    {
+      masterAuthorityCommitInFlight = false;
+      return;
+    }
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation;
+    masterAuthorityCommitInFlightEpoch = epoch;
+    masterAuthorityCommitInFlightGeneration = generation;
+    // A newer revision of this authority already reached storage, and it
+    // contains every covered request.
+    if (masterAuthorityRuntimeStateDurable && durableMasterAuthorityRuntimeStateGeneration >= generation)
+    {
+      settleMasterAuthorityCommit(epoch, generation, RuntimePersistenceResult::durable);
+      return;
+    }
+    // This is the only authority write that can be admitted, so the stall
+    // clock starts with it. More requests cannot disguise a stall: they
+    // queue behind it.
+    if (authorityWriterStallLimitMs) authorityWriterProgressMs = Time::msSinceBoot();
+#if PRODIGY_DEBUG
+    traceAuthorityCommit(retry ? "retry" : "enqueue", generation);
+#endif
+    const int64_t firstRequestMs = masterAuthorityCommitCovers.front().requestedMs;
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation, firstRequestMs](RuntimePersistenceResult result) {
+      if (lifetime.expired()) return;
+      if (result == RuntimePersistenceResult::backpressured && masterAuthorityEpoch == epoch)
+      {
+        uint64_t ticket = 0;
+        if (waitForPersistenceCapacity(firstRequestMs,
+                [this] { issueMasterAuthorityCommit(); },
+                [this, epoch, generation](int64_t waitedMs) {
+                  reportStalledPersistence("authority commit", generation, waitedMs);
+                  settleMasterAuthorityCommit(epoch, generation, RuntimePersistenceResult::failed, true);
+                }, &ticket))
+        {
+          if (ticket) masterAuthorityCommitCapacityWait = ticket;
+          return;
+        }
+        result = RuntimePersistenceResult::failed;
+      }
+      else if (result == RuntimePersistenceResult::backpressured)
+      {
         result = RuntimePersistenceResult::failed;
       }
       if (authorityWriterStallLimitMs && result == RuntimePersistenceResult::durable)
         authorityWriterProgressMs = Time::msSinceBoot();
-      settleMasterAuthorityCommit(epoch, generation, replicate, result, std::move(completion));
+      settleMasterAuthorityCommit(epoch, generation, result);
     });
   }
 
-  void settleMasterAuthorityCommit(uint64_t epoch, uint64_t generation, bool replicate,
-                                   RuntimePersistenceResult result, RuntimePersistenceCompletion completion)
+  void uncountMasterAuthorityCommitRequests(size_t count)
   {
-    --masterAuthorityPersistencePending;
+    masterAuthorityPersistencePending -= uint32_t(count);
     if (!masterAuthorityPersistencePending && authorityWriterFence == AuthorityWriterFence::draining)
       authorityWriterFence = AuthorityWriterFence::clear;
+  }
+
+  // Settles the in-flight write's requests in order, then issues the next
+  // write for whatever queued meanwhile. failQueued also fails those queued
+  // requests (the writer is stalled). The write is no longer in flight while
+  // its receipts complete, so a commit a receipt requests is issued at once.
+  void settleMasterAuthorityCommit(uint64_t epoch, uint64_t generation, RuntimePersistenceResult result,
+                                   bool failQueued = false)
+  {
+    std::vector<MasterAuthorityCommitRequest> covers = std::move(masterAuthorityCommitCovers);
+    masterAuthorityCommitCovers.clear();
+    std::vector<MasterAuthorityCommitRequest> queued;
+    if (failQueued)
+    {
+      queued = std::move(masterAuthorityCommitQueue);
+      masterAuthorityCommitQueue.clear();
+    }
+    masterAuthorityCommitInFlight = false;
+    masterAuthorityCommitCapacityWait = 0;
+    // These requests are settled from here on, even while their receipts
+    // wait their turn: whatever the durable receipt releases below, and every
+    // completion that runs before theirs, must not count them as outstanding.
+    uncountMasterAuthorityCommitRequests(covers.size() + queued.size());
     const bool currentAuthority = masterAuthorityEpoch == epoch;
+    // The newest request decides, as it would have for its own write.
+    const bool replicate = !covers.empty() && covers.back().replicate;
+    bool promoted = false;
     if (result == RuntimePersistenceResult::durable && currentAuthority)
       noteMasterAuthorityGenerationWritten(epoch, generation);
     if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
@@ -11111,27 +11321,96 @@ public:
         // Peers must select this candidate before accepting its transition.
         publishLocalMasterIdentity();
         if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
-        if (completion) completion(result);
-        observeAuthorityCommits();
-        return;
+        promoted = true;
       }
-      captureDurableElasticAddressOperations();
-      finalizePendingMachineFragmentAssignmentPersistence();
-      flushDurableResizeGrants();
-      applyDeferredResizeObservations();
-      if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
-      // Registrations can complete while this authority revision is still
-      // in flight. Its durable receipt is the last proof needed to start
-      // the current-generation bootstrap release.
-      tryReleaseInitialControlPlaneBootstrap();
-      flushDeferredTlsResumptionPushes();
+      else
+      {
+        captureDurableElasticAddressOperations();
+        finalizePendingMachineFragmentAssignmentPersistence();
+        flushDurableResizeGrants();
+        applyDeferredResizeObservations();
+        if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
+        // Registrations can complete while this authority revision is still
+        // in flight. Its durable receipt is the last proof needed to start
+        // the current-generation bootstrap release.
+        tryReleaseInitialControlPlaneBootstrap();
+        flushDeferredTlsResumptionPushes();
+      }
     }
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    MasterAuthorityCommitSettlement settlement = {};
+    settlement.requests = std::move(covers);
     // A partial receipt forces an epoch change. It still cannot be reported
     // as a definite rejection to the caller that owns this write.
-    if (completion) completion(currentAuthority || result == RuntimePersistenceResult::indeterminate
-                                   ? result : RuntimePersistenceResult::failed);
+    settlement.result = currentAuthority || result == RuntimePersistenceResult::indeterminate
+        ? result : RuntimePersistenceResult::failed;
+    settlement.epoch = epoch;
+    settlement.generation = generation;
+    settlement.promoted = promoted;
+    masterAuthorityCommitSettlements.push_back(std::move(settlement));
+    if (!queued.empty()) masterAuthorityCommitSettlements.push_back(failedMasterAuthorityCommitSettlement(std::move(queued)));
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    drainMasterAuthorityCommitSettlements();
     if (lifetime.expired()) return;
+    if (!masterAuthorityCommitInFlight && !masterAuthorityCommitQueue.empty()) issueMasterAuthorityCommit();
+  }
+
+  static MasterAuthorityCommitSettlement failedMasterAuthorityCommitSettlement(std::vector<MasterAuthorityCommitRequest>&& requests)
+  {
+    MasterAuthorityCommitSettlement settlement = {};
+    if (!requests.empty())
+    {
+      settlement.epoch = requests.back().epoch;
+      settlement.generation = requests.back().generation;
+    }
+    settlement.requests = std::move(requests);
+    settlement.result = RuntimePersistenceResult::failed;
+    return settlement;
+  }
+
+  // Fails requests that no write will carry: they are uncounted now and
+  // complete after every earlier receipt.
+  void settleMasterAuthorityCommitRequests(std::vector<MasterAuthorityCommitRequest>&& requests, RuntimePersistenceResult result)
+  {
+    uncountMasterAuthorityCommitRequests(requests.size());
+    MasterAuthorityCommitSettlement settlement = failedMasterAuthorityCommitSettlement(std::move(requests));
+    settlement.result = result;
+    masterAuthorityCommitSettlements.push_back(std::move(settlement));
+    drainMasterAuthorityCommitSettlements();
+  }
+
+  // Completes settled receipts in request order. A settlement made while
+  // another drains (from inside a receipt) waits its turn here.
+  void drainMasterAuthorityCommitSettlements(void)
+  {
+    if (masterAuthorityCommitSettling) return;
+    masterAuthorityCommitSettling = true;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    for (size_t index = 0; index < masterAuthorityCommitSettlements.size(); ++index)
+    {
+      MasterAuthorityCommitSettlement settlement = std::move(masterAuthorityCommitSettlements[index]);
+      for (MasterAuthorityCommitRequest& request : settlement.requests)
+      {
+        if (request.completion) request.completion(settlement.result);
+        if (lifetime.expired()) return;
+      }
+      finishMasterAuthorityCommitSettlement(settlement);
+      if (lifetime.expired()) return;
+    }
+    masterAuthorityCommitSettlements.clear();
+    masterAuthorityCommitSettling = false;
+  }
+
+  // The work that follows one settlement's receipts.
+  void finishMasterAuthorityCommitSettlement(const MasterAuthorityCommitSettlement& settlement)
+  {
+    const uint64_t epoch = settlement.epoch;
+    const uint64_t generation = settlement.generation;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    if (settlement.promoted)
+    {
+      observeAuthorityCommits();
+      return;
+    }
     settleMasterAuthorityGenerationWaiters();
     if (lifetime.expired()) return;
     if (masterAuthorityEpoch != epoch)
@@ -11141,7 +11420,7 @@ public:
       return;
     }
     flushProvisioningAcknowledgements();
-    if (!lifetime.expired() && masterAuthorityEpoch == epoch && result == RuntimePersistenceResult::durable)
+    if (!lifetime.expired() && masterAuthorityEpoch == epoch && settlement.result == RuntimePersistenceResult::durable)
     {
       observeAuthorityCommits();
       if (!lifetime.expired() && masterAuthorityEpoch == epoch) wakeConfirmedConditionalHandoffs();
@@ -11156,6 +11435,30 @@ public:
     // ticket still counts as pending, so that pass stopped on durability.
     // No further receipt is owed; this drain is the last wake-up.
     if (!lifetime.expired()) resumeRecoveryHeldForRetirementReceipts();
+  }
+
+  // Heartbeat and fence owner of the authority commit queue.
+  void expireMasterAuthorityCommits(int64_t nowMs)
+  {
+    // A refused write of an earlier epoch can no longer commit: stop its
+    // capacity wait and fail it now rather than at its bound.
+    if (masterAuthorityCommitCapacityWait && masterAuthorityCommitInFlightEpoch != masterAuthorityEpoch)
+    {
+      persistenceCapacityWaits.erase(masterAuthorityCommitCapacityWait);
+      masterAuthorityCommitCapacityWait = 0;
+      settleMasterAuthorityCommit(masterAuthorityCommitInFlightEpoch, masterAuthorityCommitInFlightGeneration,
+                                  RuntimePersistenceResult::failed);
+      return;
+    }
+    // Requests queued behind an admitted write that does not complete would
+    // otherwise never settle.
+    if (!masterAuthorityCommitInFlight || masterAuthorityCommitQueue.empty() ||
+        nowMs - masterAuthorityCommitQueue.front().requestedMs < persistenceCapacityWaitLimitMs) return;
+    const int64_t waitedMs = nowMs - masterAuthorityCommitQueue.front().requestedMs;
+    reportStalledPersistence("authority commit queued behind an incomplete write", masterAuthorityRuntimeState.generation, waitedMs);
+    std::vector<MasterAuthorityCommitRequest> queued = std::move(masterAuthorityCommitQueue);
+    masterAuthorityCommitQueue.clear();
+    settleMasterAuthorityCommitRequests(std::move(queued), RuntimePersistenceResult::failed);
   }
 
   // A recovery pass held only for the retirement authority receipts resumes
@@ -11222,89 +11525,6 @@ public:
       masterAuthorityGenerationWaiters.erase(masterAuthorityGenerationWaiters.begin() + index);
       if (completion) completion(outcome == 1);
       index = 0;
-    }
-  }
-
-  bool deferBackpressuredMasterAuthorityCommit(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
-                                               uint64_t generation, int64_t nowMs,
-                                               RuntimePersistenceCompletion& completion)
-  {
-    if (nowMs - firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
-    {
-      reportStalledMasterAuthorityCommit(generation, nowMs - firstRefusalMs);
-      return false;
-    }
-    const uint64_t ticket = ++nextBackpressuredMasterAuthorityCommitTicket;
-    backpressuredMasterAuthorityCommits.insert_or_assign(ticket,
-        BackpressuredMasterAuthorityCommit{epoch, replicate, firstRefusalMs, generation, std::move(completion)});
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    auto resume = [this, lifetime, ticket] {
-      if (!lifetime.expired()) resumeBackpressuredMasterAuthorityCommit(ticket);
-    };
-    if (deferUpdateSelfPersistenceBackpressureContinuation([resume](bool) { resume(); }) ||
-        deferPersistenceBackpressureContinuation(resume))
-    {
-      return true;
-    }
-    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
-    completion = std::move(entry->second.completion);
-    backpressuredMasterAuthorityCommits.erase(entry);
-    return false;
-  }
-
-  void resumeBackpressuredMasterAuthorityCommit(uint64_t ticket)
-  {
-    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
-    if (entry == backpressuredMasterAuthorityCommits.end()) return;
-    BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
-    backpressuredMasterAuthorityCommits.erase(entry);
-    if (masterAuthorityEpoch != waiting.authorityEpoch)
-    {
-      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
-                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
-      return;
-    }
-    // A newer revision of this authority already reached storage, and it
-    // contains this one.
-    if (masterAuthorityRuntimeStateDurable &&
-        durableMasterAuthorityRuntimeStateGeneration >= waiting.generation)
-    {
-      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
-                                  RuntimePersistenceResult::durable, std::move(waiting.completion));
-      return;
-    }
-    persistMasterAuthorityRevisionAsync(waiting.authorityEpoch, waiting.replicate, waiting.firstRefusalMs,
-                                        std::move(waiting.completion));
-  }
-
-  void reportStalledMasterAuthorityCommit(uint64_t generation, int64_t waitedMs)
-  {
-    std::fprintf(stderr, "ProdigyBrain authority commit stalled: generation=%llu waited %lld ms for snapshot writer capacity; reporting it not durable\n",
-                 static_cast<unsigned long long>(generation), static_cast<long long>(waitedMs));
-    std::fflush(stderr);
-  }
-
-  // Heartbeat owner: a writer whose admitted writes never complete reports no
-  // capacity edge, so a waiting commit would otherwise never settle.
-  void expireBackpressuredMasterAuthorityCommits(int64_t nowMs)
-  {
-    Vector<uint64_t> expired = {};
-    for (const auto& [ticket, waiting] : backpressuredMasterAuthorityCommits)
-    {
-      if (waiting.authorityEpoch != masterAuthorityEpoch ||
-          nowMs - waiting.firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
-        expired.push_back(ticket);
-    }
-    for (uint64_t ticket : expired)
-    {
-      auto entry = backpressuredMasterAuthorityCommits.find(ticket);
-      if (entry == backpressuredMasterAuthorityCommits.end()) continue;
-      BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
-      backpressuredMasterAuthorityCommits.erase(entry);
-      if (waiting.authorityEpoch == masterAuthorityEpoch)
-        reportStalledMasterAuthorityCommit(waiting.generation, nowMs - waiting.firstRefusalMs);
-      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
-                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
     }
   }
 
@@ -25697,7 +25917,8 @@ public:
     pruneOrphanLateLaunchHealthGraces();
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
-    expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+    expirePersistenceCapacityWaits(Time::msSinceBoot());
+    expireMasterAuthorityCommits(Time::msSinceBoot());
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
@@ -25766,7 +25987,8 @@ public:
     if (promotionPending)
     {
       // During promotion only replication and peer liveness may progress.
-      expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+      expirePersistenceCapacityWaits(Time::msSinceBoot());
+      expireMasterAuthorityCommits(Time::msSinceBoot());
       observeAuthorityCommits();
       if (!promotionPending) return;
       if (!masterAuthorityPersistencePending && !masterAuthorityRuntimeStateDurable)
@@ -42163,7 +42385,6 @@ public:
     }
   }
 
-  static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
   bool updateSelfPersistenceBackpressureWakeQueued = false;
   uint64_t updateSelfPersistenceBackpressureWakeTicket = 0;
   size_t updateSelfPersistencePending = 0;
