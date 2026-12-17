@@ -563,10 +563,24 @@ void testOSUpdateClusterRecordVersions(TestSuite& suite, const std::string& root
   osUpdate.osVersionID.assign("26.04"_ctv);
   osUpdate.cadenceMs = 2'000;
   osUpdate.commandRebootDeadlineMs = 90'000;
-  MothershipProdigyCluster testCluster = largeCluster(15);
+  MothershipProdigyCluster testCluster = {};
+  testCluster.name = "os-update-test"_ctv;
+  testCluster.architecture = prodigyCurrentBuildMachineArchitecture();
   testCluster.deploymentMode = MothershipClusterDeploymentMode::test;
   testCluster.test.specified = true;
   testCluster.test.machineCount = 3;
+  {
+    // Exercise the production encoder separately from the handwritten wire fixtures below.
+    String dbPath; dbPath.assign((root + "/os-update-writer").c_str());
+    String failure = {};
+    MothershipProdigyCluster configured = testCluster;
+    configured.test.osUpdate = osUpdate;
+    const bool written = MothershipClusterRegistry(dbPath).upsertCluster(configured, nullptr, &failure);
+    MothershipProdigyCluster loaded = {};
+    const bool reopened = written && MothershipClusterRegistry(dbPath).getCluster(configured.name, loaded, &failure);
+    if (!reopened) std::fprintf(stderr, "os-update writer reopen: %s\n", failure.c_str());
+    suite.expect(reopened && loaded.test.osUpdate == osUpdate, "production V15 writer preserves osUpdate after reopen");
+  }
   auto v15 = [&](const MothershipProdigyCluster& cluster, const MothershipTestOSUpdateConfig& config) {
     MothershipProdigyClusterRecordV15 record = {};
     record.cluster = cluster;
@@ -781,6 +795,8 @@ void testSecondOpenerFailsClosed(TestSuite& suite, const std::string& root)
 int main(int argc, char **argv)
 {
   if (argc == 4 && std::strcmp(argv[1], "hold-registry") == 0) return runHoldCommand(argv[2], argv[3]);
+  const bool recordsOnly = argc == 2 && std::strcmp(argv[1], "--cluster-records-only") == 0;
+  if (argc != 1 && !recordsOnly) return EXIT_FAILURE;
   TestSuite suite;
   (void)tidesdb_raise_open_file_limit(16'384);
   std::string scratchPath = prodigyTestScratchTemplate("prodigy-registry-store-format-XXXXXX"); char *scratch = scratchPath.data();
@@ -789,18 +805,21 @@ int main(int argc, char **argv)
   uint32_t cycles = 400;
   if (const char *override = std::getenv("PRODIGY_REGISTRY_STORE_FORMAT_CYCLES")) cycles = uint32_t(std::strtoul(override, nullptr, 10));
 
-  testRegistryManyOpensStayBounded(suite, root, cycles);
-  testProviderCredentialsStayBounded(suite, root);
-  testACMEAccountStoreInline(suite, root);
-  testUndeclaredFamilyRefused(suite, root);
-  testRetiredFamilyStoreOpens(suite, root);
   testClusterRecordDigests(suite);
   testRetiredClusterRecordVersionsRefused(suite, root);
   testOSUpdateClusterRecordVersions(suite, root);
-  testSmallLegacyStoreConvertedInPlace(suite, root);
-  testLegacyStoreRewrite(suite, root);
-  testStoreAtSegmentCapRepaired(suite, root);
-  testSecondOpenerFailsClosed(suite, root);
+  if (!recordsOnly)
+  {
+    testRegistryManyOpensStayBounded(suite, root, cycles);
+    testProviderCredentialsStayBounded(suite, root);
+    testACMEAccountStoreInline(suite, root);
+    testUndeclaredFamilyRefused(suite, root);
+    testRetiredFamilyStoreOpens(suite, root);
+    testSmallLegacyStoreConvertedInPlace(suite, root);
+    testLegacyStoreRewrite(suite, root);
+    testStoreAtSegmentCapRepaired(suite, root);
+    testSecondOpenerFailsClosed(suite, root);
+  }
 
   std::error_code ignored;
   std::filesystem::remove_all(root, ignored);
