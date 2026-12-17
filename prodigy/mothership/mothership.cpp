@@ -33001,6 +33001,12 @@ public:
   std::function<bool(DeploymentVersionReserveRequest&, DeploymentVersionReserveResponse&)> unitTestReserveDeploymentVersionID;
   std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
 
+  bool unitTestReserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath, bool& createdVersion,
+                                              String& failure)
+  {
+    return reserveDeploymentPlanVersionID(plan, artifactPath, createdVersion, failure);
+  }
+
   bool unitTestResolveNamedDeployment(std::string_view text, uint64_t& deploymentID, String& failure)
   {
     MothershipDeploymentSelector selector = {};

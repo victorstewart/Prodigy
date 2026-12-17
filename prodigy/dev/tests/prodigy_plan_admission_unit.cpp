@@ -507,6 +507,76 @@ static void testDeploymentSelector(TestSuite& suite, Mothership& mothership, Fak
 
 // The named-service reservation topic is retired: its slot stays reserved and
 // Brain ingress refuses every payload on it.
+// A release is its artifact plus its plan. Mothership names it by two
+// digests, and the Brain decides from them: an exact resubmission of the
+// latest release keeps its version, any other release (a rollback included)
+// takes the next one (prodigy_brain_deployment_version_tests.h). This checks
+// Mothership's half: the same release always yields the same digests, and
+// the version and artifact identity the plan carries never change them.
+static void testDeploymentReleaseDigests(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity,
+                                         const std::string& directory)
+{
+  auto writeArtifact = [&](const char *name, const char *bytes) -> String {
+    String path = {};
+    path.assign((directory + "/" + name).c_str());
+    FILE *file = std::fopen(path.c_str(), "wb");
+    if (file != nullptr)
+    {
+      std::fputs(bytes, file);
+      std::fclose(file);
+    }
+    return path;
+  };
+  String artifactA = writeArtifact("release-a.blob", "artifact a");
+  String artifactB = writeArtifact("release-b.blob", "artifact b");
+
+  DeploymentPlan plan = {};
+  plan.config.applicationID = 40'101;
+  plan.config.memoryMB = 512;
+  plan.config.nLogicalCores = 1;
+  brainIdentity.versionFailure.clear();
+  brainIdentity.nextVersionID = 3;
+  brainIdentity.versionCreated = true;
+
+  auto reserve = [&](DeploymentPlan candidate, const String& artifact, DeploymentVersionReserveRequest& sent) -> bool {
+    bool created = false;
+    String failure = {};
+    const uint32_t before = brainIdentity.versionRequests;
+    const bool reserved = mothership.unitTestReserveDeploymentPlanVersionID(candidate, artifact, created, failure);
+    sent = brainIdentity.lastVersionRequest;
+    return reserved && brainIdentity.versionRequests == before + 1 && candidate.config.versionID == 3 &&
+        sent.applicationID == 40'101 && prodigyIsSHA256HexDigest(sent.artifactSHA256) &&
+        prodigyIsSHA256HexDigest(sent.planSHA256);
+  };
+
+  DeploymentVersionReserveRequest first = {}, again = {}, carriedIdentity = {}, changedPlan = {}, changedArtifact = {};
+  const bool firstSent = reserve(plan, artifactA, first);
+  const bool againSent = reserve(plan, artifactA, again);
+  suite.expect(firstSent && againSent && first.artifactSHA256.equals(again.artifactSHA256) &&
+                   first.planSHA256.equals(again.planSHA256),
+               "release_digests_are_stable_for_an_exact_resubmission");
+
+  DeploymentPlan carried = plan;
+  carried.config.versionID = 9;
+  carried.config.containerBlobSHA256.assign("ffff"_ctv);
+  carried.config.containerBlobBytes = 77;
+  suite.expect(reserve(carried, artifactA, carriedIdentity) && carriedIdentity.planSHA256.equals(first.planSHA256) &&
+                   carriedIdentity.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_ignores_the_version_and_artifact_identity_a_plan_carries");
+
+  DeploymentPlan edited = plan;
+  edited.config.memoryMB = 1024;
+  suite.expect(reserve(edited, artifactA, changedPlan) && !changedPlan.planSHA256.equals(first.planSHA256) &&
+                   changedPlan.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_changes_with_a_plan_only_change");
+  suite.expect(reserve(plan, artifactB, changedArtifact) && changedArtifact.planSHA256.equals(first.planSHA256) &&
+                   !changedArtifact.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_changes_with_the_artifact");
+
+  ::unlink(artifactA.c_str());
+  ::unlink(artifactB.c_str());
+}
+
 static void testRetiredServiceReservationTopic(TestSuite& suite)
 {
   static_assert(uint16_t(MothershipTopic::reserved12) == 12);
@@ -568,6 +638,7 @@ int main(void)
 
   testServiceReferenceRoles(suite, mothership, brainIdentity);
   testDeploymentSelector(suite, mothership, brainIdentity);
+  testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
   testRetiredServiceReservationTopic(suite);
 
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
