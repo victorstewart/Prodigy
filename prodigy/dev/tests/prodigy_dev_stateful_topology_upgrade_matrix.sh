@@ -79,24 +79,11 @@ cleanup()
 }
 trap cleanup EXIT
 
-# The default payload qualifies controller scheduling. Supplying the native
-# Cold binary runs the same load/hold/fault assertions through the HSE path.
-# The default payload is a harness-only application, so it never takes an ID
-# another application already reserved.
+# The payload qualifies controller scheduling. It is a harness-only
+# application, so it never takes an ID another application already reserved.
 topology_application_id="$(prodigy_dev_harness_application_id)"
 topology_application="$(prodigy_dev_harness_application_name "${topology_application_id}")"
 topology_metric=pingpong.requests
-native_cold=${PRODIGY_DEV_TOPOLOGY_COLD_BIN:-}
-native_harness_options=()
-if [[ -n "$native_cold" ]]; then
-   [[ -x "$native_cold" && -r "${NAMETAG_ROOT:?}/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh" ]]
-   source "$NAMETAG_ROOT/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh"
-   discombobulator_prepare "$tmpdir"
-   topology_application=Cold
-   topology_application_id=4 # production Cold: the native binary carries its admission contract
-   topology_metric=kv.battery.shardPressure
-   native_harness_options+=(--internal-transport-profile=aegis-x25519-v1)
-fi
 
 build_blob_with_binary()
 {
@@ -105,17 +92,6 @@ build_blob_with_binary()
    local version_id="$3"
    local project_dir="${tmpdir}/artifact-${app_id}-${version_id}"
    local discombobulator_file="${project_dir}/PingPong.DiscombobuFile"
-
-   if [[ -n "$native_cold" ]]; then
-      local soname arrow path rest
-      local -a libraries=()
-      while read -r soname arrow path rest; do
-         [[ "$arrow" == '=>' && "$path" == /* && "$soname" != */* ]] || continue
-         libraries+=("$(readlink -e "$path")" "/usr/lib/$soname")
-      done < <(ldd "$native_cold")
-      discombobulator_package_binary "$native_cold" /root/cold "$app_id" "$version_id" "$out_blob" "${libraries[@]}"
-      return
-   fi
 
    rm -rf "${project_dir}" >/dev/null 2>&1 || true
    mkdir -p "${project_dir}"
@@ -146,11 +122,6 @@ write_stateful_topology_upgrade_plan()
    local memory_mb="${4:-256}"
    local storage_mb="${5:-64}"
    local filesystem_mb=64
-   if [[ -n "$native_cold" ]]; then
-      filesystem_mb=256
-      storage_mb=1024
-      memory_mb=1024
-   fi
 
    cat > "${out_json}" <<EOF
 {
@@ -223,16 +194,12 @@ run_case()
    echo "=== STATEFUL_TOPOLOGY_CASE ${case_name} ==="
 
    local case_timeout=420
-   if [[ -n "$native_cold" && "$case_name" == stateful_repeated_topology_raise_soak ]]; then
-      # The native store must complete both cutovers before the five-minute hold.
-      case_timeout=900
-   fi
    # TERM only: the harness traps must finish removeCluster (no kill-after).
    if PRODIGY_AUTOSCALE_TRACE=1 \
       PRODIGY_STATEFUL_TOPOLOGY_ROLLBACK_WINDOW_SECONDS=0 \
       PRODIGY_DEV_REQUIRE_BRAIN_LOG_ATTEMPTS=240 \
       timeout --preserve-status "${PRODIGY_DEV_STATEFUL_TOPOLOGY_CASE_TIMEOUT_SECONDS:-${case_timeout}}s" \
-      "${HARNESS}" "${PRODIGY_BIN}" "$@" "${native_harness_options[@]}"
+      "${HARNESS}" "${PRODIGY_BIN}" "$@"
    then
       echo "STATEFUL_TOPOLOGY_CASE_PASS ${case_name}"
       return

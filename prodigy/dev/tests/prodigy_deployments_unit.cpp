@@ -12,6 +12,7 @@
 #include <prodigy/neuron/containers.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_mesh_applications.h>
 
 #include <chrono>
 #include <fstream>
@@ -3159,13 +3160,13 @@ static void testFreshStatefulFloor(TestSuite& suite)
     suite.expect(generated.nShardGroups == 1 && generated.shardGroup == 0,
                  "fresh_generic_stateful_generated_plan_has_one_group");
   }
-  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID})
+  for (uint16_t app : {TestMesh::ShardedA::applicationID, TestMesh::ShardedB::applicationID})
   {
     ApplicationDeployment fresh = {};
     prepare(fresh, app);
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
     suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
-                 "nametag_hot_and_cold_start_at_one_group");
+                 "sharded_stores_start_at_one_group");
   }
   ApplicationDeployment unsharded = {};
   prepare(unsharded, genericApp);
@@ -3289,13 +3290,13 @@ static void testRecoveredStatefulHeadShardTarget(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-// A Nametag store's plan alone decides its shape: neverShard is the only
+// A store's plan alone decides its shape: neverShard is the only
 // input, whatever the application ID.
-static DeploymentPlan nametagDatabaseRecoveryPlan(uint64_t prefix, bool neverShard)
+static DeploymentPlan storeRecoveryPlan(uint64_t prefix, bool neverShard)
 {
   DeploymentPlan plan = {};
   const uint16_t app = ApplicationConfig::extractApplicationID(prefix);
-  const bool truth = app == MeshRegistry::Truth::applicationID;
+  const bool truth = app == TestMesh::SingleWriter::applicationID;
   plan.config.applicationID = app;
   plan.config.type = ApplicationType::stateful; plan.config.versionID = 1;
   plan.config.nLogicalCores = 2; plan.config.memoryMB = 512; plan.config.storageMB = 64;
@@ -3306,8 +3307,8 @@ static DeploymentPlan nametagDatabaseRecoveryPlan(uint64_t prefix, bool neverSha
   return plan;
 }
 
-constexpr static uint64_t nametagDatabaseClientPrefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
-    MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
+constexpr static uint64_t storeClientPrefixes[] = {TestMesh::ShardedA::clients, TestMesh::ShardedB::clients,
+    TestMesh::ReplicatedA::clients, TestMesh::ReplicatedB::clients, TestMesh::SingleWriter::clients};
 
 // A horizontal scaler names no floor: every store, sharded or not, starts at
 // one shard group whatever its scaler says.
@@ -3316,9 +3317,9 @@ static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
-  for (const uint64_t prefix : nametagDatabaseClientPrefixes)
+  for (const uint64_t prefix : storeClientPrefixes)
     for (const bool neverShard : {false, true}) {
-      DeploymentPlan plan = nametagDatabaseRecoveryPlan(prefix, neverShard);
+      DeploymentPlan plan = storeRecoveryPlan(prefix, neverShard);
       HorizontalScaler& scaler = plan.horizontalScalers.emplace_back();
       scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
       scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
@@ -3343,7 +3344,7 @@ static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suit
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
-  const DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
+  const DeploymentPlan plan = storeRecoveryPlan(TestMesh::ShardedA::clients, false);
 
   // A shard group count persisted past the ceiling is never applied.
   ProdigyDeferredStatefulScaleIntent intent = {};
@@ -3386,9 +3387,9 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   brain.retirementActivation = true;
-  for (const uint64_t prefix : nametagDatabaseClientPrefixes)
+  for (const uint64_t prefix : storeClientPrefixes)
     for (const bool neverShard : {false, true}) {
-    const DeploymentPlan plan = nametagDatabaseRecoveryPlan(prefix, neverShard);
+    const DeploymentPlan plan = storeRecoveryPlan(prefix, neverShard);
     const uint16_t app = plan.config.applicationID;
     const bool sharded = !neverShard;
 
@@ -6759,7 +6760,7 @@ static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
   }
   for (const bool stillAbove : {false, true})
   {
-    DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
+    DeploymentPlan plan = storeRecoveryPlan(TestMesh::ShardedA::clients, false);
     plan.config.filesystemMB = 64;
     plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
     plan.config.versionID = stillAbove ? 72 : 71;
@@ -7966,7 +7967,7 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
   suite.expect(!deployment.deployingNewShardGroup, "stateful_shard_handoff_completes_after_healthy_grace");
   // Hot and Cold take the same health-and-grace path as any sharded store;
   // Prodigy keeps no database-specific handoff.
-  deployment.plan.config.applicationID = MeshRegistry::Hot::applicationID;
+  deployment.plan.config.applicationID = TestMesh::ShardedA::applicationID;
   deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   deployment.plan.stateful.neverShard = false;
   deployment.deployingNewShardGroup = true;
@@ -9805,8 +9806,8 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
     };
     const uint32_t killsBefore = routineStatefulNeuronFrames(h.host, nullptr, 0).kills;
 
-    // Every member misses the deadline with its process running, as
-    // Truth's three did.
+    // Every member of a three-member store misses the deadline with its
+    // process running.
     for (uint32_t index = 0; index < 3; ++index)
       if (ContainerView *member = h.member(index))
         h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
@@ -12223,7 +12224,7 @@ static void testSingleHolderRandomizedEventsKeepOneHolder(TestSuite& suite)
   suite.expect(everHeld, "single_holder_property_settles_on_exactly_one_holder");
 }
 
-// Truth's two guarantees (its section 6) over the frames each machine's Neuron
+// The single-writer store's two guarantees over the frames each machine's Neuron
 // receives, in send order: a departed member's sibling pairings are revoked
 // on the new holder's machine (both halves) before that machine sees the new
 // generation, and every remaining member is told every generation, including
@@ -27823,7 +27824,7 @@ int main(void)
     // healthy containers. The canary scheduler must leave that live predecessor
     // alone until the successor's sole canary has actually become healthy.
     // Keep the three retained instances on the local Brain and two remote
-    // Neurons, matching the recovered public Timezone shape.
+    // Neurons, matching a recovered three-instance public service.
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;

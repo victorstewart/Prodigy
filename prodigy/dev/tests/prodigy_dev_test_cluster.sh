@@ -61,9 +61,11 @@ case "$(uname -s)" in
       container system status | grep -Eq '^status[[:space:]]+running$' || fail "Apple Containers is not running"
 
       launcher="${APPLE_LINUX_DEV_LAUNCHER:-${HOME}/apple-linux-dev/bin/dev-container}"
-      instance="${PRODIGY_APPLE_CONTAINER_INSTANCE:-${HOME}/Library/Application Support/apple-linux-dev/instances/nametag-prodigy.json}"
+      # The one default instance file; PRODIGY_APPLE_CONTAINER_INSTANCE selects another.
+      default_instance_file=prodigy.json
+      instance="${PRODIGY_APPLE_CONTAINER_INSTANCE:-${HOME}/Library/Application Support/apple-linux-dev/instances/${default_instance_file}}"
       [[ -x "${launcher}" ]] || fail "Apple Linux Dev launcher is unavailable: ${launcher}"
-      [[ -f "${instance}" ]] || fail "Apple Linux Dev instance is unavailable: ${instance}"
+      [[ -f "${instance}" ]] || fail "Apple Linux Dev instance is unavailable: ${instance} (create instances/${default_instance_file} or set PRODIGY_APPLE_CONTAINER_INSTANCE)"
       [[ "$(jq -er '.labels["dev.prodigy.bpf-authorized"]' "${instance}")" == guest-only &&
          "$(jq -er '.environment.PRODIGY_DEV_ALLOW_BPF_ATTACH' "${instance}")" == 1 &&
          "$(jq -er '.environment.PRODIGY_BPF_AUTHORIZATION' "${instance}")" == guest-only ]] ||

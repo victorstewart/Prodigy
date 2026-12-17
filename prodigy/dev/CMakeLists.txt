@@ -70,7 +70,7 @@ set(CMAKE_CXX_EXTENSIONS ON)
 
 option(PROJECT_ENABLE_TESTS "Build Prodigy dev tests" ON)
 set(PRODIGY_MESH_PRESET_MANIFEST "" CACHE FILEPATH
-    "Application mesh preset include. Empty uses the standalone compatibility export")
+    "Application mesh preset include. Empty names no application beyond DNS")
 if (NOT "${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
    get_filename_component(PRODIGY_MESH_PRESET_MANIFEST "${PRODIGY_MESH_PRESET_MANIFEST}" ABSOLUTE)
    if (NOT EXISTS "${PRODIGY_MESH_PRESET_MANIFEST}" OR IS_DIRECTORY "${PRODIGY_MESH_PRESET_MANIFEST}")
@@ -699,6 +699,7 @@ add_executable(prodigy_wire_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_wire_
 add_executable(prodigy_sdk_c_selftest ${PRODIGY_ROOT}/prodigy/sdk/c/prodigy_neuron_hub_selftest.c)
 add_executable(prodigy_sdk_cpp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_sdk_cpp_unit.cpp)
 add_executable(prodigy_mesh_presets_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_presets_unit.cpp)
+add_executable(prodigy_mesh_presets_empty_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_presets_unit.cpp)
 add_executable(prodigy_mesh_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_unit.cpp)
 add_executable(prodigy_deployments_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_deployments_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
 add_executable(prodigy_brain_config_ssh_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_config_ssh_replication_unit.cpp)
@@ -847,6 +848,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_sdk_cpp_unit
    prodigy_mesh_unit
    prodigy_mesh_presets_unit
+   prodigy_mesh_presets_empty_unit
    prodigy_deployments_unit
    prodigy_brain_config_ssh_replication_unit
    prodigy_brain_replication_credentials_unit
@@ -1038,6 +1040,13 @@ foreach(prodigy_target IN LISTS PRODIGY_ALL_BUILD_TARGETS)
       target_compile_definitions(${prodigy_target} PRIVATE PRODIGY_MESH_PRESET_MANIFEST="${PRODIGY_MESH_PRESET_MANIFEST}")
    endif()
 endforeach()
+# Prodigy names no application beyond DNS. Without an owner's manifest the
+# presets unit proves the manifest hook against a neutral fixture, and the
+# empty unit proves the default names nothing else.
+if ("${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
+   target_compile_definitions(prodigy_mesh_presets_unit PRIVATE
+      PRODIGY_MESH_PRESET_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mesh.presets.fixture.inc")
+endif()
 
 # The authenticated stream owns this pinned handshake implementation; Cargo
 # only builds the static backend, while the existing C++ owner runs all I/O.
@@ -2186,6 +2195,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(NAME prodigy_dev_mesh_presets_unit COMMAND prodigy_mesh_presets_unit)
+   if ("${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
+      add_test(NAME prodigy_dev_mesh_presets_empty_unit COMMAND prodigy_mesh_presets_empty_unit)
+   endif()
 
    add_test(
       NAME prodigy_dev_metrics_unit

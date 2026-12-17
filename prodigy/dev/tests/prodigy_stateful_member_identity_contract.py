@@ -100,7 +100,7 @@ class StatefulMemberIdentityContract(unittest.TestCase):
             "(value.applicationID == 3 || value.applicationID == 4)",
             "if (plan.config.applicationID != 5) return false;",
             "return 2 == v.applicationID;",
-            "id == MeshRegistry::Hot::applicationID",
+            "id == MeshRegistry::" + "Store::applicationID",
             "service == 7",
             "cut.applicationID < 2 || cut.applicationID > 5",
             "if (app != 2 && app != 5) continue;",

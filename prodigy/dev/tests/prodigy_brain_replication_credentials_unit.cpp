@@ -4098,7 +4098,7 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
 
   // This invalid policy makes the pre-fix path reject without artifact I/O.
   // Role prefixes are only ever the derivation from the application ID: an
-  // authored set (colliding raw values, or Truth's old seeding-3/cousins-4
+  // authored set (colliding raw values, or an old seeding-3/cousins-4
   // numbering) is rejected first, before any deployment is admitted.
   DeploymentPlan collidingRoles = {};
   seedStatefulDeployRequestPlan(collidingRoles, 62'020);
@@ -8413,7 +8413,7 @@ static void testCredentialBundleBuildAndApply(TestSuite& suite)
   suite.expect(noPolicyContainerPlan.hasCredentialBundle == false, "apply_credentials_clears_bundle_without_policy");
   suite.expect(noPolicyContainerPlan.credentialBundle.apiCredentials.size() == 0, "apply_credentials_empty_without_policy");
 
-  // Keep this credential-free application separate from app 6's API generation.
+  // Keep this credential-free application separate from the API application's generation.
   DeploymentPlan resumptionPlan = makeDeploymentPlan(16, 909);
   resumptionPlan.wormholes.push_back(makeTlsResumptionTestWormhole());
 
@@ -9412,7 +9412,7 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 
 // Topic values that carried the retired multi-cluster protocols (cluster
 // pairs, COUSIN sessions/routes/permissions, MASQUE gateways, private BGP
-// secrets, cross-cluster path faults, app6 Truth receipts and global
+// secrets, cross-cluster path faults, single-writer mesh receipts and global
 // single-writer control). Every ingress boundary must reject them, empty or
 // with a payload.
 static void testRetiredMultiClusterTopicsRejectedAtIngress(TestSuite& suite)
@@ -25460,21 +25460,21 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   sameApplicationSameID.config.applicationID = 51'000;
   identityFailure.clear();
   suite.expect(brain.validateDeploymentApplicationIdentity(sameApplicationSameID, identityFailure), "deploy_identity_accepts_same_application_id_without_binary_path");
-  // Nametag plans take the same generic admission as any other application:
-  // shapes the removed Nametag gates refused are admitted as declared.
+  // Every plan takes the same generic admission: a store client and stores
+  // with any declared shape are admitted as declared.
   DeploymentPlan databaseClient = {};
-  databaseClient.config.applicationID = MeshRegistry::Nametag::applicationID;
-  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
+  databaseClient.config.applicationID = TestMesh::Frontend::applicationID;
+  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(TestMesh::ShardedB::clients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
   identityFailure.assign("stale"_ctv);
   suite.expect(brain.validateDeploymentApplicationIdentity(databaseClient, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_a_nametag_client_plan_as_declared");
+      "deploy_identity_admits_a_store_client_plan_as_declared");
 
   DeploymentPlan hot = {};
-  const uint16_t hotID = MeshRegistry::Hot::applicationID;
+  const uint16_t hotID = TestMesh::ShardedA::applicationID;
   hot.config.applicationID = hotID; hot.config.versionID = 1001; hot.config.type = ApplicationType::stateful;
   hot.isStateful = true;
-  prodigyDeriveStatefulServicePrefixes(hot.stateful, MeshRegistry::Hot::applicationID);
+  prodigyDeriveStatefulServicePrefixes(hot.stateful, TestMesh::ShardedA::applicationID);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) && identityFailure.empty(),
       "deploy_identity_admits_a_local_single_writer_hot_plan_as_declared");
   ApplicationDeployment priorHot;
@@ -25482,7 +25482,7 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   priorHot.nShardGroups = 2;
   brain.deploymentsByApp.insert_or_assign(hotID, &priorHot);
   DeploymentPlan radar = hot;
-  radar.config.applicationID = MeshRegistry::Radar::applicationID;
+  radar.config.applicationID = TestMesh::ReplicatedA::applicationID;
   radar.stateful.neverShard = false;
   VerticalScaler grow = {};
   grow.name.assign("runtime.container.memory_util_pct"_ctv);
@@ -25490,14 +25490,14 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   radar.verticalScalers.push_back(grow);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) &&
       brain.validateDeploymentApplicationIdentity(radar, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_multi_group_and_vertically_scaled_nametag_plans");
+      "deploy_identity_admits_multi_group_and_vertically_scaled_store_plans");
   brain.deploymentsByApp.erase(hotID);
 }
 
-// Every Nametag store is admitted from its own plan, and App6's `any`
+// Every store is admitted from its own plan, and a client's `any`
 // subscription to each store's client prefix holds one pairing per shard
-// group, including a group added after App6 subscribed.
-static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
+// group, including a group added after the client subscribed.
+static void testStorePlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
   BrainBase *savedBrain = thisBrain; thisBrain = &brain;
@@ -25517,13 +25517,13 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     (void)prefix;
     return plan;
   };
-  constexpr uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
-      MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
-  auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 208);
-  app6.config.type = ApplicationType::stateless; app6.hasApiCredentialPolicy = false;
+  constexpr uint64_t prefixes[] = {TestMesh::ShardedA::clients, TestMesh::ShardedB::clients,
+      TestMesh::ReplicatedA::clients, TestMesh::ReplicatedB::clients, TestMesh::SingleWriter::clients};
+  auto client = makeDeploymentPlan(TestMesh::Frontend::applicationID, 208);
+  client.config.type = ApplicationType::stateless; client.hasApiCredentialPolicy = false;
   for (uint64_t prefix : prefixes)
-    app6.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
-  brain.deploymentPlans.insert_or_assign(app6.config.deploymentID(), app6);
+    client.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  brain.deploymentPlans.insert_or_assign(client.config.deploymentID(), client);
   String failure;
 
   for (const uint64_t prefix : prefixes) {
@@ -25537,12 +25537,12 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 
     failure.assign("stale"_ctv);
     DeploymentPlan successor = store.plan; ++successor.config.versionID;
-    suite.expect(brain.validateDeploymentApplicationIdentity(app6, failure) &&
+    suite.expect(brain.validateDeploymentApplicationIdentity(client, failure) &&
         brain.validateDeploymentApplicationIdentity(successor, failure) && failure.empty(),
-        "nametag_generic_admission_accepts_app6_and_a_two_group_store_successor");
+        "generic_admission_accepts_a_client_and_a_two_group_store_successor");
 
     ContainerView subscriber = {}, group0 = {}, group1 = {}, group2 = {};
-    subscriber.applicationID = app6.config.applicationID; subscriber.deploymentID = app6.config.deploymentID();
+    subscriber.applicationID = client.config.applicationID; subscriber.deploymentID = client.config.deploymentID();
     subscriber.uuid = 0x8601; subscriber.meshAddress = 0x8602; subscriber.suppressStartupPairingNotifications = true;
     subscriber.state = ContainerState::healthy; subscriber.runtimeReady = true;
     subscriber.subscriptions.insert_or_assign(prefix,
@@ -25563,9 +25563,9 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     for (uint32_t group = 0; group < 2; ++group)
       mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, uint16_t(group)), owners[group], uint16_t(300 + group), true);
     mesh.subscribe(prefix, &subscriber, SubscriptionNature::any, true);
-    // A whole group added after App6 subscribed gets its own pairing.
+    // A whole group added after the client subscribed gets its own pairing.
     mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, 2), owners[2], uint16_t(302), true);
-    ContainerPlan launched = subscriber.generatePlan(app6);
+    ContainerPlan launched = subscriber.generatePlan(client);
     bool everyGroupRouted = true;
     for (uint32_t group = 0; group < 3; ++group) {
       const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, uint16_t(group));
@@ -25579,7 +25579,7 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
           subscriber.subscribedTo.countEntriesFor(service) == 1;
     }
     suite.expect(everyGroupRouted && launched.subscriptionPairings.size() == 3,
-        "app6_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
+        "client_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
     mesh.stopSubscription(prefix, &subscriber, SubscriptionNature::any, false);
     for (uint32_t group = 0; group < 3; ++group) {
       mesh.stopAllAdvertisments(owners[group]);
@@ -25612,13 +25612,13 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   uint16_t reservedApplicationID = 0;
   suite.expect(brain.resolveReservedApplicationID("DNS"_ctv, reservedApplicationID), "reservation_initializer_restores_dns_application");
   suite.expect(reservedApplicationID == MeshRegistry::DNS::applicationID, "reservation_initializer_restores_dns_application_id");
-  suite.expect(brain.resolveReservedApplicationID("Hot"_ctv, reservedApplicationID), "reservation_initializer_restores_hot_application");
-  suite.expect(reservedApplicationID == MeshRegistry::Hot::applicationID, "reservation_initializer_restores_hot_application_id");
+  // Prodigy seeds no application name beyond DNS; every other name comes
+  // from an explicit reservation.
+  suite.expect(brain.resolveReservedApplicationID("ShardedA"_ctv, reservedApplicationID) == false &&
+      brain.reservedApplicationIDsByName.size() == 1, "reservation_initializer_seeds_only_dns");
   suite.expect(brain.resolveReservedApplicationID("EphemeralApp"_ctv, reservedApplicationID) == false, "reservation_initializer_clears_ephemeral_application");
-  // The optional source probe reserves an ID without publishing a mesh name.
-  constexpr uint16_t first = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == 11 ? 12 : 11;
-  constexpr uint16_t second = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == first + 1 ?
-      first + 2 : first + 1;
+  constexpr uint16_t first = MeshRegistry::DNS::applicationID + 1;
+  constexpr uint16_t second = first + 1;
   suite.expect(brain.takeNextReservableApplicationID() == first, "reservation_initializer_next_application_id_starts_after_builtin_max");
   suite.expect(brain.takeNextReservableApplicationID() == second, "reservation_initializer_next_application_id_advances");
 
@@ -25635,14 +25635,6 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   suite.expect(restoredDNSResolver.kind == ApplicationServiceIdentity::Kind::stateless, "reservation_initializer_restores_dns_resolver_kind");
   suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::DNS::applicationID) == 2, "reservation_initializer_next_dns_slot_starts_after_resolver");
 
-  ApplicationServiceIdentity restoredHotClients = {};
-  suite.expect(
-      brain.resolveReservedApplicationService(MeshRegistry::Hot::applicationID, "clients"_ctv, restoredHotClients),
-      "reservation_initializer_restores_hot_clients_service");
-  suite.expect(restoredHotClients.serviceSlot == 1, "reservation_initializer_restores_hot_clients_slot");
-  suite.expect(restoredHotClients.kind == ApplicationServiceIdentity::Kind::stateful, "reservation_initializer_restores_hot_clients_kind");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Hot::applicationID) == 6, "reservation_initializer_next_hot_slot_starts_after_builtin_range");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Telnyx::applicationID) == 2, "reservation_initializer_next_telnyx_slot_starts_after_builtin_client");
   suite.expect(brain.takeNextReservableServiceSlot(61'000) == 1, "reservation_initializer_fresh_application_service_slot_starts_at_one");
 }
 
@@ -38213,7 +38205,7 @@ static VerticalScaler statefulCpuGrowthScaler(void)
 
 static VerticalScaler statefulMemoryResizeScaler(void)
 {
-  // Radar's and Pulse's checked-in memory scaler.
+  // A fixed all-master store's memory scaler.
   VerticalScaler resize = {};
   resize.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
   resize.percentile = 90.0;
@@ -38225,7 +38217,7 @@ static VerticalScaler statefulMemoryResizeScaler(void)
   return resize;
 }
 
-// Radar's shape (a memory and a CPU vertical scaler) on a stateful member:
+// A store with a memory and a CPU vertical scaler on a stateful member:
 // the Neuron's memory and CPU samples must land in the series the autoscaler
 // reads, under the key it derives from each scaler's name.
 static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& suite)
@@ -38265,7 +38257,7 @@ static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& sui
                "stateful_metrics_reach_autoscaler_cpu_samples_land_under_the_scaler_key");
 }
 
-// Pulse's shape: a never-shard store with only a memory vertical scaler. Its
+// A never-shard store with only a memory vertical scaler. Its
 // sampled memory pressure must produce an in-place resize of every member.
 static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& suite)
 {
@@ -53826,7 +53818,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
     database.plan.config.containerBlobBytes = 101;
     database.plan.isStateful = true;
     database.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    database.plan.stateful.clientPrefix = app == 3 ? MeshRegistry::Hot::clients : MeshRegistry::Cold::clients;
+    database.plan.stateful.clientPrefix = app == 3 ? TestMesh::ShardedA::clients : TestMesh::ShardedB::clients;
     database.plan.stateful.neverShard = false;
     database.state = DeploymentState::running;
     database.nShardGroups = 1;
@@ -54632,7 +54624,7 @@ int main(void)
   {
     TestSuite suite;
     testAllMastersSeedBootstrapSchema(suite);
-    testNametagPlansTakeGenericAdmissionAndPairing(suite);
+    testStorePlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
@@ -54646,12 +54638,12 @@ int main(void)
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
     testStatefulServingResourceAdjustment(suite);
-    // Nametag's stores take the same generic vertical path as any other.
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Truth::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Cold::applicationID, false, true);
+    // Stores take the same generic vertical path as any other application.
+    testStatefulServingResourceAdjustment(suite, TestMesh::ReplicatedA::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::SingleWriter::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedB::applicationID, false, true);
     std::fprintf(stderr, "stateful_serving_authority passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -55833,7 +55825,7 @@ int main(void)
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
   testApplicationIdentityInvariants(suite);
-  testNametagPlansTakeGenericAdmissionAndPairing(suite);
+  testStorePlansTakeGenericAdmissionAndPairing(suite);
   testApplicationReservationInitializersAndAllocators(suite);
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);

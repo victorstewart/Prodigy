@@ -2649,7 +2649,7 @@ static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
                    std::strstr(brain.updateSelfWorkerFailure.c_str(), "category=authenticated-upload-set-mismatch") != nullptr,
                "runtime_stateupload_inventory_bundle_recovery_forwards_reason_without_checkpoint");
 
-  // Reproduce the EWR reservation: it has never acquired a runtime fragment.
+  // Reproduce a reservation that has never acquired a runtime fragment.
   // Diagnostics must explain the blocker without exempting it from admission.
   unmatched.state = ContainerState::planned;
   unmatched.fragment = 0;

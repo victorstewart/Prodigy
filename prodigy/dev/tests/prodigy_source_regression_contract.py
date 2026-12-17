@@ -347,14 +347,13 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
         rejected = re.findall(r'case ContainerTopic::statefulLocalTopologyHandoff:\s*return false;', validation)
         self.assertEqual(len(rejected), 2, "container topic 35 must be rejected by both container validators")
 
-    APP6_KEY = re.compile(r'applicationID(?:\(\))?\s*==\s*6\b')
-    NAMETAG_TOKENS = re.compile(r'PULSEPAQ|PULSE_BATTERY|pulseBatteryPassMetricKey|0x50554C5345504151|/root/nametag')
+    APPLICATION_SIX_KEY = re.compile(r'applicationID(?:\(\))?\s*==\s*6\b')
+    RETIRED_HOST_KEY_TOKENS = re.compile(r'PULSEPAQ|PULSE_BATTERY|pulseBatteryPassMetricKey|0x50554C5345504151|/root/nam[e]tag')
 
-    def test_no_application_six_or_nametag_host_keys(self):
-        self.assertFalse((ROOT / "prodigy/vault.test.cpp").exists(), "vault.test.cpp wrote into a Nametag checkout")
-        findings = self.retired_token_findings(self.NAMETAG_TOKENS)
-        # The stateless App6 graceful drain is the only remaining application-6
-        # key; the generic drain removes it. Nothing else may key on app 6.
+    def test_no_application_six_or_application_host_keys(self):
+        self.assertFalse((ROOT / "prodigy/vault.test.cpp").exists(), "vault.test.cpp wrote into an application checkout")
+        findings = self.retired_token_findings(self.RETIRED_HOST_KEY_TOKENS)
+        # Nothing may key on application 6 outside a stateless window.
         for directory in SCANNED_DIRECTORIES:
             for path in sorted((ROOT / directory).rglob("*")):
                 text_path = "/" + str(path.relative_to(ROOT))
@@ -362,7 +361,7 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
                     continue
                 lines = path.read_text(errors="replace").splitlines()
                 for index, line in enumerate(lines):
-                    if not self.APP6_KEY.search(line):
+                    if not self.APPLICATION_SIX_KEY.search(line):
                         continue
                     window = "\n".join(lines[max(0, index - 3):index + 4])
                     if "ApplicationType::stateless" not in window:

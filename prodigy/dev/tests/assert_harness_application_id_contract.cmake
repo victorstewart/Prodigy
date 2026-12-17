@@ -2,16 +2,16 @@ if(NOT DEFINED PRODIGY_ROOT)
    message(FATAL_ERROR "PRODIGY_ROOT is required")
 endif()
 
-# Dev harness fixtures deploy generic workloads. Application IDs 1-10 are
-# production MeshRegistry applications whose plans must pass production
-# admission contracts (Nametag, app 6, rejects generic test plans), so every
-# fixture takes its ID from the shared helper. A line that deliberately runs a
-# real production binary marks itself with "# production ".
+# Dev harness fixtures deploy generic workloads. A test cluster may also hold
+# an operator's own reservations in the low IDs, so every fixture takes its ID
+# and its name from the shared helper and never names an application
+# literally. A line that deliberately runs a real binary marks itself with
+# "# production ".
 set(_tests "${PRODIGY_ROOT}/prodigy/dev/tests")
 file(READ "${_tests}/prodigy_dev_discombobulator_artifact_helpers.sh" _helpers)
 string(REGEX MATCH "\nPRODIGY_DEV_HARNESS_APPLICATION_ID_BASE=([0-9]+)\n" _base_line "${_helpers}")
 if(NOT _base_line OR CMAKE_MATCH_1 LESS 11)
-   message(FATAL_ERROR "the harness application ID base must sit above the production MeshRegistry IDs 1-10")
+   message(FATAL_ERROR "the harness application ID base must sit above the low IDs 1-10 an operator may reserve")
 endif()
 
 file(GLOB _scripts "${_tests}/prodigy_dev_*.sh")
@@ -24,8 +24,8 @@ foreach(_script IN LISTS _scripts)
          continue()
       endif()
       if(_line MATCHES "^[ \t]*(local[ \t]+)?[A-Za-z_]*app(lication)?_id=[0-9]"
-         OR _line MATCHES "applicationReport [^ ]+ \"?(DNS|Pulse|Hot|Cold|Radar|Nametag|Telnyx|AppleNotifs|Truth)\"?( |$)"
-         OR _line MATCHES "--deploy-report-application=\"?(DNS|Pulse|Hot|Cold|Radar|Nametag|Telnyx|AppleNotifs|Truth)\"?( |$)"
+         OR _line MATCHES "applicationReport [^ ]+ \"?[A-Za-z]"
+         OR _line MATCHES "--deploy-report-application=\"?[A-Za-z]"
          OR _line MATCHES "appID=6 ")
          string(APPEND _violations "\n  ${_name}: ${_line}")
       endif()

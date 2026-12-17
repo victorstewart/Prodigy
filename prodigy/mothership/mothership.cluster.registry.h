@@ -966,29 +966,18 @@ private:
   // "cross_cluster_masque_gateways", "cross_cluster_path_fault_lifecycles",
   // "cross_cluster_path_fault_lifecycle_history" and "application_placements"
   // belonged to the retired cross-cluster COUSIN routes, cluster pairs (with
-  // their private BGP Vault references), MASQUE gateways, path faults, Truth /
+  // their private BGP Vault references), MASQUE gateways, path faults, single-writer /
   // graph-replica application placements and global single-writer groups.
   // They are no longer declared, read or written. An existing registry keeps
   // them as inert orphan families.
   constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
   constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
-  // "production_pairs", "nametag_stateful_preparations",
-  // "physical_transit_boundaries" and "physical_network_faults" belonged to the
-  // retired cross-cluster production pair, stateful pair and its
-  // cluster-to-cluster network fault, and "hot_retained_preparations" to the
-  // retired kv retained handoff. They are no longer declared, read or
-  // written. An existing registry keeps them as inert orphan families.
-  // Holds the same-cluster stateful reseed records. Retired remote reseed
-  // stage, initial-seed journal and all-masters keys inside it are inert.
-  constexpr static auto statefulReseedColumnFamily = "nametag_all_masters"_ctv;
+  // Holds the same-cluster stateful reseed records.
+  constexpr static auto statefulReseedColumnFamily = "stateful_reseed"_ctv;
   constexpr static auto localVMBoundariesColumnFamily = "local_vm_boundaries"_ctv;
   constexpr static auto localVMFaultsColumnFamily = "local_vm_faults"_ctv;
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
-  // "nametag_qualification_receipts", "nametag_qualification_intents" and
-  // "nametag_qualification_executions" belonged to the retired three-site
-  // qualification. They are no longer declared, read or written. An existing
-  // registry keeps them as inert orphan families.
   constexpr static auto clusterRecordV2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
   constexpr static auto clusterRecordV3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
   constexpr static auto clusterRecordV4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;

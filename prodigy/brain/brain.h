@@ -17832,7 +17832,7 @@ public:
            (!boundedAuthorityEffects() || !pendingReservedApplicationIDs.contains(applicationID));
   }
 
-  // Every application, Nametag's included, takes the same generic admission:
+  // Every application takes the same generic admission:
   // its deployment plan is the source of truth for its own shape, and it
   // advertises only its own application's roles.
   bool validateDeploymentApplicationIdentity(const DeploymentPlan& plan, String& failure) const

@@ -263,11 +263,11 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
     if (!suite.require(deployment.containers.size() == 7 && brain.containers.contains(replacement) &&
                        !frames(3, NeuronTopic::spinContainer) && charged(2 - step), "sequential_move_one_indexed_slot")) return;
     const auto app = deployment.plan.config.applicationID;
-    const bool cold = app == MeshRegistry::Cold::applicationID;
-    const auto client = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::clients : MeshRegistry::Hot::clients, step);
-    const auto seed = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::seeding : MeshRegistry::Hot::seeding, step);
+    const bool cold = app == TestMesh::ShardedB::applicationID;
+    const auto client = MeshServices::constrainPrefixToGroup(cold ? TestMesh::ShardedB::clients : TestMesh::ShardedA::clients, step);
+    const auto seed = MeshServices::constrainPrefixToGroup(cold ? TestMesh::ShardedB::seeding : TestMesh::ShardedA::seeding, step);
     auto *staged = brain.containers.at(replacement);
-    suite.expect((cold || app == MeshRegistry::Hot::applicationID) &&
+    suite.expect((cold || app == TestMesh::ShardedA::applicationID) &&
                      restored.runtimeState.statefulServingAuthorities.front().applicationID == app &&
                      staged->applicationID == app && staged->deploymentID == id && staged->shardGroup == step &&
                      staged->subscriptions.contains(seed) && brain.containers.contains(uuid) &&

@@ -308,7 +308,7 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
     case MothershipTopic::reserved61:
       return "reserved61";
     case MothershipTopic::applyStatefulStoreSeedAuthority:
-      return "applyNametagAllMastersSeedAuthority";
+      return "applyStatefulStoreSeedAuthority";
     case MothershipTopic::reserved63:
       return "reserved63";
     case MothershipTopic::reserved64:

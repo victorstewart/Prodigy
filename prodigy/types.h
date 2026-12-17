@@ -4913,7 +4913,7 @@ static inline bool prodigyStatefulServicePrefixesDerived(const StatefulDeploymen
 
 // A successor pairs with its live predecessor through these roles, so both
 // must name each role by the same service.  A predecessor admitted under an
-// older numbering (Truth once used slot 3 for seeding and 4 for cousins)
+// older numbering (one store once used slot 3 for seeding and 4 for cousins)
 // would pair the successor's seeding with its cousins.  Sharding is compared
 // only when both deployments have it: neverShard leaves it unset.
 static inline bool prodigyStatefulServicePrefixesCompatible(const StatefulDeploymentPlan& active,
@@ -6966,7 +6966,7 @@ class ProdigyStatefulStoreSeedAuthority {
 public:
   static constexpr uint32_t version = 3;
   static constexpr uint32_t sourceCutVersion = 4;
-  // 5 carried the retired three-site Nametag seed-fault qualification. It is
+  // 5 carried the retired three-site seed-fault qualification. It is
   // never reused: decoding it fails closed.
   static constexpr uint32_t retiredQualificationSeedFaultVersion = 5;
   static constexpr uint32_t localSourceCutVersion = 6;
@@ -6991,7 +6991,7 @@ public:
   uint64_t seedGeneration = 0;
   String fixtureSHA256;
   String expectedCatchupWatermarkSHA256;
-  // v3 appends the exact native EWR source boundary. These fields are not a
+  // v3 appends the exact native source boundary. These fields are not a
   // caller fixture and must be echoed by the target's native receipt.
   String sourceContentWatermarkSHA256;
   String sourceCatchupWatermarkSHA256;
@@ -7377,7 +7377,7 @@ public:
   bool statefulRuntimeCohortConverged = false;
 };
 
-// Version 8 is v7 without the retired cross-cluster app6 Truth mesh receipt
+// Version 8 is v7 without the retired cross-cluster single-writer mesh receipt
 // container. Versions 3-7 keep that container's position and must carry it
 // empty (one zero count byte); a report with receipts fails to decode.
 inline constexpr uint32_t ProdigyDeploymentIdentityReportCurrentVersion = 8;
@@ -7435,7 +7435,7 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
     serializer.value1b(report.statefulRuntimeCohortConverged);
     if (report.version < 8)
     {
-      // Retired app6 Truth mesh receipts: canonical empty container only.
+      // Retired single-writer mesh receipts: canonical empty container only.
       uint8_t retiredReceiptCount = 0;
       serializer.value1b(retiredReceiptCount);
       if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
