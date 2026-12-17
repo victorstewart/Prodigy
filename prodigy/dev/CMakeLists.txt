@@ -1312,6 +1312,24 @@ add_custom_command(OUTPUT "${TCX_HANDOFF_FIXTURE}"
 add_custom_target(tcx_handoff_fixture DEPENDS "${TCX_HANDOFF_FIXTURE}")
 add_dependencies(prodigy_switchboard_host_tcx_retention_unit tcx_handoff_fixture)
 
+set(RUNTIME_BPF_LAYOUT_FIXTURES)
+foreach(LAYOUT_VARIANT 0 1 2 3)
+   set(LAYOUT_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/runtime_bpf_layout_fixture.v${LAYOUT_VARIANT}.ebpf.o")
+   add_custom_command(OUTPUT "${LAYOUT_FIXTURE}"
+                      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                      COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DLAYOUT_VARIANT=${LAYOUT_VARIANT} -c
+                              ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_bpf_layout_fixture.ebpf.c -o "${LAYOUT_FIXTURE}"
+                      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_bpf_layout_fixture.ebpf.c)
+   list(APPEND RUNTIME_BPF_LAYOUT_FIXTURES "${LAYOUT_FIXTURE}")
+endforeach()
+add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
+add_executable(prodigy_runtime_bpf_map_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_bpf_map_layout_unit.cpp)
+target_link_libraries(prodigy_runtime_bpf_map_layout_unit PRIVATE libbpf::libbpf)
+add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
+if(PROJECT_ENABLE_TESTS)
+   add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
+endif()
+
 
 # Build the switchboard balancer object used by the neuron-owned switchboard runtime.
 add_custom_command(OUTPUT balancer.ebpf.o
