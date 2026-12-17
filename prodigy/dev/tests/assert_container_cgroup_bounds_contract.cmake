@@ -15,6 +15,20 @@ foreach(REQUIRED IN ITEMS
    endif()
 endforeach()
 
+# A container with a background or isolated child delegates cpu, memory and
+# pids to them, so each child has its own memory.peak and limits; launch
+# fails if the slice refuses the controllers. Adoption after a Neuron
+# restart reopens the same children, whose controllers the kernel keeps.
+foreach(REQUIRED IN ITEMS
+   "if (isolatedChildren > 0 || backgroundChild)"
+   "const String controllers = \"+cpu +memory +pids\"_ctv;"
+   "middirfd, \"cgroup.subtree_control\"_ctv, controllers) != int(controllers.size()))")
+   string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "container child cgroups must get the memory controller: missing ${REQUIRED}")
+   endif()
+endforeach()
+
 foreach(REQUIRED IN ITEMS
    "const char *overcommit = getenv(\"PRODIGY_DEV_TEST_OVERCOMMIT_CPUS\")")
    string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
