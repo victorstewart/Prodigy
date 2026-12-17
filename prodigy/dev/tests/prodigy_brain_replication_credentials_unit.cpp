@@ -55313,7 +55313,7 @@ static void testRemoteRouterBoundsRollout(TestSuite& suite)
     if (NeuronTopic(message->topic) == NeuronTopic::killContainer) killed = true;
   });
   suite.expect(f.deployment.state == DeploymentState::failed && failed != f.brain.failedDeployments.end() &&
-                   stringContains(failed->second.reason, "machine fragments 1810"_ctv) && !killed &&
+                   stringContainsText(failed->second.reason, "machine fragments 1810"_ctv) && !killed &&
                    f.replica.state == ContainerState::healthy &&
                    f.replica.wormholeRuntimeFailedMachines.contains(f.router.fragment),
                "wormhole_routes_remote_router_timeout_fails_rollout_without_killing_member");
