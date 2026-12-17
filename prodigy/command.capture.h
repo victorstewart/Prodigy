@@ -89,8 +89,8 @@ private:
          terminating = true;
          output.clear();
          diagnostic.clear();
-         (void)prodigySignalProcessGroup(pid, SIGKILL);
-         (void)prodigySignalProcess(pid, SIGKILL);
+         (void)::kill(-pid, SIGKILL);
+         (void)::kill(pid, SIGKILL);
       }
 
       void fail(StringType auto&& reason)
@@ -422,7 +422,7 @@ private:
             return;
          }
          waitPending = false;
-         (void)prodigySignalProcessGroup(pid, SIGKILL);
+         (void)::kill(-pid, SIGKILL);
          pid = -1;
          finishIfReady();
       }

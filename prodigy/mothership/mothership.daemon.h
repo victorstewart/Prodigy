@@ -45,7 +45,6 @@
 //     releases the lock, then closes the stores.  A client that connects during
 //     shutdown is refused and starts the next daemon.
 
-#include <prodigy/child.process.signal.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -1241,7 +1240,7 @@ private:
     terminateDeadlineMs = nowMs() + terminateGraceMs;
     for (auto& connection : connections)
       if (!connection->finished.load() && connection->session && connection->pid > 1 && connection->pid != ::getpid())
-        (void)prodigySignalProcess(connection->pid, SIGINT);
+        (void)::kill(connection->pid, SIGINT);
   }
 
   // Runs hooks.ownsLiveResources on its own thread and never waits for it.

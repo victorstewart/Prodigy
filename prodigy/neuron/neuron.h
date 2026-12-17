@@ -1,6 +1,5 @@
 #pragma once
 
-#include <prodigy/child.process.signal.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -12281,7 +12280,7 @@ public:
 
       bool processAlive = false;
 
-      if (container->pid > 0 && prodigySignalProcess(container->pid, 0) == 0)
+      if (container->pid > 0 && kill(container->pid, 0) == 0)
       {
         processAlive = true;
       }
