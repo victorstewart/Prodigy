@@ -35519,11 +35519,21 @@ public:
     Ring::queueTimeout(&deploymentRecoveryRecheck);
   }
 
+  bool terminalMachineRetirementPending(void) const
+  {
+    if (isActiveMaster() == false) return false;
+    for (Machine *machine : machines)
+      if (machine != nullptr &&
+          (machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning) &&
+          machineIdentityIsRetiring(*machine) == false) return true;
+    return false;
+  }
+
   void armMachineRetirementRecheck(void)
   {
     if (machineRetirementRecheckArmed ||
         (retiringMachinesByNeuron.empty() && retiringMachineSSHs.empty() &&
-         retiredMachineIdentities.empty() &&
+         retiredMachineIdentities.empty() && terminalMachineRetirementPending() == false &&
          std::none_of(sshs.begin(), sshs.end(), [](const MachineSSH *ssh) {
            return ssh != nullptr && ssh->remediationCanceled;
          })))
@@ -35806,6 +35816,25 @@ public:
       armMachineRetirementRecheck();
       return;
     }
+    // A second terminal failure can arrive while the first retirement owns
+    // the journal write. The rejected machine remains terminal; admit it once
+    // that write releases the slot, before progressing the earlier journal.
+    if (terminalMachineRetirementPending())
+    {
+      for (Machine *machine : machines)
+      {
+        if (machine == nullptr ||
+            (machine->state != MachineState::hardwareFailure && machine->state != MachineState::decommissioning) ||
+            machineIdentityIsRetiring(*machine)) continue;
+        decommissionMachine(machine);
+        if (machineRetirementPersistencePending) break;
+      }
+      if (machineRetirementPersistencePending)
+      {
+        armMachineRetirementRecheck();
+        return;
+      }
+    }
     reconcileRetiredMachineAuthoritativeTopology();
     if (machineRetirementPersistencePending)
     {
@@ -35924,7 +35953,7 @@ public:
       }
     }
     if (retiringMachinesByNeuron.empty() == false || retiringMachineSSHs.empty() == false ||
-        retiredMachineIdentities.empty() == false ||
+        retiredMachineIdentities.empty() == false || terminalMachineRetirementPending() ||
         std::any_of(sshs.begin(), sshs.end(), [](const MachineSSH *ssh) {
           return ssh != nullptr && ssh->remediationCanceled;
         }))
@@ -36231,6 +36260,7 @@ public:
       basics_log("decommissionMachine rejected uuid=%llu cloudID=%s reason=retirement-journal\n",
                  (unsigned long long)machine->uuid,
                  machine->cloudID.c_str());
+      armMachineRetirementRecheck();
       return;
     }
     PRODIGY_DEBUG_LOG(
@@ -38079,8 +38109,8 @@ public:
             if (machine->state != MachineState::hardwareFailure && machine->state != MachineState::decommissioning)
             {
               handleMachineStateChange(machine, MachineState::hardwareFailure);
-              decommissionMachine(machine);
             }
+            decommissionMachine(machine);
           }
 
           RingDispatcher::eraseMultiplexee(packet);

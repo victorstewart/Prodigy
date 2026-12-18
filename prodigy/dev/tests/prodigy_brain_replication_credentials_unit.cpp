@@ -45543,6 +45543,64 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
   suite.expect(brain.racks.contains(rackUUID) == false, "brain_neuron_hardware_failure_removes_empty_rack");
 }
 
+static void testTerminalMachineRetirementRetriesAfterJournalBusy(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.nBrains = 1;
+  brain.holdRuntimePersistence = true;
+
+  Rack *rack = new Rack();
+  rack->uuid = uint128_t(0x62028);
+  brain.racks.insert_or_assign(rack->uuid, rack);
+  Machine *machine = new Machine();
+  machine->uuid = uint128_t(0x5216);
+  machine->cloudID.assign("cloud-5216"_ctv);
+  machine->state = MachineState::hardwareFailure;
+  machine->rack = rack;
+  machine->neuron.machine = machine;
+  rack->machines.insert(machine);
+  brain.machines.insert(machine);
+  brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+  brain.neurons.insert(&machine->neuron);
+  ClusterMachine topologyMachine = {};
+  topologyMachine.uuid = machine->uuid;
+  topologyMachine.source = ClusterMachineSource::created;
+  topologyMachine.backing = ClusterMachineBacking::cloud;
+  topologyMachine.hasCloud = true;
+  topologyMachine.cloud.cloudID.assign("cloud-5216"_ctv);
+  brain.authoritativeTopology.machines.push_back(std::move(topologyMachine));
+
+  // A previous machine's journal write can still own the persistence slot
+  // when a second machine reaches its terminal failure bound.
+  brain.machineRetirementPersistencePending = true;
+  brain.decommissionMachine(machine);
+  suite.expect(!brain.machineIdentityIsRetiring(*machine) && brain.machineRetirementRecheckArmed,
+               "terminal_machine_retirement_retries_busy_journal");
+  brain.machineRetirementPersistencePending = false;
+  brain.reapRetiringMachines();
+  suite.expect(brain.machineIdentityIsRetiring(*machine) &&
+                   brain.machineRetirementPersistencePending && brain.pendingRuntimePersistence.size() == 1,
+               "terminal_machine_retirement_admits_after_prior_receipt");
+
+  if (brain.machineIdentityIsRetiring(*machine))
+  {
+    brain.finishRuntimePersistence(true);
+    brain.finishRuntimePersistence(true);
+    brain.closeHandler(&machine->neuron);
+    for (uint32_t receipts = 0; receipts < 8 && brain.findMachineByUUIDForTest(uint128_t(0x5216)) != nullptr; ++receipts)
+    {
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+    suite.expect(brain.findMachineByUUIDForTest(uint128_t(0x5216)) == nullptr,
+                 "terminal_machine_retirement_finishes_after_busy_journal");
+  }
+}
+
 static void testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45695,7 +45753,8 @@ static void testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(TestSuite&
   brain.machines.erase(&machine);
 }
 
-static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite)
+static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite,
+                                                                                   bool alreadyFailed = false)
 {
   ScopedRing scopedRing = {};
 
@@ -45716,7 +45775,7 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   Machine *machine = new Machine();
   machine->uuid = machineUUID;
   machine->cloudID.assign("cloud-5215"_ctv);
-  machine->state = MachineState::hardRebooting;
+  machine->state = alreadyFailed ? MachineState::hardwareFailure : MachineState::hardRebooting;
   machine->rack = rack;
   machine->neuron.machine = machine;
 
@@ -45745,7 +45804,19 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(iaas.lastReportedHardwareFailureUUID == machineUUID, "cluster_health_hard_reboot_timeout_preserves_failure_uuid");
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
-               "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+               alreadyFailed ? "cluster_health_existing_failure_waits_for_retirement_journal_receipt" :
+                   "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+  if (alreadyFailed && !brain.machineRetirementPersistencePending)
+  {
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machineUUID);
+    brain.machines.erase(machine);
+    rack->machines.erase(machine);
+    brain.racks.erase(rackUUID);
+    delete machine;
+    delete rack;
+    return;
+  }
   brain.finishRuntimePersistence(true);
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
@@ -56035,6 +56106,8 @@ int main(void)
   {
     testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
     testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+    testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
+    testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
@@ -57169,10 +57242,12 @@ int main(void)
   testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
+  testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
   testBrainHealthyRecoveryCancelsStaleSshRemediation(suite);
   testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(suite);
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+  testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
