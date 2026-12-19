@@ -210,6 +210,8 @@ public:
   String lastFailureMessage = {};
   const Machine *pendingBundleTransitionMachine = nullptr;
   bool credentialLaunchAvailable = true;
+  UpdateSelfPersistenceAdmission persistenceAdmission = UpdateSelfPersistenceAdmission::admitted;
+  UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission() override { return persistenceAdmission; }
   bool holdRuntimePersistence = false;
   bool persistSucceeds = true;
   std::deque<PersistenceCompletion> pendingRuntimePersistence;
@@ -8532,9 +8534,36 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
     // Healthy is not enough: the member must also have caught up.
     readinessGated = readinessGated && successor->containers.size() == round + 1 &&
         routineStatefulPendingInPlaceMember(successor) == nullptr;
+    using Admission = BrainBase::UpdateSelfPersistenceAdmission;
+    if (round == 0)
+    {
+      // The first member is serving v2 when the writer runs out of room
+      // for the second member's adoption.
+      fixture.brain.persistenceAdmission = Admission::backpressured;
+      fixture.brain.holdRuntimePersistence = true;
+    }
     successor->containerIsRuntimeReady(current);
     readvertised = readvertised && fixture.brain.mesh->isAdvertising(fixture.roles.seeding, current);
     ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+    if (round == 0)
+    {
+      suite.expect(next != nullptr, "routine_inplace_writer_pressure_keeps_second_adoption_pending");
+      if (!next) return;
+      auto& brain = fixture.brain;
+      const auto commands = [&] { return routineStatefulNeuronFrames(*next->machine, next, successorID).inPlaceUpdates; };
+      auto retry = std::exchange(brain.deferredPersistenceContinuation, {});
+      suite.expect(retry && successor->state == DeploymentState::deploying && !brain.failureCount &&
+                       brain.pendingRuntimePersistence.empty() && commands() == 0,
+                   "routine_inplace_writer_pressure_waits_without_sending_or_halting");
+      brain.persistenceAdmission = Admission::admitted;
+      if (retry) retry();
+      suite.expect(brain.pendingRuntimePersistence.size() == 1 && commands() == 0,
+                   "routine_inplace_retry_still_waits_for_durability");
+      brain.holdRuntimePersistence = false;
+      brain.finishRuntimePersistence(true);
+      suite.expect(commands() == 1 && routineStatefulPendingInPlaceMember(successor) == next,
+                   "routine_inplace_durable_retry_issues_once_for_same_member");
+    }
     if (round < 2)
     {
       oneAtATime = oneAtATime && next != nullptr && next != current && successor->containers.size() == round + 2 &&
@@ -8575,6 +8604,17 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
 // recreates a container.
 static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
 {
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    if (!fixture.ready) return;
+    fixture.brain.persistenceAdmission = BrainBase::UpdateSelfPersistenceAdmission::rejected;
+    fixture.brain.holdRuntimePersistence = true;
+    fixture.successor->deploy();
+    suite.expect(fixture.successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                     !fixture.brain.deferredPersistenceContinuation && fixture.livePredecessors() == 3,
+                 "routine_inplace_permanent_persistence_rejection_halts_without_retry");
+  }
   for (ContainerInPlaceUpdateResult outcome : {ContainerInPlaceUpdateResult::refused,
                                                ContainerInPlaceUpdateResult::rolledBack,
                                                ContainerInPlaceUpdateResult::failed})

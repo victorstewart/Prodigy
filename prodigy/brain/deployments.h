@@ -16991,7 +16991,33 @@ public:
     {
       return;
     }
-    if (brain->updateSelfPersistenceAdmission() != BrainBase::UpdateSelfPersistenceAdmission::admitted)
+    const uint64_t deploymentID = plan.config.deploymentID();
+    const uint128_t uuid = container->uuid;
+    const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
+    const auto pendingMember = [brain, lifetime, deploymentID, uuid, epoch = brain->containerLaunchAuthorityEpoch(),
+                                machine = container->machine]() -> std::pair<ApplicationDeployment *, ContainerView *> {
+      if (lifetime.expired() || !epoch || brain->containerLaunchAuthorityEpoch() != epoch) return {};
+      auto deploymentIt = brain->deployments.find(deploymentID);
+      auto containerIt = brain->containers.find(uuid);
+      if (deploymentIt == brain->deployments.end() || containerIt == brain->containers.end()) return {};
+      ApplicationDeployment *deployment = deploymentIt->second;
+      ContainerView *member = containerIt->second;
+      if (!deployment || deployment->state == DeploymentState::failed || !member ||
+          member->deploymentID != deploymentID || !member->inPlaceUpdateReceiptPending ||
+          member->machine != machine || !deployment->containers.contains(member)) return {};
+      return {deployment, member};
+    };
+    const auto admission = brain->updateSelfPersistenceAdmission();
+    if (admission == BrainBase::UpdateSelfPersistenceAdmission::backpressured)
+    {
+      // Keep the old process serving while the writer drains. Recheck the
+      // same adoption on the next Ring turn before requesting durability.
+      if (brain->deferPersistenceBackpressureContinuation([pendingMember, bootstrap = std::move(bootstrap)]() mutable {
+            auto [deployment, member] = pendingMember();
+            if (member) deployment->queueContainerInPlaceUpdate(member, std::move(bootstrap));
+          })) return;
+    }
+    if (admission != BrainBase::UpdateSelfPersistenceAdmission::admitted)
     {
       containerInPlaceUpdateReceipt(container, ContainerInPlaceUpdateResult::refused,
           "runtime state persistence is not admitting writes, so the member keeps its previous binary"_ctv);
@@ -17004,28 +17030,9 @@ public:
     // advertisement.  Its move commits before the update's own record on the
     // ordered writer, so the new holder is paired before this member stops.
     brain->noteSingleHolderMemberChanged(container);
-    const uint64_t deploymentID = plan.config.deploymentID();
-    const uint128_t uuid = container->uuid;
-    const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
-    brain->commitStatefulInPlaceUpdateRuntimeStateAsync([brain, lifetime, deploymentID, uuid, bootstrap = std::move(bootstrap)](bool durable) mutable {
-      if (lifetime.expired())
-      {
-        return;
-      }
-      auto deploymentIt = brain->deployments.find(deploymentID);
-      auto containerIt = brain->containers.find(uuid);
-      if (deploymentIt == brain->deployments.end() || deploymentIt->second == nullptr ||
-          containerIt == brain->containers.end() || containerIt->second == nullptr)
-      {
-        return;
-      }
-      ApplicationDeployment *deployment = deploymentIt->second;
-      ContainerView *member = containerIt->second;
-      if (member->deploymentID != deploymentID || member->inPlaceUpdateReceiptPending == false ||
-          member->machine == nullptr || deployment->containers.contains(member) == false)
-      {
-        return;
-      }
+    brain->commitStatefulInPlaceUpdateRuntimeStateAsync([pendingMember, uuid, bootstrap = std::move(bootstrap)](bool durable) mutable {
+      auto [deployment, member] = pendingMember();
+      if (!member) return;
       if (durable == false)
       {
         deployment->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::refused,
