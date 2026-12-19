@@ -14,6 +14,23 @@
 // left there by an interrupted receive is destroyed before the intent ends.
 namespace ProdigyReceive
 {
+  // A startup child can inherit the same open file description before exec.
+  // Release the lock when the worker finishes, even if that child still holds
+  // a reference. The borrowed descriptor must outlive this guard.
+  class ExclusiveLock {
+    int held;
+  public:
+    explicit ExclusiveLock(int fd) : held(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB) ? fd : -1) {}
+    ExclusiveLock(const ExclusiveLock&) = delete;
+    ExclusiveLock& operator=(const ExclusiveLock&) = delete;
+    explicit operator bool() const { return held >= 0; }
+    ~ExclusiveLock()
+    {
+      if (held >= 0)
+        while (flock(held, LOCK_UN) && errno == EINTR) {}
+    }
+  };
+
   inline constexpr char attribute[] = "user.prodigy.receive.v1";
   inline constexpr char prefix[] = ".receive.v1.";
 

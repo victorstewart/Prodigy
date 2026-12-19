@@ -13219,13 +13219,15 @@ public:
     // artifact worker (here, destroyJournalLessInPlaceStage and
     // retireContainerInPlaceArtifact), so those never contend and a busy
     // lock means another process. A caller off that worker is the bug.
-    if (store < 0 || flock(store, LOCK_EX | LOCK_NB))
-      return ProdigyStorageOwnership::fail(failure, "receive workspace unavailable or in use");
+    if (store < 0) return ProdigyStorageOwnership::fail(failure, "receive workspace open failed");
+    ProdigyReceive::ExclusiveLock storeLock(store);
+    if (!storeLock) return ProdigyStorageOwnership::fail(failure, "receive workspace lock failed");
     String key;
     key.assignItoa(container->plan.config.deploymentID());
     String lockPath = containerExtractionLockPath(key);
     extraction = open(lockPath.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (extraction < 0 || flock(extraction, LOCK_EX | LOCK_NB))
+    ProdigyReceive::ExclusiveLock extractionLock(extraction);
+    if (!extractionLock)
       return ProdigyStorageOwnership::fail(failure, "image extraction already in progress");
     if (!ProdigyReceive::recover(store, failure)) return false;
     if (!artifactReceiveCapacity(pool, storageBytesForMB(container->plan.filesystemMB()), failure)) return false;
@@ -17178,7 +17180,8 @@ public:
           struct stat status = {};
           if (!openContainerInPlacePool(parent)) return;
           store = openat(parent, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-          if (store < 0 || flock(store, LOCK_EX | LOCK_NB) ||
+          ProdigyReceive::ExclusiveLock storeLock(store);
+          if (!storeLock ||
               !::fstatat(parent, prodigyContainerInPlaceJournalName(uuid).c_str(), &status, AT_SYMLINK_NOFOLLOW) ||
               errno != ENOENT || !readContainerInPlaceRoot(parent, stagingName, current) || current != stagedID) return;
           struct btrfs_ioctl_vol_args_v2 args = {};
@@ -17455,7 +17458,8 @@ public:
     if (!openContainerInPlacePool(pool))
       return pool < 0 ? InPlaceRelease::retry : InPlaceRelease::reconcile;
     store = openat(pool, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (store < 0 || flock(store, LOCK_EX | LOCK_NB) || fsync(pool)) return InPlaceRelease::retry;
+    ProdigyReceive::ExclusiveLock storeLock(store);
+    if (!storeLock || fsync(pool)) return InPlaceRelease::retry;
     if (syncJournal) return InPlaceRelease::complete;
 
     const bool applied = expected == journal.stagedDeploymentID;

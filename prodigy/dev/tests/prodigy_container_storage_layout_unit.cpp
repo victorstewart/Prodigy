@@ -49,6 +49,29 @@ static MachineDiskHardwareProfile makeDisk(const char *mountPath)
   return disk;
 }
 
+static void receiveLockTests(TestSuite& suite)
+{
+  std::string path = prodigyTestScratchTemplate("prodigy-receive-lock-XXXXXX");
+  suite.expect(mkdtemp(path.data()) != nullptr, "receive lock fixture");
+  if (suite.failed) return;
+  ProdigyBundleArtifactFD inherited, contender;
+  contender = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  {
+    ProdigyBundleArtifactFD store;
+    store = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ProdigyReceive::ExclusiveLock lock(store);
+    // As with a clone before exec, this descriptor keeps the same open file
+    // description alive after the worker closes its own descriptor.
+    inherited = fcntl(store, F_DUPFD_CLOEXEC, 0);
+    suite.expect(lock && inherited >= 0 && contender >= 0, "receiver holds shared description");
+    suite.expect(!ProdigyReceive::ExclusiveLock(contender), "concurrent receiver excluded");
+  }
+  ProdigyReceive::ExclusiveLock next(contender);
+  suite.expect(next && inherited >= 0, "next receive proceeds before startup child exec");
+  suite.expect(!ProdigyReceive::ExclusiveLock(inherited), "new receiver owns exclusive lock");
+  suite.expect(!rmdir(path.c_str()), "receive lock fixture removed");
+}
+
 static void storageOwnershipUnitTests(TestSuite& suite)
 {
   if (geteuid() != 0) { basics_log("SKIP: storage ownership UID fixtures require root\n"); return; }
@@ -471,6 +494,7 @@ int main(int argc, char **argv)
     std::fprintf(stderr, "storage-fixture mode=%s ok=1\n", argv[2] + 2);
     return EXIT_SUCCESS;
   }
+  receiveLockTests(suite);
   receiveCapacityTests(suite);
   storageOwnershipUnitTests(suite);
   storageUsageWalkTests(suite);
