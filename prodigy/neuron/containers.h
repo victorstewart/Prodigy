@@ -11829,6 +11829,16 @@ public:
             Filesystem::openWriteAtClose(child, "memory.max"_ctv, memoryMax) != int(memoryMax.size()) ||
             Filesystem::openWriteAtClose(child, "memory.swap.max"_ctv, "0"_ctv) != 1 ||
             Filesystem::openWriteAtClose(child, "cpu.max"_ctv, "100000 100000"_ctv) != 13 ||
+            // openat on the inherited O_PATH descriptor still needs search
+            // permission. Keep the directory and all limits root-owned.
+            fchownat(child, ".", uid_t(-1), container->executionHostID, 0) != 0 ||
+            fchmodat(child, ".", 0710, 0) != 0 ||
+            // The pool resets its descriptor-local peak for each job.
+            fchownat(child,
+                     "memory.peak",
+                     container->executionHostID,
+                     container->executionHostID,
+                     0) != 0 ||
             fchownat(child,
                      "cgroup.procs",
                      container->executionHostID,

@@ -29,6 +29,29 @@ foreach(REQUIRED IN ITEMS
    endif()
 endforeach()
 
+# The application resets its own peak descriptor for each job. The limits
+# remain owned by the Neuron.
+string(REGEX REPLACE "[ \t\r\n]+" " " CGROUP_SOURCE "${CONTAINERS}")
+foreach(REQUIRED IN ITEMS
+   "fchownat(child, \".\", uid_t(-1), container->executionHostID, 0) != 0"
+   "fchmodat(child, \".\", 0710, 0) != 0")
+   string(FIND "${CGROUP_SOURCE}" "${REQUIRED}" POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "isolated worker directory needs search-only group access: missing ${REQUIRED}")
+   endif()
+endforeach()
+foreach(FILE IN ITEMS cgroup.procs memory.peak)
+   string(FIND "${CGROUP_SOURCE}"
+      "fchownat(child, \"${FILE}\", container->executionHostID, container->executionHostID, 0) != 0"
+      POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "isolated child must delegate ${FILE} to its execution identity")
+   endif()
+endforeach()
+if(CGROUP_SOURCE MATCHES "fchownat\\(child, \"(memory\\.(high|max|swap\\.max)|cpu\\.max|pids\\.max)\"")
+   message(FATAL_ERROR "isolated child resource limits must stay root-owned")
+endif()
+
 foreach(REQUIRED IN ITEMS
    "const char *overcommit = getenv(\"PRODIGY_DEV_TEST_OVERCOMMIT_CPUS\")")
    string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
