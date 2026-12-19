@@ -3093,6 +3093,37 @@ fn resolve_context_matches(context_root: &Path, pattern: &str) -> Result<Vec<Pat
     }
 }
 
+fn copy_survivors(workspace_root: &Path, final_tree: &Path, matched: &[PathBuf]) -> Result<()> {
+    // A leaf-only SURVIVE still needs its parents. Creating them implicitly
+    // would use the builder's umask and can make EXECUTE unreachable.
+    let mut parents = BTreeSet::new();
+    for source in matched {
+        let relative = source.strip_prefix(workspace_root)?;
+        for parent in relative
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if !parents.insert(parent) {
+                break;
+            }
+        }
+    }
+    for parent in parents {
+        let source = workspace_root.join(parent);
+        if !fs::symlink_metadata(&source)?.is_dir() {
+            bail!("SURVIVE parent is not a directory: {}", parent.display());
+        }
+        copy_internal_entry(&source, &final_tree.join(parent))?;
+    }
+    for source in matched {
+        let relative = source.strip_prefix(workspace_root)?;
+        let destination = final_tree.join(relative);
+        copy_internal_entry(source, &destination)?;
+    }
+    Ok(())
+}
+
 fn assemble_app_tree(
     workspace_root: &Path,
     final_tree: &Path,
@@ -3111,11 +3142,7 @@ fn assemble_app_tree(
         bail!("SURVIVE matched nothing");
     }
 
-    for source in &matched {
-        let relative = source.strip_prefix(workspace_root)?;
-        let destination = final_tree.join(relative);
-        copy_internal_entry(source, &destination)?;
-    }
+    copy_survivors(workspace_root, final_tree, &matched)?;
 
     let execute = resolved
         .execute
@@ -3965,6 +3992,26 @@ fn runtime_relative_link_target(from_parent: &Path, target: &Path) -> PathBuf {
 #[cfg(test)]
 mod runtime_closure_tests {
     use super::*;
+
+    #[test]
+    fn survivor_projection_preserves_implicit_parent_modes_without_siblings() {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::write(root.join("renderer"), b"renderer").unwrap();
+        fs::write(root.join("unused"), b"unused").unwrap();
+        let matched = resolve_survivors(workspace.path(), &["/root/renderer".into()]).unwrap();
+        copy_survivors(workspace.path(), output.path(), &matched).unwrap();
+        let projected = output.path().join("root");
+        assert_eq!(
+            fs::metadata(&projected).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(fs::read(projected.join("renderer")).unwrap(), b"renderer");
+        assert!(!projected.join("unused").exists());
+    }
 
     #[test]
     fn runtime_closure_copies_workspace_loader_through_rooted_parent_and_leaf_symlinks() {
