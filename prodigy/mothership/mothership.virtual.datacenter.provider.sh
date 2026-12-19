@@ -28,9 +28,41 @@ enter_machine()
    printf "%s\n" "$$" > "${machine_cgroup}/cgroup.procs"
    exec unshare --cgroup --mount --propagation private -- bash "$0" --run-machine "$@"
 }
+mount_machine_roots()
+{
+   mkdir -p /mnt/prodigy-vdc-workspace /containers /root /sys/fs/cgroup /sys/fs/bpf /var/log/prodigy \
+      "${machine_root}/var/log/prodigy" "${machine_root}/var/lib"
+   mount --bind "${workspace}" /mnt/prodigy-vdc-workspace
+   mount --bind "${machine_root}/var/log/prodigy" /var/log/prodigy
+   # Runtime journals, credentials, and lifecycle receipts are machine-owned
+   # even when the fixture has no SSH bootstrap directory. The workspace lives
+   # under /var/lib/prodigy-test-clusters, so binding the machine's /var/lib
+   # hides it: restore the workspace path from its /mnt binding before
+   # anything else resolves a machine_root path.
+   mount --bind "${machine_root}/var/lib" /var/lib
+   mkdir -p "${workspace}"
+   mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
+   [[ "${machine_root}/var/lib" -ef /var/lib ]]
+   # Production prodigy.service runs `install -d -m 0700 /var/lib/prodigy`
+   # before every start (ExecStartPre, prodigy/remote.bootstrap.h). This fake
+   # machine execs Prodigy directly, so make the same directory here.
+   install -d -m 0700 /var/lib/prodigy
+   mount --bind "${machine_root}/root" /root
+   mount --bind "${containers_root}" /containers
+   mkdir -p /containers/store
+
+   local device=""
+   for device in $(seq 1 "${storage_device_count}")
+   do
+      local target="/mnt/prodigy-storage/${device}"
+      mkdir -p "${target}"
+      mount --bind "${storage_root}/${device}" "${target}"
+   done
+}
+
 run_machine()
 {
-   [[ "$#" -eq 13 ]]
+   [[ "$#" -eq 13 || "$#" -eq 15 ]]
    local workspace="$1"
    local machine_root="$2"
    local containers_root="$3"
@@ -58,37 +90,38 @@ run_machine()
    mountpoint -q "${machine_bpffs}"
    [[ "$(findmnt -n -o FSTYPE -T "${machine_bpffs}")" == "bpf" ]]
 
-   mkdir -p /mnt/prodigy-vdc-workspace /containers /root /sys/fs/cgroup /sys/fs/bpf /var/log/prodigy \
-      "${machine_root}/var/log/prodigy" "${machine_root}/var/lib"
-   mount --bind "${workspace}" /mnt/prodigy-vdc-workspace
-   mount --bind "${machine_root}/var/log/prodigy" /var/log/prodigy
-   # Runtime journals, credentials, and lifecycle receipts are machine-owned
-   # even when the fixture has no SSH bootstrap directory. The workspace lives
-   # under /var/lib/prodigy-test-clusters, so binding the machine's /var/lib
-   # hides it: restore the workspace path from its /mnt binding before
-   # anything else resolves a machine_root path.
-   mount --bind "${machine_root}/var/lib" /var/lib
-   mkdir -p "${workspace}"
-   mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
-   [[ "${machine_root}/var/lib" -ef /var/lib ]]
-   # Production prodigy.service runs `install -d -m 0700 /var/lib/prodigy`
-   # before every start (ExecStartPre, prodigy/remote.bootstrap.h). This fake
-   # machine execs Prodigy directly, so make the same directory here.
-   install -d -m 0700 /var/lib/prodigy
-   mount --bind "${machine_root}/root" /root
-   mount --bind "${containers_root}" /containers
-   mkdir -p /containers/store
-
-   local storage_mounts=""
-   local device=""
+   local -a enter=(ip netns exec "${child_ns}")
+   local storage_mounts="" device
    for device in $(seq 1 "${storage_device_count}")
    do
-      local target="/mnt/prodigy-storage/${device}"
-      mkdir -p "${target}"
-      mount --bind "${storage_root}/${device}" "${target}"
       [[ -z "${storage_mounts}" ]] || storage_mounts+=":"
-      storage_mounts+="${target}"
+      storage_mounts+="/mnt/prodigy-storage/${device}"
    done
+   local mnt_fd="" cgroup_fd=""
+   if [[ "$#" -eq 15 ]]
+   then
+      # A timed crash resets the whole machine cgroup, but the machine
+      # namespaces belong to the provider. ip netns exec would unshare the
+      # mount namespace again. Enter the retained set directly instead.
+      local previous="${14}" machine_cgroup="${15}" kind
+      [[ "${previous}" =~ ^[1-9][0-9]*$ ]]
+      local saved="/run/netns/.restart-${child_ns}-${previous}"
+      [[ -d "${saved}" && ! -L "${saved}" ]]
+      for kind in mnt cgroup
+      do
+         [[ "$(findmnt -n -o FSTYPE -M "${saved}/${kind}")" == nsfs ]]
+      done
+      exec {mnt_fd}<"${saved}/mnt" {cgroup_fd}<"${saved}/cgroup"
+      # Detach these private nsfs mounts while our descriptors still pin
+      # the namespaces. The exec below checks both identities after entry.
+      umount -l "${saved}/mnt" "${saved}/cgroup"
+      rm "${saved}/mnt" "${saved}/cgroup"
+      rmdir "${saved}"
+      printf '%s\n' "$$" > "${machine_cgroup}/cgroup.procs"
+      enter=(nsenter --mount="/proc/self/fd/${mnt_fd}" --cgroup="/proc/self/fd/${cgroup_fd}" --net="/run/netns/${child_ns}" --)
+   else
+      mount_machine_roots
+   fi
 
    local environment=(
       "PRODIGY_DEV_MODE=1"
@@ -131,10 +164,22 @@ run_machine()
    # update timing; an inherited value never reaches Prodigy. The host's
    # TMPDIR names a host path, not one inside this machine, so the machine
    # starts without one, as prodigy.service does, and Prodigy uses /tmp.
-   exec ip netns exec "${child_ns}" env -u PRODIGY_DEV_OS_RELEASE_PATH -u PRODIGY_DEV_OS_UPDATE_CADENCE_MS \
+   exec "${enter[@]}" env -u PRODIGY_DEV_OS_RELEASE_PATH -u PRODIGY_DEV_OS_UPDATE_CADENCE_MS \
       -u PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS -u PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH \
       -u PRODIGY_VDC_MACHINE_OS_UPDATE -u TMPDIR "${environment[@]}" bash -c '
       set -euo pipefail
+      mnt_fd=$1 cgroup_fd=$2
+      shift 2
+      if [[ -n "$mnt_fd" ]]
+      then
+         [[ /proc/self/ns/mnt -ef /proc/self/fd/$mnt_fd && /proc/self/ns/cgroup -ef /proc/self/fd/$cgroup_fd ]]
+         exec {mnt_fd}<&- {cgroup_fd}<&-
+         [[ /root -ef /mnt/prodigy-vdc-workspace/machines/$PRODIGY_VDC_MACHINE_INDEX/root &&
+            /sys/fs/bpf -ef "$PRODIGY_VDC_MACHINE_BPFFS" ]]
+         mkdir -p /sys/fs/cgroup/prodigy-runtime
+         printf "%s\n" "$$" > /sys/fs/cgroup/prodigy-runtime/cgroup.procs
+         exec "$@"
+      fi
       mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
       umount /sys/fs/cgroup >/dev/null 2>&1 || true
       mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup
@@ -146,7 +191,7 @@ run_machine()
       [[ "$(findmnt -n -o FSTYPE -T "${PRODIGY_VDC_MACHINE_BPFFS}")" == "bpf" ]]
       mount --bind "${PRODIGY_VDC_MACHINE_BPFFS}" /sys/fs/bpf
       exec "$@"
-   ' _ /root/prodigy/prodigy --isolated --netdev=bond0 "--boot-json-path=${boot_path}" "--transport-tls-json-path=${transport_tls_path}"
+   ' _ "${mnt_fd}" "${cgroup_fd}" /root/prodigy/prodigy --isolated --netdev=bond0 "--boot-json-path=${boot_path}" "--transport-tls-json-path=${transport_tls_path}"
 }
 
 prepare_spare_root()
@@ -848,6 +893,28 @@ fault_link_set()
    printf 'fault-link runtime=%s link=%s state=%s atMs=%s monotonicMs=%s\n' "${expected_runtime_identity}" "${link_name}" "${link_state}" "$(date +%s%3N)" "${monotonic_ms}" >> "${workspace}/fault-events.log"
 }
 
+# Hold the original namespace identities across the timed outage. The
+# provider owns a private tmpfs at /run/netns, including after adoption.
+# An interrupted fault command cannot strand the supervisor without them.
+retain_machine_namespaces()
+{
+   local provider="$1" runtime="$2" index="$3" machine="$4"
+   nsenter -t "${provider}" -m -- bash -eu -c '
+      child="pvd-m${2}-${1}"
+      saved="/run/netns/.restart-${child}-${3}"
+      machine="/proc/${3}/ns"
+      [[ "$machine/net" -ef "/run/netns/$child" &&
+         ! "$machine/mnt" -ef /proc/self/ns/mnt && ! "$machine/cgroup" -ef /proc/self/ns/cgroup ]]
+      mkdir -m 0700 "$saved"
+      for kind in mnt cgroup
+      do
+         : > "$saved/$kind"
+         mount --bind "$machine/$kind" "$saved/$kind"
+         [[ "$machine/$kind" -ef "$saved/$kind" ]]
+      done
+   ' _ "${runtime}" "${index}" "${machine}"
+}
+
 fault_datacenter()
 {
    [[ "$#" -eq 7 && "${EUID}" -eq 0 ]] || return 2
@@ -929,6 +996,11 @@ fault_datacenter()
       # A permanent fault (duration 0) carries no deadline.
       if [[ "${duration_ms}" -ne 0 ]]
       then
+         if [[ -f "${workspace}/boot/${index}.json" ]]
+         then
+            retain_machine_namespaces "${provider_pid}" "${runtime_identity}" "${index}" "${fault_pid}" || return 1
+            provider_machine_process "${fault_pid}" "${index}" || return 1
+         fi
          deadline="$(( $(fault_uptime_ms) + duration_ms ))"
          printf '%s %s\n' "${fault_pid}" "${deadline}" > "${marker}.$$.tmp"
       else
@@ -3489,7 +3561,13 @@ start_machine()
       enter_arguments+=( "${PRODIGY_VDC_RECOVERY_CGROUP_FD}" )
    fi
    enter_arguments+=( "${workspace}" "${machine_root}" "${containers_root}" "${storage_root}" "${storage_device_count}" "${child_ns}" "${boot_path}" "${transport_tls_path}" "${host_netns_inode}" "${brain_count}" "${fake_ingress}" "${machine_bpffs}" "${index}" )
-   setsid bash "$0" --enter-machine "${enter_arguments[@]}" \
+   local entry=--enter-machine
+   if [[ -n "${2:-}" && -d "/run/netns/.restart-${child_ns}-$2" ]]
+   then
+      entry=--run-machine
+      enter_arguments=( "${enter_arguments[@]:1}" "$2" "${machine_cgroup}" )
+   fi
+   setsid bash "$0" "${entry}" "${enter_arguments[@]}" \
       > >(bash "$0" --bounded-log "${log_path}" 2 67108864 4194304) 2>&1 &
    machine_pids[$((index - 1))]="$!"
 }
@@ -3603,7 +3681,7 @@ handle_machine_exit()
          [[ "${reset_pid}" =~ ^[0-9]+$ && -z "${reset_extra}" && "${reset_pid}" == "${machine_pid}" ]]
       then
          reset_machine_cgroup "${index}"
-         start_machine "${index}"
+         start_machine "${index}" "${machine_pid}"
          publish_runtime
          rm -f "${reset_marker}"
          machine_exit_held[$((index - 1))]=0
