@@ -10,9 +10,9 @@ Start with an Aegis roundtrip in your language. These examples are standalone: t
 |---|---|---|
 | C | [example](c/examples/aegis_roundtrip.c) | See [C SDK](c/README.md) |
 | C++ | [example](cpp/examples/aegis_roundtrip.cpp) | See [C++ SDK](cpp/README.md) |
-| Rust | [example](rust/examples/aegis_roundtrip.rs) | `cargo run --example aegis_roundtrip` from `sdk/rust/` |
-| Go | [example](go/examples/aegis_roundtrip/main.go) | `go run ./examples/aegis_roundtrip` from `sdk/go/` |
-| Python | [example](python/examples/aegis_roundtrip.py) | `PYTHONPATH=. python examples/aegis_roundtrip.py` from `sdk/python/` |
+| Rust | [example](rust/examples/aegis_roundtrip.rs) | `cargo run --example aegis_roundtrip` from `prodigy/sdk/rust/` |
+| Go | [example](go/examples/aegis_roundtrip/main.go) | `go run ./examples/aegis_roundtrip` from `prodigy/sdk/go/` |
+| Python | [example](python/examples/aegis_roundtrip.py) | `PYTHONPATH=. python examples/aegis_roundtrip.py` from `prodigy/sdk/python/` |
 | TypeScript | [example](typescript/examples/aegis_roundtrip.ts) | See [TypeScript SDK](typescript/README.md) |
 
 Next, read your language's mesh example. It is the runtime-integrated reference: every deployed workload must load startup parameters from `PRODIGY_PARAMS_FD` or `argv[1]`, seed local state, handle live pairing changes, apply resource and credential updates, and send `healthy` only after it is ready. Mesh examples need a real Prodigy deployment; they are not a substitute for the standalone first run.
@@ -25,15 +25,15 @@ boundary](WIRE.md#containerparameters) before choosing an integration path.
 ## Startup compatibility
 
 Build the launcher and every container with the same [wire definitions](./versioning.json).
-This tree uses `WIRE_V2`, protocol 5, fixture corpus 7 and C ABI 11.
-Public SDKs read `PRDPAR03`. The native full format is `PRDPBF03`.
+This tree uses `WIRE_V3`, protocol 6, fixture corpus 8 and C ABI 12.
+Public SDKs read `PRDPAR04`. The native full format is `PRDPBF04`.
 Replace older binaries together. Earlier startup records are rejected.
 
 ## Use an SDK in an application
 
 The shared lifecycle is short:
 
-1. Load packed `PRDPAR03` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
+1. Load packed `PRDPAR04` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
 2. Seed local state from initial pairings before consuming live control frames.
 3. Incrementally decode the shared framed control stream.
 4. Apply pairing, resource, and credentials callbacks; acknowledge updates according to the contract.

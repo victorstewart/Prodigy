@@ -40,8 +40,6 @@ pub struct AegisFrameHeader
 pub struct AegisSession
 {
    pub secret: U128,
-   /// The pairing's transitional opaque token, hashed with the secret.
-   pub pairing_token: u64,
    pub role: AegisRole,
 }
 
@@ -51,7 +49,6 @@ impl AegisSession
    {
       Self {
          secret: pairing.secret,
-         pairing_token: pairing.pairing_token,
          role: AegisRole::Advertiser,
       }
    }
@@ -60,14 +57,13 @@ impl AegisSession
    {
       Self {
          secret: pairing.secret,
-         pairing_token: pairing.pairing_token,
          role: AegisRole::Subscriber,
       }
    }
 
    pub fn pairing_hash(&self) -> u64
    {
-      pairing_hash(&self.secret, self.pairing_token)
+      pairing_hash(&self.secret)
    }
 
    pub fn build_tfo_data(&self, aux: &[u8]) -> Vec<u8>
@@ -177,13 +173,10 @@ impl AegisSession
    }
 }
 
-/// `gxhash64(secret[16] || pairing_token[8], AEGIS_PAIRING_HASH_SEED)`.
-pub fn pairing_hash(secret: &U128, pairing_token: u64) -> u64
+/// `gxhash64(secret[16], AEGIS_PAIRING_HASH_SEED)`.
+pub fn pairing_hash(secret: &U128) -> u64
 {
-   let mut input = [0u8; 24];
-   input[..16].copy_from_slice(&secret.bytes);
-   input[16..].copy_from_slice(&pairing_token.to_le_bytes());
-   gxhash64(&input, AEGIS_PAIRING_HASH_SEED)
+   gxhash64(&secret.bytes, AEGIS_PAIRING_HASH_SEED)
 }
 
 pub fn decode_frame_header(frame: &[u8]) -> io::Result<AegisFrameHeader>
@@ -289,7 +282,6 @@ mod tests
                0x1e, 0x1f,
             ],
          },
-         pairing_token: 0x2233_0000_0000_1001,
          role: AegisRole::Subscriber,
       }
    }
@@ -314,7 +306,6 @@ mod tests
          port: 3210,
          secret: demo.secret,
          address: U128::default(),
-         pairing_token: demo.pairing_token,
          peer_application_name: "Inventory".into(),
       };
       let subscriber = AegisSession::from_subscription(&pairing);

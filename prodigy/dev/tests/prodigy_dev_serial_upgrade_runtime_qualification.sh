@@ -12,6 +12,8 @@ case_name="${8:-serial-normal}"
 internal_transport_profile="${9:-tls}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 launcher="${PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER:-${script_dir}/prodigy_dev_test_cluster.sh}"
+source "${script_dir}/prodigy_dev_discombobulator_artifact_helpers.sh"
+application_name="$(prodigy_dev_harness_application_name "$(prodigy_dev_harness_application_id)")"
 
 if [[ -z "${source_prodigy}" || -z "${source_mothership}" || -z "${target_bundle}" ||
       -z "${source_bundle}" || -z "${application_plan}" || -z "${application_artifact}" || -z "${operation_id}" ]]
@@ -61,9 +63,10 @@ esac
    { echo "FAIL: serial-upgrade qualification requires PRODIGY_DEV_ALLOW_BPF_ATTACH=1 for the balancer-served endpoint" >&2; exit 2; }
 grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" ||
    { echo "FAIL: application plan must expose a wormhole on __UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__" >&2; exit 2; }
-# The report below follows SerialUpgradeApp; Mothership derives its numeric ID.
-python3 -c 'import json, sys; raise SystemExit(json.load(open(sys.argv[1])).get("name") != "SerialUpgradeApp")' "${application_plan}" 2>/dev/null ||
-   { echo "FAIL: application plan must name itself \"name\": \"SerialUpgradeApp\"" >&2; exit 2; }
+# The report below follows the harness application; Mothership derives its
+# numeric ID.
+python3 -c 'import json, sys; raise SystemExit(json.load(open(sys.argv[1])).get("name") != sys.argv[2])' "${application_plan}" "${application_name}" 2>/dev/null ||
+   { echo "FAIL: application plan must name itself \"name\": \"${application_name}\"" >&2; exit 2; }
 
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \
@@ -71,7 +74,7 @@ exec "${launcher}" "${source_prodigy}" \
    "--internal-transport-profile=${internal_transport_profile}" \
    "--deploy-plan-json=${application_plan}" \
    "--deploy-container-zstd=${application_artifact}" \
-   --deploy-report-application=SerialUpgradeApp \
+   "--deploy-report-application=${application_name}" \
    --deploy-report-min-healthy=1 --deploy-report-min-target=1 --deploy-report-min-deployed=1 \
    --deploy-ping-port=19090 --deploy-ping-payload=ping --deploy-ping-expect=pong \
    "--mothership-plan-upgrade-target-bundle=${target_bundle}" \

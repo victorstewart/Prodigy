@@ -383,51 +383,8 @@ PYTEST
 
 [[ "${help}" == *'checkClusterProviderPlan [json|-|@path]'* ]]
 
-baseline_command=nametagSourceBaseline
-[[ "${help}" == *"${baseline_command} [mothership.nametag-source-baseline.v2 JSON path]"* ]]
-[[ "${help}" == *'v1 is readback-only'* ]]
-
-# A new baseline intent must persist and resume before missing-cluster
-# admission fails. This catches a second registry open while the first holds
-# the database lock, without contacting a control plane or provider.
-python3 - "${mothership_bin}" "${workdir}" "${baseline_command}" <<'PYBASELINE'
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-binary, directory, command = sys.argv[1:]
-directory = Path(directory)
-request = {
-    'operationUUID': '0x11',
-    'clusterName': 'missing-baseline-cluster',
-    'clusterUUID': '0x12',
-    'probeDeploymentID': (11 << 48) | 1,
-    'hotDeploymentID': (3 << 48) | 1,
-    'coldDeploymentID': (4 << 48) | 1,
-    'radarDeploymentID': (5 << 48) | 1,
-    'pulseDeploymentID': (2 << 48) | 1,
-    'truthDeploymentID': (10 << 48) | 1,
-    'deadlineSeconds': 900,
-}
-path = directory / 'source-baseline.json'
-env = dict(os.environ, PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(directory / 'baseline.tidesdb'))
-for schema, resumes, expected in (
-    ('mothership.nametag-source-baseline.v1', (False, False), 'new Nametag source baseline requires the single-shard protocol'),
-    ('mothership.nametag-source-baseline.v2', (False, True), 'record not found'),
-):
-    request['schema'] = schema
-    path.write_text(json.dumps(request))
-    for resumed in resumes:
-        result = subprocess.run([binary, command, str(path)], env=env,
-                                capture_output=True, text=True, timeout=15)
-        output = result.stdout + result.stderr
-        assert result.returncode != 0, output
-        response = json.loads(next(line for line in output.splitlines() if line.startswith('{"success":')))
-        assert response['success'] is False and response['resumed'] is resumed, response
-        assert response['failure'] == expected, response
-PYBASELINE
+# Mothership carries no application-specific population command.
+[[ "${help}" != *SourceBaseline* && "${help}" != *source-baseline* ]]
 
 # Named ACME accounts: the account commands parse strictly, create is
 # idempotent only for the identical contact, cluster requests reject an inline

@@ -24,8 +24,8 @@ Bootstrap loading precedence:
 
 Startup payload type:
 
-- packed `PRDPAR03` `ContainerParameters`, which names the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`
-- runtimes must reject both retired startup tags, `PRDPAR01` and `PRDPAR02`
+- packed `PRDPAR04` `ContainerParameters`, which names the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`
+- runtimes must reject every other startup tag
 
 Before processing live control frames, runtimes should seed local state from startup pairings and initial parameters.
 
@@ -43,7 +43,7 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - callback: `advertisementPairing`
 - `subscriptionPairing`
   - callback: `subscriptionPairing`
-  - note: both callbacks carry one pairing record: `activate`, `role`, `serviceShardGroup`, `peerShardGroup`, `port`, `secret`, `address`, `pairingToken` (transitional and opaque; applications must not read it) and `peerApplicationName`; a malformed body is rejected with no callback
+  - note: both callbacks carry one pairing record: `activate`, `role`, `serviceShardGroup`, `peerShardGroup`, `port`, `secret`, `address` and `peerApplicationName`; a malformed body is rejected with no callback
 - `resourceDelta`
   - callback: `resourceDelta`
   - note: only for a request with a new `delta_id`; a repeated request re-sends the latest answer instead, and an answer-phase frame is ignored

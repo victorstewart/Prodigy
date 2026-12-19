@@ -911,7 +911,16 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
 // election a majority of receipts suffices: a peer that never acknowledges,
 // such as a returning master refusing a divergent revision, cannot hold
 // recovery forever.
-static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false)
+//
+// A superseded authority ticket (an older generation refused for writer
+// capacity and retried) can still count as pending when the final receipt
+// arrives, so that pass stops on durability. Its drain owes no receipt and is
+// the last event: it must resume recovery, but not after the epoch moved and
+// not before every required receipt is present.
+enum class RetirementReceiptTicket : uint8_t { none, drainsAfterFinalReceipt, drainsBeforeFinalReceipt, drainsAfterEpochLoss };
+
+static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false,
+    RetirementReceiptTicket ticket = RetirementReceiptTicket::none)
 {
   ScopedFreshRing ring = {};
   StreamingTestBrain brain = {};
@@ -991,11 +1000,12 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
   suite.require(brain.authorityElectionRequired() == frontierElection,
                 "recovery_retirement_receipt_selects_election_mode");
 
-  // The recovered head is observable without scheduling: a pass that reaches
-  // the deployment loop records its unapplied DNS lease as a DNS wait.
+  // Both peers already have the plan. The DNS wait then observes the
+  // retirement authority gate independently of artifact replication.
   constexpr uint16_t applicationID = 63114;
   auto *head = new ApplicationDeployment();
   head->plan = makeDeploymentPlan(applicationID, 1);
+  for (const BrainView& peer : peers) head->brainBlobEchoPeerKeys.insert(peer.uuid);
   head->state = DeploymentState::none;
   const uint64_t deploymentID = head->plan.config.deploymentID();
   brain.deployments.insert_or_assign(deploymentID, head);
@@ -1029,18 +1039,233 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
     acknowledgement.transitionDigest.assign(authorityDigest);
     brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
   };
-  acknowledge(peers[0]);
-  if (frontierElection)
+  // The superseded ticket is an admitted write of an older generation that
+  // covers one request; settling it is the writer's durable receipt.
+  auto admitSupersededTicket = [&](uint64_t writeEpoch) {
+    Brain::MasterAuthorityCommitRequest request = {};
+    request.epoch = writeEpoch;
+    request.generation = brain.masterAuthorityRuntimeState.generation - 1;
+    brain.masterAuthorityCommitCovers.push_back(std::move(request));
+    brain.masterAuthorityCommitInFlight = true;
+    ++brain.masterAuthorityPersistencePending;
+  };
+  auto drainSupersededTicket = [&](uint64_t writeEpoch) {
+    brain.settleMasterAuthorityCommit(writeEpoch, brain.masterAuthorityRuntimeState.generation - 1,
+                                      BrainBase::RuntimePersistenceResult::durable);
+  };
+  if (ticket != RetirementReceiptTicket::none)
+  {
+    const uint64_t writeEpoch = brain.masterAuthorityEpoch;
+    admitSupersededTicket(writeEpoch);
+    acknowledge(peers[0]);
+    if (ticket == RetirementReceiptTicket::drainsBeforeFinalReceipt)
+    {
+      drainSupersededTicket(writeEpoch);
+      suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                       !brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_ticket_drain_without_every_receipt_stays_held");
+      acknowledge(peers[1]);
+      suite.expect(brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_resumes_on_final_receipt_after_ticket_drained");
+    }
+    else
+    {
+      acknowledge(peers[1]);
+      suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                       !brain.deploymentsWaitingForDNS.contains(deploymentID) &&
+                       brain.recoveryAwaitingRetirementAuthorityAck,
+                   "recovery_final_receipt_held_by_superseded_authority_ticket");
+      if (ticket == RetirementReceiptTicket::drainsAfterEpochLoss) brain.masterAuthorityEpoch += 1;
+      drainSupersededTicket(writeEpoch);
+      if (ticket == RetirementReceiptTicket::drainsAfterEpochLoss)
+        suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                         !brain.deploymentsWaitingForDNS.contains(deploymentID),
+                     "recovery_ticket_drain_after_epoch_loss_does_not_resume");
+      else
+        suite.expect(brain.masterAuthorityPersistencePending == 0 &&
+                         brain.deploymentsWaitingForDNS.contains(deploymentID) &&
+                         !brain.recoveryAwaitingRetirementAuthorityAck,
+                     "recovery_resumes_when_superseded_authority_ticket_drains");
+    }
+  }
+  else
+  {
+    acknowledge(peers[0]);
+    if (frontierElection)
+      suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                       brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_resumes_on_majority_receipt_under_frontier_election");
+    else
+      suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
+                   "recovery_stays_held_until_every_peer_receipt");
+    acknowledge(peers[1]);
     suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
                      brain.deploymentsWaitingForDNS.contains(deploymentID),
-                 "recovery_resumes_on_majority_receipt_under_frontier_election");
-  else
-    suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
-                 "recovery_stays_held_until_every_peer_receipt");
-  acknowledge(peers[1]);
-  suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
-                   brain.deploymentsWaitingForDNS.contains(deploymentID),
-               "recovery_resumes_on_final_peer_retirement_authority_receipt");
+                 "recovery_resumes_on_final_peer_retirement_authority_receipt");
+  }
+
+  brain.routableResourceLeaseRuntimeState.clear();
+  brain.deploymentsWaitingForDNS.clear();
+  brain.deploymentsByApp.erase(applicationID);
+  brain.deployments.erase(deploymentID);
+  delete head;
+  for (BrainView& peer : peers) brain.brains.erase(&peer);
+  thisBrain = savedBrain;
+  thisNeuron = savedNeuron;
+}
+
+// A promoted master's recovery pass can stop at a gate that later opens
+// without an event that re-enters recovery: an authority commit superseded by
+// a newer generation becomes durable silently, and a resumed rollout's end
+// owned every exec-fenced pass taken while it ran. Both must re-drive the
+// owed pass so restored deployments never stay in state none.
+static void testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  TestNeuron self = {};
+  BrainBase *savedBrain = thisBrain;
+  NeuronBase *savedNeuron = thisNeuron;
+  thisBrain = &brain;
+  thisNeuron = &self;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.ignited = true;
+  brain.nBrains = 3;
+  brain.masterAuthorityEpoch = 19;
+  brain.boottimens = 740'100'001;
+  brain.masterAuthorityRuntimeState.generation = 42;
+  brain.masterAuthorityRuntimeState.hasCompletedInitialMasterElection = true;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 42;
+  brain.recoveringPersistedNeuronInventory = false;
+  brain.hasAuthoritativeTopology = true;
+  brain.brainConfig.clusterUUID = uint128_t(0x7500);
+  self.uuid = uint128_t(0x7501);
+
+  const uint128_t brainUUIDs[3] = {self.uuid, uint128_t(0x7502), uint128_t(0x7503)};
+  for (uint128_t uuid : brainUUIDs)
+  {
+    ClusterMachine member = {};
+    member.uuid = uuid;
+    member.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(member);
+  }
+
+  bool fixtureReady = true;
+  Machine peerMachines[2] = {};
+  BrainView peers[2] = {};
+  ProdigyTransportTLSStream peerTransports[2] = {};
+  std::array<uint8_t, 32> peerPSK = {};
+  peerPSK.fill(0x75);
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    Machine& machine = peerMachines[index];
+    machine.uuid = brainUUIDs[index + 1];
+    machine.state = MachineState::healthy;
+    machine.isBrain = true;
+    BrainView& peer = peers[index];
+    peer.uuid = machine.uuid;
+    peer.machine = &machine;
+    peer.boottimens = 740'000'010 + index;
+    peer.ioGeneration = 1;
+    peer.transportEpoch = 1;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = true;
+    peer.isFixedFile = true;
+    peer.fslot = 62 + index;
+    peer.registrationFresh = true;
+    peer.existingMasterUUID = self.uuid;
+    reserveTransportStream(peer);
+    reserveTransportStream(peerTransports[index]);
+    fixtureReady = peer.beginTransportAEGIS(
+                       false, peerPSK.data(), "recovery-owed-redrive-peer"_ctv,
+                       self.uuid, peer.uuid) &&
+        peerTransports[index].beginTransportAEGIS(
+            true, peerPSK.data(), "recovery-owed-redrive-peer"_ctv,
+            peer.uuid, self.uuid) &&
+        completeTransportHandshake(peer, peerTransports[index]) && fixtureReady;
+    peer.containerRetirementCapabilityAcknowledged = true;
+    peer.containerRetirementCapabilityUUID = peer.uuid;
+    peer.containerRetirementCapabilityBootNs = peer.boottimens;
+    peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+    brain.brains.insert(&peer);
+  }
+  suite.require(fixtureReady, "recovery_owed_redrive_authenticates_brain_peers");
+
+  // Start with an already replicated plan so only the owed recovery pass
+  // can reach the DNS wait, without a new artifact receipt waking it.
+  constexpr uint16_t applicationID = 63115;
+  auto *head = new ApplicationDeployment();
+  head->plan = makeDeploymentPlan(applicationID, 1);
+  for (const BrainView& peer : peers) head->brainBlobEchoPeerKeys.insert(peer.uuid);
+  head->state = DeploymentState::none;
+  const uint64_t deploymentID = head->plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, head);
+  brain.deploymentsByApp.insert_or_assign(applicationID, head);
+  RoutableResourceLease dnsLease = {};
+  dnsLease.kind = RoutableResourceLeaseKind::dnsRecord;
+  dnsLease.owner.deploymentID = deploymentID;
+  dnsLease.dnsProvider = "cloudflare"_ctv;
+  dnsLease.dnsZone = "example.com"_ctv;
+  dnsLease.dnsName = "owed.example.com"_ctv;
+  dnsLease.dnsType = "a"_ctv;
+  dnsLease.dnsTTL = 300;
+  brain.routableResourceLeaseRuntimeState.push_back(dnsLease);
+
+  String serializedAuthority = {}, authorityDigest = {};
+  suite.require(brain.serializeCurrentMasterAuthorityTransition(serializedAuthority, authorityDigest),
+                "recovery_owed_redrive_serializes_current_authority");
+  for (BrainView& peer : peers)
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, authorityDigest);
+
+  auto acknowledgeCurrent = [&] {
+    String serialized = {}, digest = {};
+    if (!brain.serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+    for (BrainView& peer : peers)
+    {
+      brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+      ProdigyMasterAuthorityStateTransitionAck acknowledgement = {};
+      acknowledgement.generation = brain.masterAuthorityRuntimeState.generation;
+      acknowledgement.peerUUID = peer.uuid;
+      acknowledgement.peerBootNs = peer.boottimens;
+      acknowledgement.transitionDigest.assign(digest);
+      brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
+    }
+    return brain.containerRetirementAuthorityAcknowledged();
+  };
+  suite.require(acknowledgeCurrent(), "recovery_owed_redrive_peers_acknowledge_authority");
+  brain.deploymentsWaitingForDNS.clear();
+
+  // The authority snapshot is not durable: the pass stops and owes a retry.
+  brain.masterAuthorityRuntimeStateDurable = false;
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(brain.deploymentRecoveryOwed && !brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "recovery_owed_when_the_authority_snapshot_is_not_durable");
+  // The snapshot becomes durable without re-entering recovery.
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.redriveOwedDeploymentRecovery();
+  suite.expect(!brain.deploymentRecoveryOwed && brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "owed_recovery_is_redriven_once_its_silent_gate_clears");
+  brain.deploymentsWaitingForDNS.clear();
+  brain.redriveOwedDeploymentRecovery();
+  suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "completed_recovery_is_not_redriven");
+
+  // A resumed rollout's end re-enters recovery after its durable commit, so
+  // a still-closed gate records its own owner (here the peer receipts).
+  brain.updateSelfResumeActive = true;
+  brain.recoveryAwaitingRetirementAuthorityAck = false;
+  brain.finishInheritedUpgradeRolloutResume();
+  suite.expect(!brain.updateSelfResumeActive && brain.recoveryAwaitingRetirementAuthorityAck &&
+                   brain.recoveryAwaitingRetirementAuthorityAckEpoch == brain.masterAuthorityEpoch &&
+                   brain.deploymentRecoveryOwed,
+               "resumed_rollout_end_reenters_owed_recovery");
+  suite.expect(acknowledgeCurrent() && brain.deploymentsWaitingForDNS.contains(deploymentID) &&
+                   !brain.deploymentRecoveryOwed,
+               "resumed_rollout_end_recovery_completes_on_the_final_receipt");
 
   brain.routableResourceLeaseRuntimeState.clear();
   brain.deploymentsWaitingForDNS.clear();

@@ -13,6 +13,9 @@ then
    exit 77
 fi
 
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_dev_discombobulator_artifact_helpers.sh"
+report_application="$(prodigy_dev_harness_application_name "$(prodigy_dev_harness_application_id)")"
+
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 printf '{"wormholes":[{"routablePrefixUUID":"__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/public.plan.json"
@@ -53,13 +56,13 @@ expect_reject relay-without-wormhole "a public deployment endpoint requires the 
    --deploy-relay-plan-json="${work}/plain.plan.json" --deploy-relay-container-zstd="${work}/app.container.zst" \
    --enable-fake-ipv4-boundary=1 --deploy-public-endpoint=1 --deploy-ping-port=19090
 expect_reject unknown-report-state "--deploy-report-state must name a live DeploymentState" \
-   --deploy-report-application=HarnessApp.40 --deploy-report-state=DeploymentState::failed
+   --deploy-report-application="${report_application}" --deploy-report-state=DeploymentState::failed
 expect_reject report-state-without-application "--deploy-report-state requires --deploy-report-application" \
    --deploy-report-state=DeploymentState::running
 expect_reject unknown-report-deployment "--deploy-report-deployment must be primary, second, third or fourth" \
-   --deploy-report-application=HarnessApp.40 --deploy-report-deployment=fifth
+   --deploy-report-application="${report_application}" --deploy-report-deployment=fifth
 expect_reject report-deployment-and-version "--deploy-report-deployment requires --deploy-report-application and excludes --deploy-report-version-id" \
-   --deploy-report-application=HarnessApp.40 --deploy-report-deployment=second --deploy-report-version-id=7
+   --deploy-report-application="${report_application}" --deploy-report-deployment=second --deploy-report-version-id=7
 
 for function in upgrade_ingress_machine_uuid public_ingress_machine_uuid machine_index_for_uuid deployed_indices_from_report
 do

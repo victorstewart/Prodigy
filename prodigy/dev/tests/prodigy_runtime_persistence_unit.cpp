@@ -216,6 +216,11 @@ public:
   }
 };
 
+// Ring deadlines in this unit are hang guards, not latency budgets: each case
+// asserts its property (durable, ordered, released, read back) once the Ring
+// exits. On a loaded shared host one synced snapshot can take seconds.
+static constexpr uint64_t runtimePersistenceHangGuardMs = 60'000;
+
 static void reserveProjectionTransport(ProdigyTransportTLSStream& stream)
 {
   stream.rBuffer.reserve(8192);
@@ -584,7 +589,7 @@ static void testPersistentWriterPreservesTransportLifecycleSchema(TestSuite& sui
       ProdigyPersistentStateWriter::retainedBytesFor(snapshot) + 1048576, completed);
   const bool localQueued = writer->submitLocalBrainState(local, ProdigyPersistentStateWriter::retainedBytesFor(local) + 65536, completed);
   suite.expect(snapshotQueued && localQueued, "runtime_lifecycle_writer_admits_snapshot_and_local_projection");
-  ring.armDeadline(5000); Ring::start();
+  ring.armDeadline(runtimePersistenceHangGuardMs); Ring::start();
   suite.expect(!ring.timedOut && receipts == 2 && allDurable && writer->drainForExec(),
       "runtime_lifecycle_writer_commits_both_exact_durable_records");
   writer.reset(); io->stop(); ring.drainStoppedIO(); io.reset(); store.close();
@@ -1039,7 +1044,7 @@ static void testProductionPersistenceAPI(TestSuite& suite)
         if (ticks == 30) release = true;
         else if (ticks < 30) ring.armTick(5);
       };
-      ring.armTick(5); ring.armDeadline(5000);
+      ring.armTick(5); ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       release = true;
       suite.expect(!ring.timedOut && ticks == 30 && ownershipReceipts == 1 && snapshotReceipts == 1,
@@ -1099,7 +1104,7 @@ static void testProductionPersistenceAdmissionFromArtifactCompletion(TestSuite& 
       });
       receiptWasInline = receiptDelivered;
     }, [](std::exception_ptr) { Ring::exit = true; });
-    ring.armDeadline(1000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(queued && !ring.timedOut && artifactPublished && !receiptWasInline && receiptDelivered && durable && writer->drainForExec(),
                  "runtime_artifact_publish_completion_admits_production_snapshot_receipt");
@@ -1161,8 +1166,9 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
       suite.expect(admitted, "runtime_ordinary_snapshot_backpressure_fills_artifact_slots");
     }
 
-    // An exact operation remains terminal on capacity rejection; only the
-    // subsequent fire-and-forget snapshots share the one deferred retry.
+    // A busy writer is not a failure. A caller that needs a durable receipt
+    // waits for capacity (the shared bounded wait) and then gets a durable
+    // receipt; fire-and-forget snapshots share the one deferred retry.
     brain.persistLocalRuntimeStateAsync([&](bool durable) {
       exactReceipt = true;
       exactReceiptDurable = durable;
@@ -1171,18 +1177,23 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
     brain.persistLocalRuntimeStateAsync();
     brain.brainConfig.bootstrapSshUser.assign("coalesced-latest-snapshot"_ctv);
     brain.persistLocalRuntimeStateAsync();
-    suite.expect(exactReceipt && !exactReceiptDurable && snapshotWrites == 0 &&
+    suite.expect(!exactReceipt && snapshotWrites == 0 && brain.persistenceCapacityWaits.size() == 1 &&
                      brain.testPersistentSnapshotBuildCount() == 0,
                  "runtime_ordinary_snapshot_job_capacity_skips_snapshot_construction");
+    suite.expect(!exactReceipt, "runtime_ordinary_snapshot_busy_writer_is_not_a_failed_receipt");
     releaseFillers = true;
 
+    // Each tick after the fillers drain stands in for the heartbeat, which
+    // retries the deferred list on every beat in production.
     ring.tickAction = [&] {
-      if (fillersCompleted == ProdigyArtifactIO::maximumJobs && !retried)
+      if (fillersCompleted == ProdigyArtifactIO::maximumJobs)
       {
         retried = true;
         brain.retryDeferredPersistenceBackpressureContinuations();
       }
-      if (retried && snapshotWrites == 1 && havePersistedBrainSnapshot)
+      if (retried && exactReceipt && havePersistedBrainSnapshot && !writer->hasPending() &&
+          brain.persistenceCapacityWaits.empty() &&
+          persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("coalesced-latest-snapshot"_ctv))
       {
         Ring::exit = true;
         return;
@@ -1190,12 +1201,14 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
 
-    suite.expect(!ring.timedOut && exactReceipt && !exactReceiptDurable && retried &&
-                     snapshotWrites == 1 && havePersistedBrainSnapshot &&
-                     brain.testPersistentSnapshotBuildCount() == 1 &&
+    // The waiting receipt and the coalesced fire-and-forget retry each write
+    // at most once, and both carry the latest state.
+    suite.expect(!ring.timedOut && exactReceipt && exactReceiptDurable && retried &&
+                     snapshotWrites >= 1 && snapshotWrites <= 2 && havePersistedBrainSnapshot &&
+                     brain.testPersistentSnapshotBuildCount() == snapshotWrites &&
                      persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("coalesced-latest-snapshot"_ctv),
                  "runtime_ordinary_snapshot_backpressure_coalesces_one_latest_snapshot_after_retry");
   }
@@ -1275,7 +1288,8 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
       });
       const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
       suite.expect(receipts == 0 && snapshotWrites == 0 && brain.masterAuthorityPersistencePending == 1 &&
-                       brain.backpressuredMasterAuthorityCommits.size() == 1 && !brain.masterAuthorityRuntimeStateDurable,
+                       brain.persistenceCapacityWaits.size() == 1 && brain.masterAuthorityCommitCapacityWait != 0 &&
+                       !brain.masterAuthorityRuntimeStateDurable,
                    capacityTimeout ? "runtime_authority_commit_stall_waits_before_its_bound"
                          : "runtime_authority_commit_backpressure_waits_instead_of_failing");
       suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 500) && brain.weAreMaster,
@@ -1285,15 +1299,15 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
       {
         // The writer frees nothing. Age the wait past its bound; the heartbeat
         // owner must then report the commit failed.
-        for (auto& [ticket, waiting] : brain.backpressuredMasterAuthorityCommits)
+        for (auto& [ticket, waiting] : brain.persistenceCapacityWaits)
         {
           (void)ticket;
-          waiting.firstRefusalMs -= Brain::masterAuthorityCommitBackpressureLimitMs;
+          waiting.firstRefusalMs -= Brain::persistenceCapacityWaitLimitMs;
         }
-        brain.expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+        brain.expirePersistenceCapacityWaits(Time::msSinceBoot());
         suite.expect(receipts == 1 && !durable && snapshotWrites == 0 &&
                          brain.masterAuthorityPersistencePending == 0 &&
-                         brain.backpressuredMasterAuthorityCommits.empty() &&
+                         brain.persistenceCapacityWaits.empty() && !brain.masterAuthorityCommitInFlight &&
                          !brain.masterAuthorityRuntimeStateDurable,
                      "runtime_authority_commit_stalled_writer_reports_failure_at_its_bound");
       }
@@ -1328,7 +1342,7 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
         ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseWrite = true; // Also unblock the worker if the Ring deadline fired.
 
@@ -1351,11 +1365,157 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
                          havePersistedBrainSnapshot &&
                          persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("backpressured-authority-commit"_ctv) &&
                          brain.masterAuthorityPersistencePending == 0 &&
-                         brain.backpressuredMasterAuthorityCommits.empty() &&
+                         brain.persistenceCapacityWaits.empty() && !brain.masterAuthorityCommitInFlight &&
                          brain.masterAuthorityRuntimeStateDurable &&
                          brain.durableMasterAuthorityRuntimeStateGeneration == generation &&
                          brain.masterAuthorityRuntimeState.generation == generation,
                      "runtime_authority_commit_backpressure_persists_the_same_generation_when_capacity_returns");
+      }
+    }
+    writer.reset();
+    io->stop();
+    ring.drainStoppedIO();
+    io.reset();
+    (void)network.shutdown();
+    store.close();
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+  }
+}
+
+// A burst of authority changes coalesces: one snapshot write in flight, the
+// rest wait and share the next write, which carries the newest generation.
+// Every receipt still completes, in request order.
+static void testAuthorityCommitBurstCoalesces(TestSuite& suite)
+{
+  constexpr uint32_t burst = 20;
+  constexpr int64_t writeLatencyMs = 100;
+  for (const bool stall : {false, true})
+  {
+    PersistenceRing ring;
+    ScopedPersistentRoot root;
+    ProdigyPersistentStateStore store(root.path);
+    auto io = ProdigyArtifactIO::startOwned();
+    suite.expect(io != nullptr, "runtime_authority_commit_burst_worker_starts");
+    if (!io) return;
+
+    std::atomic<bool> holdFirst = true;
+    std::atomic<bool> firstStarted = false;
+    std::atomic<uint32_t> snapshotWrites = 0;
+    auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+        [&](auto& backing, auto& request) {
+          if (!request.writeSnapshot) return;
+          if (++snapshotWrites == 1)
+          {
+            firstStarted = true;
+            while (holdFirst.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(writeLatencyMs));
+          request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+          request.result.durable = request.result.snapshotDurable;
+          if (request.result.snapshotDurable)
+            request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+        });
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+    ProdigyHostControlNetwork network;
+    std::vector<uint32_t> order;
+    std::vector<bool> durable;
+    uint32_t writesAtNewestReceipt = 0;
+    uint64_t durableGenerationAtNewestReceipt = 0;
+    int64_t newestReceiptMs = 0;
+    {
+      ProdigyBrain brain(network, writer);
+      brain.brainConfig.clusterUUID = 0xA5530002ULL;
+      brain.weAreMaster = true;
+      brain.masterAuthorityRuntimeStateDurable = true;
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+
+      for (uint32_t index = 0; index < burst; ++index)
+      {
+        String user = {};
+        user.snprintf<"burst-{itoa}"_ctv>(uint64_t(index));
+        brain.brainConfig.bootstrapSshUser.assign(user);
+        brain.commitMasterAuthorityStateChangeAsync([&, index](bool result) {
+          order.push_back(index);
+          durable.push_back(result);
+          if (index + 1 == burst)
+          {
+            writesAtNewestReceipt = snapshotWrites.load();
+            durableGenerationAtNewestReceipt = brain.durableMasterAuthorityRuntimeStateGeneration;
+            newestReceiptMs = Time::msSinceBoot();
+          }
+        });
+        if (index == 0)
+        {
+          const int64_t until = Time::msSinceBoot() + 5'000;
+          while (!firstStarted.load() && Time::msSinceBoot() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      const uint64_t newestGeneration = brain.masterAuthorityRuntimeState.generation;
+      suite.expect(firstStarted.load() && snapshotWrites == 1 && order.empty() &&
+                       brain.masterAuthorityPersistencePending == burst &&
+                       brain.masterAuthorityCommitCovers.size() == 1 &&
+                       brain.masterAuthorityCommitQueue.size() == burst - 1,
+                   "runtime_authority_commit_burst_queues_behind_the_one_write_in_flight");
+
+      if (stall)
+      {
+        // The in-flight write was admitted and does not complete. The
+        // requests behind it fail at the bound, in order; the admitted one
+        // keeps waiting for its own write.
+        brain.expireMasterAuthorityCommits(Time::msSinceBoot() + Brain::persistenceCapacityWaitLimitMs);
+        bool inOrder = order.size() == burst - 1;
+        for (uint32_t index = 0; inOrder && index < order.size(); ++index) inOrder = order[index] == index + 1 && !durable[index];
+        suite.expect(inOrder && brain.masterAuthorityPersistencePending == 1 && brain.masterAuthorityCommitQueue.empty(),
+                     "runtime_authority_commit_queued_behind_an_incomplete_write_fails_in_order_at_its_bound");
+      }
+
+      const int64_t releasedMs = Time::msSinceBoot();
+      holdFirst = false;
+      ring.tickAction = [&] {
+        if (order.size() == burst)
+        {
+          Ring::exit = true;
+          return;
+        }
+        ring.armTick(1);
+      };
+      ring.armTick(1);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
+      Ring::start();
+
+      if (stall)
+      {
+        suite.expect(!ring.timedOut && order.size() == burst && order.back() == 0 && durable.back() &&
+                         snapshotWrites == 1 && brain.masterAuthorityPersistencePending == 0 &&
+                         !brain.masterAuthorityCommitInFlight,
+                     "runtime_authority_commit_admitted_write_still_settles_its_own_request");
+      }
+      else
+      {
+        bool inOrder = order.size() == burst;
+        for (uint32_t index = 0; inOrder && index < burst; ++index) inOrder = order[index] == index && durable[index];
+        std::printf("INFO: authority burst of %u: %u snapshot writes; newest durable %lld ms after release (write latency %lld ms)\n",
+                    burst, snapshotWrites.load(), static_cast<long long>(newestReceiptMs - releasedMs),
+                    static_cast<long long>(writeLatencyMs));
+        suite.expect(!ring.timedOut && snapshotWrites == 2, "runtime_authority_commit_burst_costs_at_most_two_snapshot_writes");
+        suite.expect(inOrder, "runtime_authority_commit_burst_settles_every_receipt_in_order");
+        suite.expect(writesAtNewestReceipt == 2 && durableGenerationAtNewestReceipt == newestGeneration &&
+                         havePersistedBrainSnapshot &&
+                         persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("burst-19"_ctv) &&
+                         brain.masterAuthorityRuntimeStateDurable &&
+                         brain.masterAuthorityPersistencePending == 0 &&
+                         !brain.masterAuthorityCommitInFlight,
+                     "runtime_authority_commit_burst_newest_is_durable_after_the_second_write");
+        // Two writes of writeLatencyMs each; a FIFO of one write per change
+        // takes burst writes.
+        suite.expect(newestReceiptMs - releasedMs < 2 * writeLatencyMs + (burst - 2) * writeLatencyMs / 2,
+                     "runtime_authority_commit_burst_newest_lands_within_two_snapshot_latencies");
       }
     }
     writer.reset();
@@ -1428,7 +1588,7 @@ static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite&
     // The authority commit owner holds the staged checkpoint until capacity
     // returns, exactly as it would an admitted write still in flight.
     suite.expect(!completionCalled && brain.masterAuthorityPersistencePending == 1 &&
-                     brain.backpressuredMasterAuthorityCommits.size() == 1 &&
+                     brain.persistenceCapacityWaits.size() == 1 && brain.masterAuthorityCommitCapacityWait != 0 &&
                      brain.updateSelfWorkerFailure.empty(),
                  "runtime_local_recovery_backpressure_defers_without_terminal_failure");
     releaseFillers = true;
@@ -1442,7 +1602,7 @@ static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite&
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(!ring.timedOut && retryDispatched && completionCalled && recoveryDurable &&
                      snapshotWrites == 1 && brain.recoveringPersistedNeuronInventory &&
@@ -1569,7 +1729,7 @@ static void testProductionACMELineageByteBackpressureRecoversAndRestores(TestSui
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
 
     const auto& durable = brain.masterAuthorityRuntimeState.publicTlsCertificates[0];
@@ -1808,7 +1968,7 @@ static void testProductionTopologySnapshotOverlap(TestSuite& suite)
         if (!ordinaryReceipt || (failureMode == 0 && !durableReplayReceipt)) ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseFirst = true;
 
@@ -1977,7 +2137,7 @@ static void testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactL
         ring.armTick(1);
       };
       ring.armTick(1);
-      ring.armDeadline(3000);
+      ring.armDeadline(runtimePersistenceHangGuardMs);
       Ring::start();
       releaseFillers = true;
 
@@ -2100,7 +2260,7 @@ static void testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(Te
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     releaseFillers = true;
 
@@ -2200,7 +2360,7 @@ static void testBundleExecPersistsResetRuntimeCoordinator(TestSuite& suite)
         Ring::exit = true;
       });
     });
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     suite.expect(!ring.timedOut && completionCalled && completionDurable && writer->drainForExec(),
                  "runtime_exec_snapshot_and_local_projection_drain_before_exec");
@@ -2307,7 +2467,7 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
       ring.armTick(1);
     };
     ring.armTick(1);
-    ring.armDeadline(3000);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
     Ring::start();
     releaseCompeting = true;
     suite.expect(!ring.timedOut && sawDeferral && retried && competingDurable && prepareCalled && prepareDurable &&
@@ -2739,7 +2899,7 @@ static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
                    std::strstr(brain.updateSelfWorkerFailure.c_str(), "category=authenticated-upload-set-mismatch") != nullptr,
                "runtime_stateupload_inventory_bundle_recovery_forwards_reason_without_checkpoint");
 
-  // Reproduce the EWR reservation: it has never acquired a runtime fragment.
+  // Reproduce a reservation that has never acquired a runtime fragment.
   // Diagnostics must explain the blocker without exempting it from admission.
   unmatched.state = ContainerState::planned;
   unmatched.fragment = 0;
@@ -4502,6 +4662,7 @@ int main(void)
       std::strcmp(only, "authority-commit-backpressure") == 0)
   {
     testAuthorityCommitWaitsOutWriterBackpressure(suite);
+    testAuthorityCommitBurstCoalesces(suite);
     std::printf("AUTHORITY_COMMIT_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -4556,6 +4717,7 @@ int main(void)
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
   testAuthorityCommitWaitsOutWriterBackpressure(suite);
+  testAuthorityCommitBurstCoalesces(suite);
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);

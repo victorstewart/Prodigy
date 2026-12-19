@@ -1659,6 +1659,9 @@ public:
   {
     // Removing the whole deployment leaves no member to drain behind.
     if (owner.state == DeploymentState::decommissioning && owner.next == nullptr) return false;
+    // A replica withdrawn from the new-flow rings was already closed on every
+    // other router as at destroy, and no publication can reopen it to drain.
+    if (container.switchboardAdmissionWithheld) return false;
     return owner.plan.config.type == ApplicationType::stateless &&
            std::any_of(container.wormholes.begin(), container.wormholes.end(),
                [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP || w.layer4 == IPPROTO_UDP; });
@@ -4479,6 +4482,7 @@ private:
   bool containerWormholeRoutesApplied(const ContainerView *container) const
   {
     if (container == nullptr) return false;
+    if (container->switchboardAdmissionWithheld) return false;
     if (plan.wormholes.empty() && container->wormholes.empty()) return true;
     return container->wormholeRuntimeRevision.size() == 64 &&
         container->wormholeRuntimePendingMachines.empty() &&
@@ -4536,20 +4540,8 @@ private:
     if (isDecommissioning()) rollForward();
   }
 
-  // A restore held on route receipts is bounded. Past limitMs the remaining
-  // wait is a router that cannot answer (its control stream is down; such a
-  // router is neither retried nor failed). Report every member and router
-  // still unconfirmed as an error and restore running: the deployment served
-  // before, and killing a healthy member cannot help, since its replacement
-  // would wait on the same router. Those routes stay pending and are replayed
-  // when the router's stream returns; a router that is retired clears them.
-  bool expireRestoredRunningRouteWait(int64_t nowMs, int64_t limitMs)
+  void appendUnconfirmedWormholeRoutes(String& message) const
   {
-    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
-        nowMs - restoredRunningAwaitingSinceMs < limitMs) return false;
-    String message = {};
-    message.snprintf<"restored running after {itoa} ms without confirmed wormhole routes"_ctv>(
-        uint64_t(nowMs - restoredRunningAwaitingSinceMs));
     for (ContainerView *container : containers)
     {
       if (container == nullptr || container->state != ContainerState::healthy ||
@@ -4570,6 +4562,46 @@ private:
       }
       message.append(member);
     }
+  }
+
+  // A new rollout cannot claim success without every route. End the
+  // rollout, leaving the healthy member alive and its routes owed. A
+  // reconnect may reset the router's retries but never this deadline.
+  void expireRolloutRouteWait(int64_t nowMs, int64_t limitMs)
+  {
+    if ((state != DeploymentState::deploying && state != DeploymentState::canaries) ||
+        operatorCancellationOwnsTransition || (previous == nullptr &&
+        thisBrain->deploymentMayHaveServed(plan.config.deploymentID()))) return;
+    for (ContainerView *container : containers)
+    {
+      if (!awaitsContainerWormholeRoutes(container) || container->wormholeRuntimeAwaitingSinceMs < 0 ||
+          nowMs - container->wormholeRuntimeAwaitingSinceMs < limitMs) continue;
+      String message = {};
+      message.snprintf<"rollout failed after {itoa} ms without confirmed wormhole routes"_ctv>(
+          uint64_t(nowMs - container->wormholeRuntimeAwaitingSinceMs));
+      appendUnconfirmedWormholeRoutes(message);
+      state = DeploymentState::failed;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+      std::fprintf(stderr, "brain deployment %llu: %.*s\n", (unsigned long long)plan.config.deploymentID(),
+                   int(message.size()), reinterpret_cast<const char *>(message.data()));
+      // The member still owns its endpoints. Retain the leases until its
+      // lifecycle owner retires it, even if the missing router reconnects.
+      thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(), message,
+                                  generateReport(), true);
+      return;
+    }
+  }
+
+  // A restored deployment has already served. Report any unconfirmed
+  // routers and restore running while the missing routes remain owed.
+  bool expireRestoredRunningRouteWait(int64_t nowMs, int64_t limitMs)
+  {
+    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
+        nowMs - restoredRunningAwaitingSinceMs < limitMs) return false;
+    String message = {};
+    message.snprintf<"restored running after {itoa} ms without confirmed wormhole routes"_ctv>(
+        uint64_t(nowMs - restoredRunningAwaitingSinceMs));
+    appendUnconfirmedWormholeRoutes(message);
     // Always compiled: an operator-visible failure, not a diagnostic.
     std::fprintf(stderr, "brain deployment wormhole route wait expired deploymentID=%llu: %.*s\n",
                  (unsigned long long)plan.config.deploymentID(), int(message.size()),
@@ -4854,8 +4886,7 @@ public:
     }
     // neverShard is itself the immutable one-group declaration.  It is not a
     // missing topology and does not use horizontal scalers to decide its
-    // cardinality; preserve it for fixed all-master databases such as Pulse
-    // and Radar.  Global writers take their separate membership path above.
+    // cardinality; preserve it for fixed all-master databases.  Global writers take their separate membership path above.
     if (plan.stateful.neverShard)
     {
       return 1;
@@ -10404,13 +10435,33 @@ public:
     nHealthySurge = actualHealthySurge;
   }
 
+  // Promotion can index a durable first plan before every peer has its
+  // artifact. A recovered runtime or a prior serving decision already owns
+  // its lifecycle, even when its current inventory is empty.
+  bool recoveredFirstLaunchNeedsReplication(const BrainBase& brain) const
+  {
+    // A stale suspension or queued placement is not evidence that a member
+    // was launched. Late inventory or an active scheduler owns recovery.
+    return previous == nullptr && state == DeploymentState::none &&
+           plan.config.type != ApplicationType::task && containers.empty() &&
+           waitingOnContainers.empty() && currentlyExecutingWork == nullptr &&
+           schedulingStack.execution == nullptr && retiredSchedulingExecution == nullptr &&
+           schedulingStack.waiters.empty() && canaryStack == nullptr &&
+           !waitingOnCompactions && !consumingSchedulingExecution &&
+           !brain.deploymentMayHaveServed(plan.config.deploymentID()) &&
+           !brain.statefulServingDecisionExists(plan.config.deploymentID()) &&
+           brain.deploymentIsIndexedApplicationChainMember(this);
+  }
+
   // Reconcile pending work and close target deficits after master/brain recovery.
   void recoverAfterReboot(void)
   {
     // Every path that leaves recovery unfinished still re-awaits the launches
     // this master must judge and arms their timer: none waits for a later
     // recheck that may never come.
-    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID()))
+    // Machine readiness can also enter here directly, outside the inventory sweep.
+    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
+        (recoveredFirstLaunchNeedsReplication(*thisBrain) && !thisBrain->ensureDeploymentReplication(this)))
     {
       restoreLateLaunchHealthWaiters();
       return;
@@ -10535,8 +10586,12 @@ public:
 
         // A restored inventory may retain its healthy container report without
         // retaining the per-Neuron switchboard map. Requeue the existing
-        // revisioned operation so routing readiness remains ACK-gated.
-        if (plan.isStateful == false || !plan.wormholes.empty())
+        // revisioned operation so routing readiness remains ACK-gated. A
+        // merely scheduled replica has not proven health: publishing it would
+        // admit it to other machines' new-flow rings, which only
+        // containerIsHealthy may do.
+        if (container->state == ContainerState::healthy &&
+            (plan.isStateful == false || !plan.wormholes.empty()))
         {
           thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
         }
@@ -10660,6 +10715,15 @@ public:
   uint32_t brainEchos = 0; // we wait until both brains echo that they have the deployment blob when one is required
   bytell_hash_set<uint128_t> brainBlobQueuedPeerKeys = {};
   bytell_hash_set<uint128_t> brainBlobEchoPeerKeys = {};
+  // Master-only and in memory: the bounded wait for every authoritative Brain
+  // peer's durable blob receipt. A new master restarts this wait.
+  class BrainReplicationAttempt {
+  public:
+    int64_t lastAttemptMs = 0;
+    uint32_t attempts = 0;
+  };
+  int64_t brainReplicationWaitStartedMs = 0;
+  bytell_hash_map<uint128_t, BrainReplicationAttempt> brainReplicationAttempts = {};
 
   void cancelDeploymentWork(DeploymentWork *meta)
   {
@@ -13333,16 +13397,31 @@ public:
                  unsigned(nHealthyCanary),
                  unsigned(nHealthySurge));
 #endif
-      clearEquivalentHealthyWaiters(container);
       // Duplicate healthy notifications can occur across reconnect races.
       // Keep existing pairings warm without replaying state transitions/counters.
       container->replayActivePairingsToSelf();
+      if (container->switchboardAdmissionWithheld)
+      {
+        // A current process proved healthy after its replica was withdrawn
+        // from the new-flow rings (machine loss or Neuron replacement):
+        // this is the one place it is re-admitted.
+        container->switchboardAdmissionWithheld = false;
+        if (plan.isStateful == false || !plan.wormholes.empty())
+        {
+          thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
+          containerWormholeRoutesSettled(container);
+        }
+        return;
+      }
+      clearEquivalentHealthyWaiters(container);
       return;
     }
 
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    // Health is the only re-admission into other machines' new-flow rings.
+    container->switchboardAdmissionWithheld = false;
     // From its first healthy report on, every launch of this member must
     // recover rather than start empty.
     container->initialEmptyStoreAuthorized = false;
@@ -14338,7 +14417,7 @@ public:
       destructContainer(container);
       containerDestroyed(container, failedBeforeDeployHealthy);
 
-      // Radar and Pulse are fixed three-replica all-master graphs. If a
+      // Fixed (neverShard) all-master graphs keep a constant replica count. If a
       // retained runtime cannot be restarted, retire that exact slot and let
       // ordinary placement construct a fresh same-deployment replica. Its
       // construction strategy is seeding, so it cannot advertise healthy

@@ -386,7 +386,6 @@ mod tests
          port: 3210,
          secret: U128 { bytes: [0x31; 16] },
          address: U128 { bytes: [0x41; 16] },
-         pairing_token: 0x5566_0000_0000_3003,
          peer_application_name: "Gateway".into(),
       }
    }
@@ -401,7 +400,6 @@ mod tests
          port: 8123,
          secret: U128 { bytes: [0x51; 16] },
          address: U128 { bytes: [0x61; 16] },
-         pairing_token: 0x6677_0000_0000_4004,
          peer_application_name: "Inventory".into(),
       }
    }
@@ -442,7 +440,6 @@ mod tests
    {
       let session = AegisSession {
          secret: U128 { bytes: [0x71; 16] },
-         pairing_token: 0x7788_0000_0000_5005,
          role: AegisRole::Subscriber,
       };
       let mut advertiser = AegisStream::with_session(session);

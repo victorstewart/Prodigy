@@ -3,6 +3,7 @@
 #include <sys/un.h>
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 // Container half of the in-place vertical round trip: the resourceDelta
 // request Neuron forwards after it resizes the container, and the container's
@@ -28,7 +29,8 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
 {
   acknowledged = false;
   appliedMemoryMB = 0;
-  char path[] = "/tmp/prodigy-resource-delta-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-resource-delta-XXXXXX");
+  char *path = pathTemplate.data();
   if (::mkdtemp(path) == nullptr) return false;
   String socketPath = {};
   socketPath.assign(path);
@@ -263,11 +265,11 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
     if (!suite.require(deployment.containers.size() == 7 && brain.containers.contains(replacement) &&
                        !frames(3, NeuronTopic::spinContainer) && charged(2 - step), "sequential_move_one_indexed_slot")) return;
     const auto app = deployment.plan.config.applicationID;
-    const bool cold = app == MeshRegistry::Cold::applicationID;
-    const auto client = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::clients : MeshRegistry::Hot::clients, step);
-    const auto seed = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::seeding : MeshRegistry::Hot::seeding, step);
+    const bool cold = app == TestMesh::ShardedB::applicationID;
+    const auto client = MeshServices::constrainPrefixToGroup(cold ? TestMesh::ShardedB::clients : TestMesh::ShardedA::clients, step);
+    const auto seed = MeshServices::constrainPrefixToGroup(cold ? TestMesh::ShardedB::seeding : TestMesh::ShardedA::seeding, step);
     auto *staged = brain.containers.at(replacement);
-    suite.expect((cold || app == MeshRegistry::Hot::applicationID) &&
+    suite.expect((cold || app == TestMesh::ShardedA::applicationID) &&
                      restored.runtimeState.statefulServingAuthorities.front().applicationID == app &&
                      staged->applicationID == app && staged->deploymentID == id && staged->shardGroup == step &&
                      staged->subscriptions.contains(seed) && brain.containers.contains(uuid) &&

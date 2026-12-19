@@ -6051,7 +6051,11 @@ int main(void)
     brain.decommissionMachine(machine);
     suite.expect(brain.machines.contains(machine) == false && brain.retiringMachinesByNeuron.contains(&machine->neuron),
                  "machine_decommission_fence_failure_quarantines_logically");
-    suite.expect(Ring::socketIsClosing(&machine->neuron) == false && brain.machineRetirementFenceCreateCalls == 2,
+    // Every attempt so far hit an injected failure. How many attempts the
+    // decommission makes depends on how many retirement receipts it sees
+    // before it returns; the retries below are what this case proves.
+    suite.expect(Ring::socketIsClosing(&machine->neuron) == false && brain.machineRetirementFenceCreateCalls >= 1 &&
+                     brain.machineRetirementFenceCreateCalls <= 2,
                  "machine_decommission_fence_failure_defers_physical_close");
 
     ApplicationDeployment unrelatedDeployment = {};
@@ -6059,7 +6063,11 @@ int main(void)
     unrelatedDeployment.nSuspended = 1;
     brain.deployments.insert_or_assign(unrelatedDeployment.plan.config.deploymentID(), &unrelatedDeployment);
 
-    brain.testReapRetiringMachines();
+    for (uint32_t attempt = 0; attempt < 3 && Ring::socketIsClosing(&machine->neuron) == false; ++attempt)
+    {
+      brain.testReapRetiringMachines();
+    }
+    // Two injected failures, then the fence that closes it.
     suite.expect(Ring::socketIsClosing(&machine->neuron) && brain.machineRetirementFenceCreateCalls == 3,
                  "machine_decommission_fence_failure_retries_close");
 
@@ -6567,6 +6575,10 @@ int main(void)
     bool known = true;
     const String blind = Brain::remoteBootstrapStopCommand("unit-unknown:22"_ctv, String(), known);
     suite.expect(known == false && blind.equals("systemctl stop prodigy"_ctv), "bootstrap_stop_without_an_instance_is_left_to_the_gate");
+    // Registration started the Brain's artifact I/O, whose raw wake poll
+    // stays tracked until its cancel completes. Reap it before ScopedRing
+    // shuts the ring down, as the exec path does.
+    suite.expect(quiesceBrainArtifactIOForTest(brain), "bootstrap_stop_gate_quiesces_artifact_io");
     brain.neurons.erase(&machine.neuron);
     brain.machinesByUUID.erase(machine.uuid);
     brain.machines.erase(&machine);
@@ -6638,6 +6650,7 @@ int main(void)
     {
       suite.expect(false, "brain_neuron_registration_skips_active_neuron_socket_expectations");
     }
+    suite.expect(quiesceBrainArtifactIOForTest(brain), "brain_neuron_registration_quiesces_artifact_io");
 
     brain.neurons.erase(&machine.neuron);
     brain.machinesByUUID.erase(machine.uuid);
@@ -7275,11 +7288,29 @@ int main(void)
       suite.expect(acceptedSlot >= 0, "brain_close_handler_stale_accepted_close_after_reaccept_adopts_fixed_slot");
       if (acceptedSlot >= 0)
       {
+        // A coordinator collecting bundle echoes issued this peer its bundle
+        // on the stream the accepted replacement retires; another peer's issue
+        // rides its own stream.
+        const uint128_t peerKey = brain.testUpdateSelfPeerTrackingKey(peer);
+        const uint128_t otherPeerKey = uint128_t(0x22999);
+        brain.updateSelfState = TestBrain::UpdateSelfState::waitingForBundleEchos;
+        brain.updateSelfBundleIssuedPeerKeys.insert(peerKey);
+        brain.updateSelfBundleIssuedPeerKeys.insert(otherPeerKey);
+        brain.updateSelfRelinquishIssuedPeerKeys.insert(peerKey);
+
         brain.testAcceptHandler(&brain.brainSocket, acceptedSlot);
         const uint32_t closingEpoch = peer->transportEpoch;
         suite.expect(brain.pendingAcceptedBrainSlots.contains(peer) && peer->fslot < 0, "brain_close_handler_stale_accepted_close_after_reaccept_stages_replacement_until_close");
 
         brain.testCloseHandler(peer);
+        suite.expect(peerKey != 0 && brain.updateSelfBundleIssuedPeerKeys.contains(peerKey) == false,
+                     "brain_close_handler_staged_accepted_replacement_reissues_bundle_the_retired_stream_carried");
+        suite.expect(brain.updateSelfRelinquishIssuedPeerKeys.contains(peerKey) == false,
+                     "brain_close_handler_staged_accepted_replacement_reissues_relinquish_the_retired_stream_carried");
+        suite.expect(brain.updateSelfBundleIssuedPeerKeys.contains(otherPeerKey),
+                     "brain_close_handler_staged_accepted_replacement_keeps_other_peers_bundle_issued");
+        brain.updateSelfState = TestBrain::UpdateSelfState::idle;
+        brain.updateSelfBundleIssuedPeerKeys.clear();
 
         const int replacementFslot = peer->fslot;
         suite.expect(peer->connected, "brain_close_handler_stale_accepted_close_after_reaccept_keeps_replacement_connected");

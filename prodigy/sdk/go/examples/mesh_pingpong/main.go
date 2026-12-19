@@ -10,7 +10,7 @@ import (
 	"os"
 	"time"
 
-	neuronhub "github.com/victorstewart/prodigy/sdk/go"
+	neuronhub "github.com/victorstewart/prodigy/prodigy/sdk/go/v2"
 )
 
 // The advertiser's application name, as its deployment plan declares it. The

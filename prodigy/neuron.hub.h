@@ -38,14 +38,8 @@ public:
   // subscriber's application; the subscriber hears from the advertiser's.
   virtual void advertisementPairing(const ProdigyPairingFrame& pairing) {} // sent to advertiser
   virtual void subscriptionPairing(const ProdigyPairingFrame& pairing) {} // sent to subscriber
-  // TRANSITIONAL numeric bridge, removed in P2 together with pairingToken: the
-  // same pairing keyed by its opaque token, so a hub can convert its call
-  // sites one at a time.  New code must use the name-and-role callbacks.
-  virtual void numericAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, bool activate) {}
-  virtual void numericSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, uint16_t port, bool activate) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
-  virtual bool statefulStoreSourceBaseline(const ProdigyStatefulStoreSourceBaselineEnvelope&) { return false; }
   // Another member of this application is permanently retired. Return true
   // once it is durably applied and the hub acknowledges it; otherwise call
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
@@ -664,8 +658,10 @@ public:
 
   void acknowledgeCredentialsRefresh(const TlsResumptionApplyAck& result)
   {
+    CredentialApplyAck ack;
+    ack.resumptionResults = result.results;
     String payload;
-    if (ProdigyWire::serializeTlsResumptionApplyAck(payload, result))
+    if (ProdigyWire::serializeCredentialApplyAck(payload, ack))
     {
       (void)queuePackedFrame(ContainerTopic::credentialsRefresh, payload);
     }
@@ -711,17 +707,6 @@ public:
   void publishStatistics(const MetricPairs& metricPairs)
   {
     (void)queueStatisticsFrame(metricPairs);
-  }
-
-  bool publishStatefulStoreSourceBaselineReceipt(const ProdigyStatefulStoreSourceBaselineEnvelope& envelope)
-  {
-    if (!prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-        envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::receipt ||
-        envelope.receipt.localContainerUUID != parameters.uuid ||
-        envelope.receipt.probeDeploymentID != parameters.deploymentID) return false;
-    String encoded = {};
-    return BitseryEngine::serialize(encoded, envelope) && encoded.size() <= 4096 &&
-        queuePackedFrame(ContainerTopic::statefulStoreSourceBaseline, encoded);
   }
 
   // ContainerTopic::recoveryProgress: a forward-only recovery value. While it
@@ -852,12 +837,10 @@ public:
           if (topic == ContainerTopic::advertisementPairing)
           {
             target->advertisementPairing(pairing);
-            target->numericAdvertisementPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.activate);
           }
           else
           {
             target->subscriptionPairing(pairing);
-            target->numericSubscriptionPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.port, pairing.activate);
           }
           break;
         }
@@ -926,18 +909,6 @@ public:
             target->credentialsRefresh(delta);
           }
 
-          break;
-        }
-      case ContainerTopic::statefulStoreSourceBaseline:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {};
-          if (args == terminal && BitseryEngine::deserializeSafe(encoded, envelope) &&
-              prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) &&
-              (envelope.direction == ProdigyStatefulStoreSourceBaselineDirection::execute ||
-               envelope.direction == ProdigyStatefulStoreSourceBaselineDirection::query) &&
-              envelope.command.probeDeploymentID == parameters.deploymentID)
-            (void)target->statefulStoreSourceBaseline(envelope);
           break;
         }
       case ContainerTopic::statefulMemberRetired:

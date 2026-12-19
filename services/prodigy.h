@@ -170,20 +170,15 @@ constexpr uint16_t applicationID = 1;
 constexpr uint64_t resolver = MeshServices::generateStatelessService(applicationID, 1);
 } // namespace DNS
 
-// A supplied manifest replaces the standalone compatibility export. The
-// export is generated from the application owner's manifest. Copy it byte
-// for byte when updating the compatibility baseline. Never edit it by hand.
-// The manifest is a repeatable include without an include guard. Each
-// application precedes its roles. Only declared roles become legacy keys.
-#ifdef PRODIGY_MESH_PRESET_MANIFEST
-#define PRODIGY_MESH_ACTIVE_PRESETS PRODIGY_MESH_PRESET_MANIFEST
-#else
-#define PRODIGY_MESH_ACTIVE_PRESETS "mesh.presets.compat.inc"
-#endif
-
+// Prodigy names no application of its own beyond DNS. An application owner
+// may supply its manifest through PRODIGY_MESH_PRESET_MANIFEST; Mothership and
+// the Brain otherwise learn every name from the cluster's reservations. The
+// manifest is a repeatable include without an include guard. Each application
+// precedes its roles.
 // A repeated identifier or numeric reservation must fail at compile time,
 // before a map insertion could silently overwrite an earlier reservation.
 template <uint16_t> struct ReservedApplicationID;
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
 #define PRODIGY_MESH_APPLICATION(app, id) \
   static_assert((id) > DNS::applicationID && (id) <= UINT16_MAX); \
   template <> struct ReservedApplicationID<id> {}; \
@@ -192,31 +187,10 @@ template <uint16_t> struct ReservedApplicationID;
   namespace app { \
   constexpr uint64_t role = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::role); \
   }
-// The baseline probe is an operation identity. It does not reserve a mesh
-// name or publish a service. Mesh-only manifests inherit the standalone ID.
-#define PRODIGY_BASELINE_PROBE(id) \
-  static_assert((id) > DNS::applicationID && (id) <= UINT16_MAX); \
-  constexpr uint16_t sourceBaselineProbeID{id};
-#include PRODIGY_MESH_ACTIVE_PRESETS
-#undef PRODIGY_MESH_ROLE
-#undef PRODIGY_MESH_APPLICATION
-// A mesh-only manifest inherits the codec's fallback ID without setting
-// aside an application number in its own allocation space.
-#ifdef PRODIGY_BASELINE_PROBE_PRESENT
-// Only an explicitly selected probe must be disjoint from mesh presets.
-// Reuse the manifest's duplicate-ID check without publishing a probe name.
-template <> struct ReservedApplicationID<sourceBaselineProbeID> {};
-constexpr bool sourceBaselineProbeDeclared = true;
-#else
-constexpr bool sourceBaselineProbeDeclared = false;
-#define PRODIGY_MESH_APPLICATION(app, id)
-#define PRODIGY_MESH_ROLE(app, role)
-#include "mesh.presets.compat.inc"
+#include PRODIGY_MESH_PRESET_MANIFEST
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
 #endif
-#undef PRODIGY_BASELINE_PROBE_PRESENT
-#undef PRODIGY_BASELINE_PROBE
 
 static inline uint16_t getGroup(uint64_t service)
 {
@@ -233,11 +207,13 @@ static inline bytell_hash_map<String, uint64_t> serviceMappings = [](void) -> au
 
   mappings["MeshRegistry::DNS::resolver"] = DNS::resolver;
 
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
 #define PRODIGY_MESH_APPLICATION(app, id)
 #define PRODIGY_MESH_ROLE(app, role) mappings["MeshRegistry::" #app "::" #role] = app::role;
-#include PRODIGY_MESH_ACTIVE_PRESETS
+#include PRODIGY_MESH_PRESET_MANIFEST
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
+#endif
 
   return mappings;
 }();
@@ -245,12 +221,13 @@ static inline bytell_hash_map<String, uint64_t> serviceMappings = [](void) -> au
 static inline bytell_hash_map<String, uint16_t> applicationIDMappings = [](void) -> auto {
   bytell_hash_map<String, uint16_t> mappings;
   mappings["DNS"_ctv] = DNS::applicationID;
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
 #define PRODIGY_MESH_APPLICATION(app, id) mappings[#app] = app::applicationID;
 #define PRODIGY_MESH_ROLE(app, role)
-#include PRODIGY_MESH_ACTIVE_PRESETS
+#include PRODIGY_MESH_PRESET_MANIFEST
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
-#undef PRODIGY_MESH_ACTIVE_PRESETS
+#endif
   return mappings;
 }();
 

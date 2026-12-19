@@ -36,7 +36,7 @@
 2. Deployment TLS config parsing exists but is fail-closed and not represented in plan schema.
 3. Container boot parameters do not include TLS or API secret material.
 4. Container runtime topics do not include credential refresh and ack semantics.
-5. Application server consumes hardcoded cert paths and hardcoded Telnyx bearer token.
+5. Application server consumes hardcoded cert paths and a hardcoded third-party API bearer token.
 6. Application server has TLS write helper (`tlsIdentityReceived`) but no control-plane path invoking it.
 7. TCP and QUIC TLS contexts are initialized once with no formal hot-reload flow.
 8. No persisted per-`applicationID` TLS vault factory abstraction exists.
@@ -385,7 +385,7 @@
 | Duration estimate | 5 to 8 days |
 | Dependencies | Phase 3, Phase 4 |
 | Code areas | `application/application.server.cpp`, the retired nonblocking H2 client, `application/quic.clientHub.h`, `application/tcp.clientHub.h`, `networking/tls.h` |
-| Tasks | Add app-local credential manager map keyed by name and generation. Feed it from boot bundle and runtime deltas. Replace Telnyx hardcoded bearer with lookup `telnyx_bearer`. Replace inbound TLS file path constants with identity `inbound_server_tls`. Replace APNS path assumptions with identity `apns_client_tls`. |
+| Tasks | Add app-local credential manager map keyed by name and generation. Feed it from boot bundle and runtime deltas. Replace the hardcoded third-party API bearer with lookup `telnyx_bearer`. Replace inbound TLS file path constants with identity `inbound_server_tls`. Replace APNS path assumptions with identity `apns_client_tls`. |
 | Deliverables | App server consumes credentials by logical name only |
 | Exit criteria | No hardcoded API key literals and no hardcoded TLS identity selection |
 | Rollback | Keep current literals behind fallback env flag for emergency rollback only |
@@ -411,7 +411,7 @@
 | Code areas | the retired nonblocking H2 client, application operations that construct outbound requests |
 | Tasks | Bind outbound auth header population to credential manager lookup per request. Implement APNS client TLS context refresh path. Add provider-specific adapters for token formats. When `MothershipTopic::upsertApiCredentialSet` updates material, publish runtime push to target containers and verify apply ack. Ensure stale in-flight requests complete with previous generation safely. |
 | Deliverables | Outbound auth and outbound TLS refresh without restart |
-| Exit criteria | Telnyx and APNS credential rollovers succeed in live canary |
+| Exit criteria | Third-party API and APNS credential rollovers succeed in live canary |
 | Rollback | Keep previous generation active and disable outbound refresh pipeline |
 
 ## Phase 8: Security Hardening and Auditability
@@ -514,7 +514,7 @@
 ## 12.3 End-to-end tests
 1. Inbound TLS rotation test across two generations without process restart.
 2. QUIC new-connection handshake switches to generation N+1 while old sessions continue.
-3. Telnyx token rotation while request traffic is live.
+3. Third-party API token rotation while request traffic is live.
 4. APNS client cert rotation while push traffic is live.
 5. Two-thirds-lifetime auto-renew event triggers issuance and successful delta apply before expiry.
 6. Minted client cert can complete an outbound mTLS handshake in integration environment.

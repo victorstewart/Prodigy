@@ -1,3 +1,4 @@
+#include <prodigy/child.process.signal.h>
 #include <arpa/inet.h>
 #include <chrono>
 #include <prodigy/container.retirement.h>
@@ -88,7 +89,6 @@
 #include "mothership.local.vm.boundary.inc"
 #include <prodigy/mothership/mothership.tidesdb.migration.command.h>
 #include <prodigy/mothership/mothership.retained.recovery.command.h>
-#include <prodigy/mothership/mothership.nametag.qualification.h>
 
 // for now every time we create a new application or service we're going to have to recompile the mothership so that
 // it can read the enum values from enums.datacenter.h, but in the future we can do something else more flexible
@@ -2712,54 +2712,17 @@ static bool parseACMEAccountJSON(simdjson::dom::element value, MothershipACMEAcc
   return true;
 }
 
+// Prodigy's own DNS resolver is the one service a plan may name by a fixed
+// string. Every application's service is ${service:App/role[.groupN]},
+// resolved through the cluster's reservations; Mothership compiles no
+// application's IDs.
 static bool resolveServiceName(String serviceName, uint64_t& service)
 {
-  if (auto it = MeshRegistry::serviceMappings.find(serviceName); it != MeshRegistry::serviceMappings.end())
+  if (serviceName.equal("MeshRegistry::DNS::resolver"_ctv))
   {
-    service = it->second;
+    service = MeshRegistry::DNS::resolver;
     return true;
   }
-
-  int64_t dot = serviceName.rfindChar('.');
-  if (dot <= 0 || dot >= int64_t(serviceName.size() - 1))
-  {
-    return false;
-  }
-
-  String suffix = serviceName.substr(uint64_t(dot + 1), serviceName.size() - uint64_t(dot + 1), Copy::no);
-  if (suffix.size() <= 5 || memcmp(suffix.data(), "group", 5) != 0)
-  {
-    return false;
-  }
-
-  uint32_t group = 0;
-  for (uint64_t i = 5; i < suffix.size(); i++)
-  {
-    uint8_t c = suffix.data()[i];
-    if (c < '0' || c > '9')
-    {
-      return false;
-    }
-
-    group = (group * 10) + uint32_t(c - '0');
-    if (group >= maxStatefulShardGroups)
-    {
-      return false;
-    }
-  }
-
-  String baseService = serviceName.substr(0, uint64_t(dot), Copy::yes);
-  if (auto it = MeshRegistry::serviceMappings.find(baseService); it != MeshRegistry::serviceMappings.end())
-  {
-    if (MeshServices::isPrefix(it->second) == false)
-    {
-      return false;
-    }
-
-    service = MeshServices::constrainPrefixToGroup(it->second, group);
-    return MeshServices::isShard(service);
-  }
-
   return false;
 }
 
@@ -3742,7 +3705,7 @@ static bool mothershipCaptureVirtualDatacenterProviderOutput(
   auto stopChild = [&]() {
     if (!childKilled && (!exited || killProcessGroup))
     {
-      (void)::kill(killProcessGroup ? -pid : pid, SIGKILL);
+      (void)(killProcessGroup ? prodigySignalProcessGroup(pid, SIGKILL) : prodigySignalProcess(pid, SIGKILL));
       childKilled = true;
     }
   };
@@ -4370,7 +4333,7 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
   }
   if (finished == false)
   {
-    (void)::kill(child, SIGKILL);
+    (void)prodigySignalProcess(child, SIGKILL);
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return reject("authenticated local checkpoint capture timed out");
   }
@@ -7600,9 +7563,9 @@ static bool mothershipRemoteRuntimeRecoveryLocal(const String& root, const Strin
             NeuronContainerBootstrap left={},right={};
             require(plan!=snapshot.masterAuthority.deploymentPlans.end() &&
                     prodigyBuildRetainedContainerBootstrap(plan->second,parameters,captured.census.machineFragment,
-                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],left,failure) &&
+                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],left,failure,&snapshot.masterAuthority) &&
                     prodigyBuildRetainedContainerBootstrap(plan->second,prior.census.parameters[index],captured.census.machineFragment,
-                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],right,failure) &&
+                        snapshot.brainConfig.datacenterFragment,captured.census.observedCreatedAtMs[index],right,failure,&priorSnapshot.masterAuthority) &&
                     prodigyPersistentRetainedBootstrapEqual(left,right),"runtime recovery partial capture parameters changed");
           }
           require(prodigyComputeSHA256Hex(captured.snapshotBytes,proof.snapshotSHA256,failure),"runtime recovery retained source digest failed");
@@ -7715,9 +7678,9 @@ static bool mothershipRemoteRuntimeRecoveryLocal(const String& root, const Strin
         NeuronContainerBootstrap left={},right={};
         require(plan!=snapshot.masterAuthority.deploymentPlans.end() &&
                 prodigyBuildRetainedContainerBootstrap(plan->second,parameters,census.machine.machineFragment,
-                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],left,failure) &&
+                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],left,failure,&snapshot.masterAuthority) &&
                 prodigyBuildRetainedContainerBootstrap(plan->second,requested,census.machine.machineFragment,
-                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],right,failure) &&
+                    snapshot.brainConfig.datacenterFragment,census.machine.observedCreatedAtMs[index],right,failure,&snapshot.masterAuthority) &&
                 prodigyPersistentRetainedBootstrapEqual(left,right),"runtime recovery requested local parameters differ from live memfd");
       }
       if(mode=="prepare-startup"_ctv || mode=="finalize-startup"_ctv || mode=="verify-prepared"_ctv) {
@@ -7999,7 +7962,7 @@ private:
 
     if (tunnelPID > 0)
     {
-      (void)::kill(tunnelPID, SIGKILL);
+      (void)prodigySignalProcess(tunnelPID, SIGKILL);
       (void)::waitpid(tunnelPID, nullptr, 0);
     }
 
@@ -9919,28 +9882,27 @@ enum class MothershipDeployWait : uint8_t {
   outcome
 };
 
-// --wait never waits without bound: with no seconds given it waits this long
-// for the outcome, and --wait=<seconds> names its own bound.
+// Every CLI outcome wait uses this limit unless --wait=<seconds> overrides it.
 constexpr uint32_t mothershipDeployWaitDefaultSeconds = 1800;
 constexpr uint32_t mothershipDeployWaitMaxSeconds = 86'400;
 
-// argv holds the deploy arguments after the command name.  waitSeconds is
-// --wait's bound, and 0 for every other form.
+// argv holds the deploy arguments after the command name. Targets that
+// return on acceptance skip the outcome wait entirely.
 static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWait& wait, uint32_t& waitSeconds)
 {
   wait = MothershipDeployWait::targetDefault;
-  waitSeconds = 0;
+  waitSeconds = mothershipDeployWaitDefaultSeconds;
   if (argc == 3) return true;
   if (argc != 4 || argv == nullptr || argv[3] == nullptr) return false;
   if (std::strcmp(argv[3], "--submit-only") == 0)
   {
     wait = MothershipDeployWait::submitOnly;
+    waitSeconds = 0;
     return true;
   }
   if (std::strcmp(argv[3], "--wait") == 0)
   {
     wait = MothershipDeployWait::outcome;
-    waitSeconds = mothershipDeployWaitDefaultSeconds;
     return true;
   }
   if (std::strncmp(argv[3], "--wait=", 7) == 0)
@@ -9969,12 +9931,9 @@ enum class MothershipDeployOutcome : uint8_t {
   timedOut
 };
 
-// Reads the spinApplication frames that follow the Brain's acceptance of
-// `deploymentID` until its terminal frame.  With waitMs > 0 the wait is
-// bounded from the call: past it the deployment fails with a named reason
-// and the last progress the Brain reported.  A stream that ends or breaks
-// before the terminal frame fails by name too.  waitMs == 0 keeps the
-// unbounded wait of a target's default.
+// Read the deployment's progress after acceptance until its terminal frame
+// or the deadline. Report the last progress on timeout and name the deployment
+// if the stream ends early.
 static MothershipDeployOutcome mothershipAwaitDeploymentOutcome(MothershipSocket& socket, uint64_t deploymentID,
                                                                 int64_t waitMs, bool emitCLIOutput, String& failure)
 {
@@ -9988,16 +9947,13 @@ static MothershipDeployOutcome mothershipAwaitDeploymentOutcome(MothershipSocket
   };
   for (;;)
   {
-    if (waitMs > 0)
-    {
-      const int64_t remainingMs = deadlineMs - Time::now<TimeResolution::ms>();
-      if (remainingMs <= 0) return timedOut();
-      socket.setRemoteIOTimeoutMs(int(std::min<int64_t>(remainingMs, INT_MAX)));
-    }
+    const int64_t remainingMs = deadlineMs - Time::now<TimeResolution::ms>();
+    if (remainingMs <= 0) return timedOut();
+    socket.setRemoteIOTimeoutMs(int(std::min<int64_t>(remainingMs, INT_MAX)));
     Message *response = socket.recvExpectedTopic(MothershipTopic::spinApplication);
     if (response == nullptr || MothershipTopic(response->topic) != MothershipTopic::spinApplication)
     {
-      if (waitMs > 0 && Time::now<TimeResolution::ms>() >= deadlineMs) return timedOut();
+      if (Time::now<TimeResolution::ms>() >= deadlineMs) return timedOut();
       const String& detail = socket.ioFailureDetail();
       failure.snprintf<"the Brain's deployment stream ended before deployment {itoa} reached an outcome: {}"_ctv>(
           deploymentID, detail.size() > 0 ? detail : String("terminal spinApplication response missing or unexpected"_ctv));
@@ -11670,25 +11626,7 @@ private:
   bool localMembershipDesiredSpecDigest(const MothershipProdigyCluster& desiredCluster,
                                         String& digest, String& failure)
   {
-    // The ordinary machine serializer intentionally omits adopted UUID/rack
-    // fields, while topology and refresh data are observations rather than
-    // desired state.  Hash the storage record shape with those identities
-    // restored and observations removed so an exact retry remains stable
-    // across the Brain commit and registry persistence boundary.
-    MothershipProdigyClusterRecordV5 record = {};
-    record.cluster = desiredCluster;
-    record.cluster.topology = {};
-    record.cluster.lastRefreshMs = 0;
-    record.cluster.lastRefreshFailure.clear();
-    record.internalTransportProfile = desiredCluster.internalTransportProfile;
-    for (const auto& machine : desiredCluster.machines)
-    {
-      record.adoptedMachineUUIDs.push_back(machine.uuid);
-      record.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
-    }
-    String encoded = {};
-    BitseryEngine::serialize(encoded, record);
-    return prodigyComputeSHA256Hex(encoded, digest, &failure);
+    return mothershipLocalMembershipDesiredSpecDigest(desiredCluster, digest, failure);
   }
 
   bool drainCommittedLocalMembershipCleanup(
@@ -22457,7 +22395,7 @@ LOCAL_RUNTIME
                                    bool returnAfterInitialSpinOkay,
                                    bool emitCLIOutput,
                                    DeploymentDispatchResult& result,
-                                   int64_t outcomeWaitMs = 0)
+                                   int64_t outcomeWaitMs)
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
     auto debugLog = [debugDeploy](const char *stage) -> void {
@@ -22481,6 +22419,12 @@ LOCAL_RUNTIME
     {
       result.failure.snprintf<"container artifact rejected: {}"_ctv>(contractFailure);
       if (emitCLIOutput) basics_log("container artifact rejected: %s\n", contractFailure.c_str());
+      return false;
+    }
+    if (ProdigyWire::containerArtifactFitsWire(Filesystem::fileSize(containerPath),
+            serializedPlan.size() + sizeof(plan.config.applicationID), &result.failure) == false)
+    {
+      if (emitCLIOutput) basics_log("%s\n", result.failure.c_str());
       return false;
     }
     if (socket.ensureConnected() == false)
@@ -22656,9 +22600,9 @@ LOCAL_RUNTIME
     return socket.requestApplicationReport(applicationID, report);
   }
 
-  // A plan's service value: a MeshRegistry name (kept until those strings are
-  // retired), or ${service:App/<role>[.groupN]}, which takes a placeholder
-  // until resolveDeferredServiceReferences. Any other value is rejected.
+  // A plan's service value: Prodigy's DNS resolver by its fixed name, or
+  // ${service:App/<role>[.groupN]}, which takes a placeholder until
+  // resolveDeferredServiceReferences. Any other value is rejected.
   bool declareServiceReference(const String& reference, Vector<MothershipDeferredServiceReference>& deferred, uint64_t& service)
   {
     if (resolveServiceName(reference, service)) return true;
@@ -25613,7 +25557,19 @@ LOCAL_RUNTIME
       deploymentFailure.assign("no file exists at containerPath provided"_ctv);
       return false;
     }
-
+    {
+      // An oversized artifact stops here, before Mothership reserves,
+      // queries or transfers anything.
+      DeploymentPlan encodedCopy = plan;
+      String encodedPlan = {};
+      BitseryEngine::serialize(encodedPlan, encodedCopy);
+      if (ProdigyWire::containerArtifactFitsWire(Filesystem::fileSize(containerPath),
+              encodedPlan.size() + sizeof(plan.config.applicationID), &deploymentFailure) == false)
+      {
+        basics_log("%s\n", deploymentFailure.c_str());
+        return false;
+      }
+    }
 
     if (resolveDeploymentPlanIdentity(plan, applicationName, deploymentFailure) == false)
     {
@@ -25722,7 +25678,7 @@ LOCAL_RUNTIME
     DeploymentPlan candidate = {};
     String ignoredArtifactPath = {}, failure = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
-    // A comparison only reads: it must not reserve a version ID.
+    // Resolve application names without reserving a deployment version.
     if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
                               ignoredReturnAfterInitialSpinOkay, failure, false) == false)
     {
@@ -25901,10 +25857,6 @@ LOCAL_RUNTIME
     {
       applicationID = response.applicationID;
     }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
-    }
     else
     {
       basics_log("application name does not exist in reserved application registry\n");
@@ -25982,10 +25934,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
@@ -26076,10 +26024,6 @@ LOCAL_RUNTIME
     if (socket.requestApplicationID(request, response) && response.success && response.applicationID != 0)
     {
       applicationID = response.applicationID;
-    }
-    else if (auto it = MeshRegistry::applicationIDMappings.find(name); it != MeshRegistry::applicationIDMappings.end())
-    {
-      applicationID = it->second;
     }
     else
     {
@@ -32995,6 +32939,12 @@ public:
   std::function<bool(DeploymentVersionReserveRequest&, DeploymentVersionReserveResponse&)> unitTestReserveDeploymentVersionID;
   std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
 
+  bool unitTestReserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath, bool& createdVersion,
+                                              String& failure)
+  {
+    return reserveDeploymentPlanVersionID(plan, artifactPath, createdVersion, failure);
+  }
+
   bool unitTestResolveNamedDeployment(std::string_view text, uint64_t& deploymentID, String& failure)
   {
     MothershipDeploymentSelector selector = {};
@@ -33097,121 +33047,6 @@ public:
 
 private:
 
-  [[noreturn]] void runStatefulStoreSourceBaseline(int argc, char *argv[])
-  {
-    String failure = {}, bytes = {}; ProdigyStatefulStoreSourceBaselineCommand command = {};
-    MothershipStatefulStoreSourceBaselineIntent baselineIntent = {}, recordedIntent = {};
-    MothershipStatefulStoreSourceBaselineRecord completed = {}; bool found = false, resumed = false;
-    uint32_t deadlineSeconds = 0; String suppliedName = {}; uint128_t suppliedUUID = 0;
-    bool valid = argc == 1;
-    const int fd = valid ? ::open(argv[0], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
-    struct stat state = {}; valid = valid && fd >= 0 && ::fstat(fd, &state) == 0 && S_ISREG(state.st_mode) && state.st_size > 0 && state.st_size <= 16384;
-    for (char buffer[4096] = {}; valid;) { const ssize_t count = ::read(fd, buffer, sizeof(buffer));
-      if (count < 0 && errno == EINTR) continue; if (count < 0) { valid = false; break; } if (count == 0) break;
-      bytes.append(buffer, size_t(count)); if (bytes.size() > 16384) valid = false; }
-    if (fd >= 0) ::close(fd);
-    // Exact bounded schema: no environment fallback and no hidden authority.
-    simdjson::dom::parser parser; simdjson::dom::element document;
-    valid = valid && parser.parse(bytes.data(), bytes.size()).get(document) == simdjson::SUCCESS && document.type() == simdjson::dom::element_type::OBJECT;
-    const auto reject = [&]() { valid = false; failure.assign("invalid source baseline input: use the exact mothership.nametag-source-baseline.v2 fields for new operations or the original JSON for retries"_ctv); };
-    if (valid) {
-      constexpr std::string_view fields[] = {"schema", "operationUUID", "clusterName", "clusterUUID", "probeDeploymentID", "hotDeploymentID", "coldDeploymentID", "radarDeploymentID", "pulseDeploymentID", "truthDeploymentID", "deadlineSeconds"};
-      uint32_t seen = 0;
-      for (auto field : document.get_object()) {
-        uint32_t index = 0; while (index < std::size(fields) && fields[index] != field.key) ++index;
-        if (index == std::size(fields) || (seen & (1u << index))) { reject(); break; } seen |= 1u << index;
-        if (index == 0) {
-          std::string_view value;
-          if (field.value.get(value) != simdjson::SUCCESS) { reject(); break; }
-          if (value == "mothership.nametag-source-baseline.v2") command.protocolVersion = command.singleShardVersion;
-          else if (value != "mothership.nametag-source-baseline.v1") { reject(); break; }
-        }
-        else if (index == 1 || index == 3) { std::string_view value; String text = {}; if (field.value.get(value) != simdjson::SUCCESS) { reject(); break; } text.setInvariant(value.data(), value.size()); if (!prodigyParseCanonicalHex128(text, index == 1 ? command.operationUUID : suppliedUUID) || (index == 1 ? command.operationUUID : suppliedUUID) == 0) { reject(); break; } }
-        else if (index == 2) { std::string_view value; if (field.value.get(value) != simdjson::SUCCESS || value.empty() || value.size() > 256) { reject(); break; } suppliedName.setInvariant(value.data(), value.size()); }
-        else { uint64_t value = 0; if (field.value.get(value) != simdjson::SUCCESS || value == 0) { reject(); break; }
-          uint64_t *destination[] = {&command.probeDeploymentID, &command.hotDeploymentID, &command.coldDeploymentID, &command.radarDeploymentID, &command.pulseDeploymentID, &command.truthDeploymentID};
-          if (index < 4 || index > 10 || (index == 10 && value > 3600) || (index == 10 && value > UINT32_MAX)) { reject(); break; }
-          if (index == 10) deadlineSeconds = uint32_t(value); else *destination[index - 4] = value;
-        }
-      }
-      if (valid && (seen != ((1u << std::size(fields)) - 1) || command.operationUUID == 0 || suppliedUUID == 0 || suppliedName.empty() || deadlineSeconds == 0)) reject();
-      // The exact JSON request is the fixture declaration.  Its digest is
-      // frozen before the durable intent, not supplied through an ambient env.
-      if (valid) valid = prodigyComputeSHA256Hex(bytes, command.fixtureManifestSHA256, &failure);
-    }
-    if (valid) command.ewrClusterUUID = suppliedUUID;
-    const ProdigyStatefulStoreSourceBaselineCommand suppliedCommand = command;
-    if (valid) { auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaseline(command.operationUUID, completed, found, &failure); }
-    if (valid && found) {
-      bool intentFound = false;
-      auto registry = openClusterRegistry();
-      valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure) &&
-          intentFound && recordedIntent.deadlineSeconds == deadlineSeconds &&
-          prodigyStatefulStoreSourceBaselineCommandSameInput(command, completed.command);
-      command = completed.command;
-      resumed = true;
-      if (!valid) failure.assign("source baseline completed receipt conflicts with immutable caller input"_ctv);
-    }
-    if (valid && !found) {
-      bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure);
-      if (valid && intentFound) {
-        resumed = true;
-        command = recordedIntent.command;
-        valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds &&
-            prodigyStatefulStoreSourceBaselineCommandSameInput(suppliedCommand, command);
-        if (!valid) failure.assign("source baseline retry conflicts with the recorded operation input"_ctv);
-      }
-      if (valid && !intentFound) { command.action = ProdigyStatefulStoreSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
-    }
-    MothershipProdigyCluster ewr = {};
-    if (valid) {
-      auto registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(suppliedName, ewr, &failure) &&
-          ewr.clusterUUID == command.ewrClusterUUID &&
-          mothershipNametagAllMastersPreparedSiteMatches(suppliedName, ewr);
-      if (!valid && failure.empty()) failure.assign("source baseline requires a registered cluster matching the requested identity and the preset site policy"_ctv);
-    }
-    // Source population precedes native watermark receipts. Check the
-    // preset's deployment requirements here and keep probe readback separate.
-    if (valid && !found) {
-      namespace policy = MothershipBaselinePolicy;
-      policy::Site sourceSite = {};
-      sourceSite.clusterUUID = command.ewrClusterUUID;
-      DeploymentIdentityReport storage[std::size(policy::roles)] = {};
-      policy::Reports reports = {};
-      for (size_t i = 0; valid && i < reports.size(); ++i) {
-        const auto& role = policy::roles[i];
-        sourceSite.*role.deployment = command.*role.commandDeployment;
-        valid = readDeploymentIdentity(ewr, sourceSite.*role.deployment, storage[i], failure);
-        reports[i] = &storage[i];
-      }
-      if (valid) valid = policy::ready(sourceSite, reports, command.hotColdShardGroups());
-      if (!valid && failure.empty()) failure.assign("source baseline requires ready store cohorts with exactly one serving writer in the single-writer group"_ctv);
-    }
-    MothershipStatefulStoreSourceBaselineExchange request = {}; request.command = command;
-    if (valid && !found && command.protocolVersion == command.singleShardVersion) {
-      MothershipStatefulStoreSourceBaselineExchange accepted = {};
-      valid = configureControlTarget(ewr.name.c_str(), &failure) &&
-          requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, accepted, failure) &&
-          mothershipStatefulStoreSourceBaselineExchangeResponseValid(request, accepted);
-    }
-    // Reissue/query is idempotent: the application cache is keyed by the
-    // immutable command.  Query must return its exact authenticated readback.
-    MothershipStatefulStoreSourceBaselineExchange response = {};
-    if (valid && !found) {
-      request.command.action = ProdigyStatefulStoreSourceBaselineAction::query;
-      for (;;) { String queryFailure = {}; response = {};
-        if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, response, queryFailure) && mothershipStatefulStoreSourceBaselineExchangeResponseValid(request, response)) break;
-        if (Time::now<TimeResolution::ms>() >= command.deadlineAtMilliseconds) { valid = false; failure.assign("source baseline did not receive an exact authenticated probe readback before the deadline"_ctv); break; }
-        ::usleep(100000);
-      }
-    }
-    if (valid && !found) { MothershipStatefulStoreSourceBaselineRecord record = {}; record.command = command; record.receipt = response.receipt; auto registry = openClusterRegistry(); valid = registry.recordStatefulStoreSourceBaseline(record, completed, resumed, &failure); }
-    if (!valid && failure.empty()) failure.assign("source baseline request is invalid or incomplete"_ctv);
-    basics_log("{\"success\":%s,\"operation\":\"%s\",\"resumed\":%s,\"failure\":\"%s\"}\n", valid ? "true" : "false", argc ? argv[0] : "", resumed ? "true" : "false", failure.c_str());
-    exit(valid ? EXIT_SUCCESS : EXIT_FAILURE);
-  }
-
   void runUpsertDNSBinding(int argc, char *argv[])
   {
     runDNSBindingMutation(MothershipTopic::upsertDNSBinding, argc, argv);
@@ -33284,7 +33119,6 @@ public:
         {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
-        {"nametagSourceBaseline",            &Mothership::runStatefulStoreSourceBaseline            },
         {"observeStatefulStoreSourceCut",    &Mothership::runObserveStatefulStoreSourceCut   },
         {"offlineDNSCleanupInventory",      &Mothership::runOfflineDNSCleanupInventory     },
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
@@ -33525,9 +33359,6 @@ int main(int argc, char *argv[])
     message.append("\truns a bounded application traffic probe through the Mothership-owned test provider\n");
     message.append("probeTestClusterTraffic [name|clusterUUID] [address] [port] [payload] [expected] [requestTimeoutMs] [sourceMachineIndex] [clients] [requestsPerClient] [intervalMs]\n");
     message.append("\truns a bounded persistent TCP workload and prints one JSON receipt per planned request\n");
-    message.append("nametagSourceBaseline [mothership.nametag-source-baseline.v2 JSON path]\n");
-    message.append("\tStart a single-shard source baseline on a registered cluster matching the preset.\n");
-    message.append("\tRetry with the original JSON bytes. v1 is readback-only for previously recorded operations.\n");
     message.append("\tThe probe receipt does not establish qualification or replace native watermarks.\n");
     message.append("registerLocalVMBoundary [cluster] [machineUUID] [boundaryUUID] [taskID] [hostAddress] [hostPort] [hostUser] [hostPrivateKey] [hostPublicKey] [statePath]\n");
     message.append("\tregisters the exact pinned external KVM owner for one VM member of a three-Brain deploymentMode=local cluster; Mothership owns and seals the launcher bytes\n");
@@ -33566,9 +33397,9 @@ int main(int argc, char *argv[])
     message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]]\n");
     message.append("\t--submit-only returns after the initial accepted spin response; readiness remains unverified\n");
     message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
-    message.append("\tdeploys an application on the cluster\n");
+    message.append("\tDev and test clusters return on acceptance by default. Other targets wait up to 1800 seconds after acceptance.\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
-    message.append("\tread-only: validates JSON with the deployment parser and compares its normalized Bitsery plan to an accepted plan after masking version and artifact identity\n");
+    message.append("\tcompares normalized plans ignoring version and artifact identity. Resolving names can reserve application IDs.\n");
     message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");

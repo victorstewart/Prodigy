@@ -11,6 +11,7 @@
 #include <networking/includes.h>
 #include <types/types.containers.h>
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/sha256.digest.h>
 #include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -20,10 +21,8 @@
 #include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
-#include <prodigy/mothership/mothership.nametag.all.masters.h>
 #include <prodigy/mothership/mothership.stateful.reseed.h>
 #include <prodigy/mothership/mothership.physical.fault.h>
-#include <prodigy/mothership/mothership.nametag.qualification.h>
 #include <prodigy/retained.container.recovery.h>
 
 // Provider BGP is a public-origin plane.  ULA prefixes are private and must
@@ -98,256 +97,9 @@ static inline bool mothershipIPPrefixesOverlap(const IPPrefix& left, const IPPre
       (left.containsAddress(right.network) || right.containsAddress(left.network));
 }
 
-// Keep the V2 wire shape explicit instead of attempting to decode it through
-// the evolving runtime cluster codec. V2 carried a tunnel-provider payload
-// (artifact digest and bytes, dial endpoint, a two-field IPv4 egress policy
-// and three client certificate/key texts) after the connectivity kind. The
-// tunnel provider is retired: only an ssh record with an empty payload
-// decodes; a tunnel-provider record fails closed.
-class MothershipProdigyClusterRecordV2Connectivity {
-public:
-  MothershipConnectivityKind kind = MothershipConnectivityKind::ssh;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV2Connectivity& connectivity)
-{
-  serializer.value1b(connectivity.kind);
-  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
-    if (connectivity.kind != MothershipConnectivityKind::ssh)
-    {
-      prodigyRetiredTunnelProviderConnectivityDecoded =
-          connectivity.kind == MothershipConnectivityKind::reserved1;
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
-      return;
-    }
-  bool present = false;
-  String text = {};
-  serializer.text1b(text, 64);
-  present |= !text.empty();
-  uint64_t artifactBytes = 0;
-  serializer.value8b(artifactBytes);
-  present |= artifactBytes != 0;
-  text.clear();
-  serializer.text1b(text, UINT32_MAX);
-  present |= !text.empty();
-  uint32_t address4 = 0;
-  serializer.value4b(address4);
-  present |= address4 != 0;
-  uint16_t port = 0;
-  serializer.value2b(port);
-  present |= port != 0;
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    text.clear();
-    serializer.text1b(text, UINT32_MAX);
-    present |= !text.empty();
-  }
-  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
-    if (present) serializer.adapter().error(bitsery::ReaderError::InvalidData);
-}
-
-class MothershipProdigyClusterRecordV2 {
-public:
-  MothershipProdigyCluster cluster;
-  MothershipProdigyClusterRecordV2Connectivity connectivity;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV2& record)
-{
-  MothershipProdigyCluster& cluster = record.cluster;
-  serializer.text1b(cluster.name, UINT32_MAX);
-  mothershipClusterRecordDecodingName.assign(cluster.name);
-  serializer.value16b(cluster.clusterUUID);
-  serializer.value1b(cluster.deploymentMode);
-  serializer.value1b(cluster.includeLocalMachine);
-  serializer.value1b(cluster.provider);
-  serializer.value1b(cluster.architecture);
-  serializer.text1b(cluster.providerScope, UINT32_MAX);
-  serializer.text1b(cluster.providerCredentialName, UINT32_MAX);
-  serializer.value1b(cluster.propagateProviderCredentialToProdigy);
-  serializer.value1b(cluster.dnsProvider);
-  serializer.text1b(cluster.dnsProviderCredentialName, UINT32_MAX);
-  serializer.object(cluster.acme);
-  serializer.object(cluster.aws);
-  serializer.object(cluster.gcp);
-  serializer.object(cluster.azure);
-  serializer.container(cluster.controls, UINT32_MAX);
-  serializer.object(record.connectivity);
-  serializer.value1b(cluster.datacenterFragment);
-  serializer.value4b(cluster.autoscaleIntervalSeconds);
-  serializer.value4b(cluster.nBrains);
-  serializer.container(cluster.machineSchemas, UINT32_MAX);
-  serializer.container(cluster.machines, UINT32_MAX);
-  serializer.object(cluster.topology);
-  serializer.text1b(cluster.bootstrapSshUser, UINT32_MAX);
-  serializer.object(cluster.bootstrapSshKeyPackage);
-  serializer.object(cluster.bootstrapSshHostKeyPackage);
-  serializer.text1b(cluster.bootstrapSshPrivateKeyPath, UINT32_MAX);
-  serializer.text1b(cluster.remoteProdigyPath, UINT32_MAX);
-  serializer.value2b(cluster.sharedCPUOvercommitPermille);
-  serializer.object(cluster.machineReservedResources);
-  serializer.value1b(cluster.osUpdatesEnabled);
-  serializer.container(cluster.osUpdatePolicies, UINT32_MAX);
-  serializer.value4b(cluster.maxOSDrains);
-  serializer.value4b(cluster.machineUpdateCadenceMins);
-  serializer.object(cluster.bgp);
-  serializer.object(cluster.test);
-  serializer.value1b(cluster.desiredEnvironment);
-  serializer.value1b(cluster.environmentConfigured);
-  serializer.value8b(cluster.lastRefreshMs);
-  serializer.text1b(cluster.lastRefreshFailure, UINT32_MAX);
-}
-
-class MothershipProdigyClusterRecordV3 {
-public:
-
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-};
-
-class MothershipProdigyClusterRecordV4 {
-public:
-
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-};
-
-class MothershipProdigyClusterRecordV5 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-};
-
-class MothershipProdigyClusterRecordV6 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-};
-
-class MothershipProdigyClusterRecordV7 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
-};
-
-class MothershipProdigyClusterRecordV8 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
-  bool providerManagedBGP = false;
-};
-
-class MothershipProdigyClusterRecordV9 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
-  bool providerManagedBGP = false;
-  String fakePublicIngressSourcePreservingIPv4;
-};
-
-// V10 through V12 carried the retired Mothership cross-cluster mode toggle.
-// They still decode, but only with the mode disabled; an enabled record fails
-// closed.  The raw mode byte and generation exist only to decode those bytes.
-class MothershipProdigyClusterRecordV10 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
-  bool providerManagedBGP = false;
-  String fakePublicIngressSourcePreservingIPv4;
-  uint8_t retiredCrossClusterMode = 0;
-  uint64_t retiredCrossClusterModeGeneration = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV10& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
-  serializer.value1b(record.providerManagedBGP);
-  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
-  serializer.value1b(record.retiredCrossClusterMode);
-  serializer.value8b(record.retiredCrossClusterModeGeneration);
-}
-
-// V11 records the Mothership-owned ACME account a cluster's contact was
-// resolved from.  V10 and older records decode with no account reference and
-// keep their stored inline contact unchanged.
-class MothershipProdigyClusterRecordV11 {
-public:
-  MothershipProdigyCluster cluster;
-  Vector<uint32_t> adoptedMachineRackUUIDs;
-  Vector<uint128_t> adoptedMachineUUIDs;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
-  uint32_t spareMachineCount = 0;
-  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
-  bool providerManagedBGP = false;
-  String fakePublicIngressSourcePreservingIPv4;
-  uint8_t retiredCrossClusterMode = 0;
-  uint64_t retiredCrossClusterModeGeneration = 0;
-  String acmeAccountName;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV11& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
-  serializer.value1b(record.providerManagedBGP);
-  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
-  serializer.value1b(record.retiredCrossClusterMode);
-  serializer.value8b(record.retiredCrossClusterModeGeneration);
-  serializer.text1b(record.acmeAccountName, 64);
-}
-
-// V12 added explicit test-cluster public ingress bindings to the V11 record.
-struct MothershipProdigyClusterRecordV12 {
-  MothershipProdigyClusterRecordV11 prior;
-  Vector<MothershipTestPublicIngressBinding> publicIngressBindings;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV12& record)
-{
-  serializer.object(record.prior);
-  serializer.container(record.publicIngressBindings, 2);
-}
-
-// V13 is V12 without the retired cross-cluster mode byte and generation.  It
-// always carries the (possibly empty) public ingress bindings vector.  Every
-// write emits V13.
-class MothershipProdigyClusterRecordV13 {
+// V15 keeps the original field order. OS updates and the pinned management
+// endpoint were appended after the public ingress bindings.
+class MothershipProdigyClusterRecordV15 {
 public:
   MothershipProdigyCluster cluster;
   Vector<uint32_t> adoptedMachineRackUUIDs;
@@ -359,55 +111,13 @@ public:
   String fakePublicIngressSourcePreservingIPv4;
   String acmeAccountName;
   Vector<MothershipTestPublicIngressBinding> publicIngressBindings;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV13& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
-  serializer.value1b(record.providerManagedBGP);
-  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
-  serializer.text1b(record.acmeAccountName, 64);
-  serializer.container(record.publicIngressBindings, 2);
-}
-
-// V14 is V13 plus the test cluster's fake-machine OS update configuration.
-// Every write emits V14; V13 and older records decode with it unconfigured.
-struct MothershipProdigyClusterRecordV14 {
-  MothershipProdigyClusterRecordV13 prior;
   MothershipTestOSUpdateConfig osUpdate;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV14& record)
-{
-  serializer.object(record.prior);
-  serializer.object(record.osUpdate);
-}
-
-// V15 is V14 plus Mothership's pinned management endpoint. Every write emits
-// V15; V14 and older records decode with no endpoint. A partial endpoint
-// fails to decode.
-struct MothershipProdigyClusterRecordV15 {
-  MothershipProdigyClusterRecordV14 prior;
   MothershipManagementEndpoint managementEndpoint;
 };
 
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV15& record)
 {
-  serializer.object(record.prior);
-  serializer.object(record.managementEndpoint);
-}
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
-{
   serializer.object(record.cluster);
   serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
   serializer.object(record.adoptedMachineUUIDs);
@@ -416,63 +126,57 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
   serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
   serializer.value1b(record.providerManagedBGP);
   serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
+  serializer.text1b(record.acmeAccountName, 64);
+  serializer.container(record.publicIngressBindings, 2);
+  serializer.object(record.osUpdate);
+  serializer.object(record.managementEndpoint);
 }
 
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV8& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
-  serializer.value1b(record.providerManagedBGP);
-}
+// A local membership change records the SHA-256 of its desired cluster in
+// MothershipLocalMembershipCleanupRecord::desiredSpecSHA256, and a retry must
+// reproduce that digest. The hashed bytes are this fixed shape: the cluster
+// with its adopted machine rack UUIDs and UUIDs, then the internal transport
+// profile. These bytes were those of the retired V5 cluster record, and they
+// must not change while a persisted cleanup record may compare against them.
+class MothershipLocalMembershipDigestShape {
+public:
+  MothershipProdigyCluster cluster;
+  Vector<uint32_t> adoptedMachineRackUUIDs;
+  Vector<uint128_t> adoptedMachineUUIDs;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+};
 
 template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV7& record)
+static void serialize(S&& serializer, MothershipLocalMembershipDigestShape& shape)
 {
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
+  serializer.object(shape.cluster);
+  serializer.container4b(shape.adoptedMachineRackUUIDs, UINT32_MAX);
+  serializer.object(shape.adoptedMachineUUIDs);
+  serializer.value1b(shape.internalTransportProfile);
 }
 
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV6& record)
+// The ordinary machine serializer intentionally omits adopted UUID/rack
+// fields, while topology and refresh data are observations rather than
+// desired state. Hash the shape with those identities restored and
+// observations removed so an exact retry remains stable across the Brain
+// commit and registry persistence boundary.
+static inline bool mothershipLocalMembershipDesiredSpecDigest(const MothershipProdigyCluster& desiredCluster,
+                                                             String& digest, String& failure)
 {
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-  serializer.value4b(record.spareMachineCount);
-}
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV5& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-  serializer.value1b(record.internalTransportProfile);
-}
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV4& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
-  serializer.object(record.adoptedMachineUUIDs);
-}
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV3& record)
-{
-  serializer.object(record.cluster);
-  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
+  MothershipLocalMembershipDigestShape shape = {};
+  shape.cluster = desiredCluster;
+  shape.cluster.topology = {};
+  shape.cluster.lastRefreshMs = 0;
+  shape.cluster.lastRefreshFailure.clear();
+  shape.internalTransportProfile = desiredCluster.internalTransportProfile;
+  for (const auto& machine : desiredCluster.machines)
+  {
+    shape.adoptedMachineUUIDs.push_back(machine.uuid);
+    shape.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
+  }
+  String encoded = {};
+  BitseryEngine::serialize(encoded, shape);
+  return prodigyComputeSHA256Hex(encoded.data(), encoded.size(), digest, &failure);
 }
 
 class MothershipUpgradeRejectedObservation {
@@ -968,44 +672,18 @@ private:
   // "cross_cluster_masque_gateways", "cross_cluster_path_fault_lifecycles",
   // "cross_cluster_path_fault_lifecycle_history" and "application_placements"
   // belonged to the retired cross-cluster COUSIN routes, cluster pairs (with
-  // their private BGP Vault references), MASQUE gateways, path faults, Truth /
+  // their private BGP Vault references), MASQUE gateways, path faults, single-writer /
   // graph-replica application placements and global single-writer groups.
   // They are no longer declared, read or written. An existing registry keeps
   // them as inert orphan families.
   constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
   constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
-  // "production_pairs", "nametag_stateful_preparations",
-  // "physical_transit_boundaries" and "physical_network_faults" belonged to the
-  // retired cross-cluster production pair, stateful pair and its
-  // cluster-to-cluster network fault, and "hot_retained_preparations" to the
-  // retired kv retained handoff. They are no longer declared, read or
-  // written. An existing registry keeps them as inert orphan families.
-  // Holds the same-cluster stateful reseed records. Retired remote reseed
-  // stage, initial-seed journal and all-masters keys inside it are inert.
-  constexpr static auto statefulReseedColumnFamily = "nametag_all_masters"_ctv;
+  // Holds the same-cluster stateful reseed records.
+  constexpr static auto statefulReseedColumnFamily = "stateful_reseed"_ctv;
   constexpr static auto localVMBoundariesColumnFamily = "local_vm_boundaries"_ctv;
   constexpr static auto localVMFaultsColumnFamily = "local_vm_faults"_ctv;
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
-  // "nametag_qualification_receipts", "nametag_qualification_intents" and
-  // "nametag_qualification_executions" belonged to the retired three-site
-  // qualification. They are no longer declared, read or written. An existing
-  // registry keeps them as inert orphan families.
-  constexpr static auto statefulStoreSourceBaselineRecordsColumnFamily = "nametag_source_baseline_records"_ctv;
-  constexpr static auto statefulStoreSourceBaselineIntentsColumnFamily = "nametag_source_baseline_intents"_ctv;
-  constexpr static auto clusterRecordV2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
-  constexpr static auto clusterRecordV3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
-  constexpr static auto clusterRecordV4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-  constexpr static auto clusterRecordV5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
-  constexpr static auto clusterRecordV6Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=6\n\n"_ctv;
-  constexpr static auto clusterRecordV7Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=7\n\n"_ctv;
-  constexpr static auto clusterRecordV8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-  constexpr static auto clusterRecordV9Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=9\n\n"_ctv;
-  constexpr static auto clusterRecordV10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
-  constexpr static auto clusterRecordV11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
-  constexpr static auto clusterRecordV12Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n"_ctv;
-  constexpr static auto clusterRecordV13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
-  constexpr static auto clusterRecordV14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
   constexpr static auto clusterRecordV15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
@@ -1077,9 +755,6 @@ private:
     lock.section = std::make_unique<MothershipStoreSection>();
     return true;
   }
-
-  static bool statefulStoreSourceBaselineKey(uint128_t operationUUID, String& key)
-  { if (operationUUID == 0) return false; key.assignItoh(operationUUID); return true; }
 
   static bool requireRootBootstrapSSHUser(const MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
@@ -1178,26 +853,25 @@ private:
     return true;
   }
 
-  static bool recordHasHeader(const String& serialized, const auto& header)
+  // Only canonical version lines identify a different record format.
+  static uint64_t clusterRecordVersion(const uint8_t *value, size_t size)
   {
-    if (serialized.size() < header.size())
+    constexpr auto prefix = "PRODIGY-MOTHERSHIP-CLUSTER\nversion="_ctv;
+    if (size < prefix.size() + 3 || std::memcmp(value, prefix.data(), prefix.size()) != 0 ||
+        value[prefix.size()] == '0') return 0;
+    uint64_t version = 0;
+    for (size_t i = prefix.size(); i + 1 < size; ++i)
     {
-      return false;
+      if (value[i] == '\n') return value[i + 1] == '\n' ? version : 0;
+      if (value[i] < '0' || value[i] > '9' || version > (UINT64_MAX - (value[i] - '0')) / 10) return 0;
+      version = version * 10 + (value[i] - '0');
     }
-
-    for (uint64_t index = 0; index < header.size(); ++index)
-    {
-      if (serialized[index] != header[index])
-      {
-        return false;
-      }
-    }
-
-    return true;
+    return 0;
   }
 
   // Decode one stored cluster record. A record that names the removed
-  // tunnel-provider connectivity fails closed with a message naming it.
+  // tunnel-provider connectivity fails closed with a message naming it, and
+  // a record of any version but 15 fails closed naming its version.
   static bool deserializeClusterValue(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
     prodigyRetiredTunnelProviderConnectivityDecoded = false;
@@ -1205,7 +879,12 @@ private:
     if (deserializeClusterValueRecord(value, valueSize, cluster)) return true;
     if (failure)
     {
-      if (prodigyRetiredTunnelProviderConnectivityDecoded)
+      const uint64_t version = clusterRecordVersion(value, valueSize);
+      if (version != 0 && version != 15)
+      {
+        failure->snprintf<"cluster record version {itoa} is unsupported. Mothership reads version 15 only. Recreate the cluster"_ctv>(version);
+      }
+      else if (prodigyRetiredTunnelProviderConnectivityDecoded)
       {
         mothershipRetiredTunnelProviderClusterFailure(mothershipClusterRecordDecodingName, *failure);
       }
@@ -1221,328 +900,55 @@ private:
   static bool deserializeClusterValueRecord(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
   {
     cluster = {};
-    String serialized;
-    serialized.append(value, valueSize);
-
-    const bool isV15 = recordHasHeader(serialized, clusterRecordV15Header);
-    const bool isV14 = isV15 || recordHasHeader(serialized, clusterRecordV14Header);
-    const bool isV13 = isV14 || recordHasHeader(serialized, clusterRecordV13Header);
-    const bool hasIngressBindings = recordHasHeader(serialized, clusterRecordV12Header);
-    if (isV13 || hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
+    if (valueSize <= clusterRecordV15Header.size() ||
+        std::memcmp(value, clusterRecordV15Header.data(), clusterRecordV15Header.size()) != 0) return false;
+    String payload = {};
+    payload.append(value + clusterRecordV15Header.size(), valueSize - clusterRecordV15Header.size());
+    MothershipProdigyClusterRecordV15 record = {};
+    const bool valid = BitseryEngine::deserializeSafe(payload, record);
+    MothershipManagementEndpoint managementEndpoint = record.managementEndpoint;
+    record.managementEndpoint.clear();
+    if (!valid ||
+        !mothershipManagementEndpointValid(managementEndpoint) ||
+        !mothershipTestOSUpdateConfigValid(record.osUpdate) ||
+        (record.osUpdate.configured() && record.cluster.deploymentMode != MothershipClusterDeploymentMode::test) ||
+        !mothershipTestPublicIngressBindingsValid(record.cluster, record.publicIngressBindings) ||
+        record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
+        record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
+        (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
+         (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
+          record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
+        (!record.acmeAccountName.empty() &&
+         (!mothershipACMEAccountNameValid(record.acmeAccountName) || !record.cluster.acme.configured())))
     {
-      String payload = {};
-      const size_t headerSize = isV15 ? clusterRecordV15Header.size() : isV14 ? clusterRecordV14Header.size() : isV13 ? clusterRecordV13Header.size() :
-          (hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size());
-      payload.assign(serialized.substr(headerSize, serialized.size() - headerSize, Copy::yes));
-      MothershipProdigyClusterRecordV12 decoded = {};
-      auto& record = decoded.prior;
-      MothershipTestOSUpdateConfig osUpdate = {};
-      MothershipManagementEndpoint managementEndpoint = {};
-      bool valid = false;
-      if (isV13)
-      {
-        MothershipProdigyClusterRecordV15 latest = {};
-        MothershipProdigyClusterRecordV14& versioned = latest.prior;
-        auto& current = versioned.prior;
-        valid = isV15 ? BitseryEngine::deserializeSafe(payload, latest) :
-                isV14 ? BitseryEngine::deserializeSafe(payload, versioned) : BitseryEngine::deserializeSafe(payload, current);
-        osUpdate = std::move(versioned.osUpdate);
-        managementEndpoint = latest.managementEndpoint;
-        latest.managementEndpoint.clear();
-        record.cluster = std::move(current.cluster);
-        record.adoptedMachineRackUUIDs = std::move(current.adoptedMachineRackUUIDs);
-        record.adoptedMachineUUIDs = std::move(current.adoptedMachineUUIDs);
-        record.internalTransportProfile = current.internalTransportProfile;
-        record.spareMachineCount = current.spareMachineCount;
-        record.bgpAuthorizedOriginPrefixes = std::move(current.bgpAuthorizedOriginPrefixes);
-        record.providerManagedBGP = current.providerManagedBGP;
-        record.fakePublicIngressSourcePreservingIPv4 = std::move(current.fakePublicIngressSourcePreservingIPv4);
-        record.acmeAccountName = std::move(current.acmeAccountName);
-        decoded.publicIngressBindings = std::move(current.publicIngressBindings);
-      }
-      else valid = hasIngressBindings ? BitseryEngine::deserializeSafe(payload, decoded) :
-                                        BitseryEngine::deserializeSafe(payload, record);
-      // An enabled (or unknown) retired cross-cluster mode fails closed. A
-      // disabled mode may carry a non-zero generation from an earlier toggle.
-      if (!valid || record.retiredCrossClusterMode != 0 ||
-          !mothershipManagementEndpointValid(managementEndpoint) ||
-          !mothershipTestOSUpdateConfigValid(osUpdate) ||
-          (osUpdate.configured() && record.cluster.deploymentMode != MothershipClusterDeploymentMode::test) ||
-          !mothershipTestPublicIngressBindingsValid(record.cluster, decoded.publicIngressBindings) ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
-           (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
-            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
-          (!record.acmeAccountName.empty() &&
-           (!mothershipACMEAccountNameValid(record.acmeAccountName) || !record.cluster.acme.configured()))) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
-      record.cluster.test.fakePublicIngressBindings = std::move(decoded.publicIngressBindings);
-      record.cluster.test.osUpdate = std::move(osUpdate);
-      record.cluster.managementEndpoint = managementEndpoint;
       managementEndpoint.clear();
-      record.cluster.providerManagedBGP = record.providerManagedBGP;
-      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      record.cluster.acmeAccountName = std::move(record.acmeAccountName);
-      cluster = std::move(record.cluster);
-      return validateClusterEnvironmentBGP(cluster, nullptr);
+      return false;
     }
-
-    if (recordHasHeader(serialized, clusterRecordV10Header))
+    for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
     {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV10Header.size(), serialized.size() - clusterRecordV10Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV10 record = {};
-      if (!BitseryEngine::deserializeSafe(payload, record) ||
-          record.retiredCrossClusterMode != 0 ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
-           (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
-            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary))) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
-      record.cluster.providerManagedBGP = record.providerManagedBGP;
-      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      cluster = std::move(record.cluster);
-      return validateClusterEnvironmentBGP(cluster, nullptr);
+      record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
+      record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
     }
-
-    if (recordHasHeader(serialized, clusterRecordV9Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV9Header.size(), serialized.size() - clusterRecordV9Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV9 record = {};
-      if (!BitseryEngine::deserializeSafe(payload, record) ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() || record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          !mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
-          (record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
-      record.cluster.providerManagedBGP = record.providerManagedBGP;
-      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      cluster = std::move(record.cluster);
-      return validateClusterEnvironmentBGP(cluster, nullptr);
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV8Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV8Header.size(), serialized.size() - clusterRecordV8Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV8 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.providerManagedBGP == false ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          record.bgpAuthorizedOriginPrefixes.size() > 256 ||
-          (record.spareMachineCount > 0 &&
-           (record.cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
-            record.cluster.test.specified == false || record.spareMachineCount != 1 ||
-            record.cluster.test.storageDeviceCount != 0 || record.cluster.test.enableFakeIpv4Boundary ||
-            record.cluster.test.machineCount <= record.spareMachineCount || record.cluster.nBrains == 0 ||
-           record.cluster.nBrains > record.cluster.test.machineCount - record.spareMachineCount)) ||
-          (record.internalTransportProfile != MothershipInternalTransportProfile::tls &&
-           record.internalTransportProfile != MothershipInternalTransportProfile::aegisX25519V1)) return false;
-      record.cluster.providerManagedBGP = record.providerManagedBGP;
-      if (record.bgpAuthorizedOriginPrefixes.empty() == false && !mothershipClusterBGPEnabled(record.cluster)) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      for (uint32_t index = 0; index < record.bgpAuthorizedOriginPrefixes.size(); ++index)
-      {
-        const IPPrefix& prefix = record.bgpAuthorizedOriginPrefixes[index];
-        if (prefix.cidr > (prefix.network.is6 ? 128 : 32) || !prefix.equals(prefix.canonicalized()) ||
-            !mothershipProviderBGPOriginPrefixAllowed(prefix)) return false;
-        for (uint32_t other = 0; other < index; ++other)
-          if (prefix.equals(record.bgpAuthorizedOriginPrefixes[other])) return false;
-      }
-      if (validateClusterEnvironmentBGP(record.cluster, nullptr) == false) return false;
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      cluster = std::move(record.cluster);
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV7Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV7Header.size(), serialized.size() - clusterRecordV7Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV7 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          record.bgpAuthorizedOriginPrefixes.size() > 256 ||
-          (record.bgpAuthorizedOriginPrefixes.empty() == false && !mothershipClusterBGPEnabled(record.cluster)) ||
-          (record.spareMachineCount > 0 &&
-           (record.cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
-            record.cluster.test.specified == false || record.spareMachineCount != 1 ||
-            record.cluster.test.storageDeviceCount != 0 || record.cluster.test.enableFakeIpv4Boundary ||
-            record.cluster.test.machineCount <= record.spareMachineCount || record.cluster.nBrains == 0 ||
-            record.cluster.nBrains > record.cluster.test.machineCount - record.spareMachineCount)) ||
-          (record.internalTransportProfile != MothershipInternalTransportProfile::tls &&
-           record.internalTransportProfile != MothershipInternalTransportProfile::aegisX25519V1)) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      for (uint32_t index = 0; index < record.bgpAuthorizedOriginPrefixes.size(); ++index)
-      {
-        const IPPrefix& prefix = record.bgpAuthorizedOriginPrefixes[index];
-        if (prefix.cidr > (prefix.network.is6 ? 128 : 32) || !prefix.equals(prefix.canonicalized()) ||
-            !mothershipProviderBGPOriginPrefixAllowed(prefix)) return false;
-        for (uint32_t other = 0; other < index; ++other)
-          if (prefix.equals(record.bgpAuthorizedOriginPrefixes[other])) return false;
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.providerManagedBGP = false;
-      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      cluster = std::move(record.cluster);
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV6Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV6Header.size(), serialized.size() - clusterRecordV6Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV6 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
-          record.cluster.test.specified == false ||
-          record.spareMachineCount != 1 ||
-          record.cluster.test.storageDeviceCount != 0 || record.cluster.test.enableFakeIpv4Boundary ||
-          record.cluster.test.machineCount <= record.spareMachineCount ||
-          record.cluster.nBrains == 0 ||
-          record.cluster.nBrains > record.cluster.test.machineCount - record.spareMachineCount ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          (record.internalTransportProfile != MothershipInternalTransportProfile::tls &&
-           record.internalTransportProfile != MothershipInternalTransportProfile::aegisX25519V1)) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.test.spareMachineCount = record.spareMachineCount;
-      record.cluster.providerManagedBGP = false;
-      cluster = std::move(record.cluster);
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV5Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV5Header.size(), serialized.size() - clusterRecordV5Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV5 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
-          (record.internalTransportProfile != MothershipInternalTransportProfile::tls &&
-           record.internalTransportProfile != MothershipInternalTransportProfile::aegisX25519V1)) return false;
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      record.cluster.internalTransportProfile = record.internalTransportProfile;
-      record.cluster.providerManagedBGP = false;
-      cluster = std::move(record.cluster);
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV4Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV4Header.size(), serialized.size() - clusterRecordV4Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV4 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
-          record.adoptedMachineUUIDs.size() != record.cluster.machines.size())
-      {
-        return false;
-      }
-
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
-      }
-      cluster = std::move(record.cluster);
-      cluster.internalTransportProfile = MothershipInternalTransportProfile::tls;
-      cluster.providerManagedBGP = false;
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV3Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV3Header.size(), serialized.size() - clusterRecordV3Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV3 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false ||
-          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size())
-      {
-        return false;
-      }
-
-      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
-      {
-        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
-      }
-      cluster = std::move(record.cluster);
-      cluster.providerManagedBGP = false;
-      return true;
-    }
-
-    if (recordHasHeader(serialized, clusterRecordV2Header))
-    {
-      String payload = {};
-      payload.assign(serialized.substr(clusterRecordV2Header.size(), serialized.size() - clusterRecordV2Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV2 record = {};
-      if (BitseryEngine::deserializeSafe(payload, record) == false) return false;
-      // V2 predates adopted machine identity tails. A successful historic
-      // decode therefore retains the default zero rack/UUID semantics.
-      cluster = std::move(record.cluster);
-      cluster.mothershipConnectivity.kind = record.connectivity.kind;
-      cluster.providerManagedBGP = false;
-      return true;
-    }
-
-    return false;
+    record.cluster.internalTransportProfile = record.internalTransportProfile;
+    record.cluster.test.spareMachineCount = record.spareMachineCount;
+    record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
+    record.cluster.test.fakePublicIngressBindings = std::move(record.publicIngressBindings);
+    record.cluster.test.osUpdate = std::move(record.osUpdate);
+    record.cluster.managementEndpoint = managementEndpoint;
+    managementEndpoint.clear();
+    record.cluster.providerManagedBGP = record.providerManagedBGP;
+    record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
+    record.cluster.acmeAccountName = std::move(record.acmeAccountName);
+    cluster = std::move(record.cluster);
+    return validateClusterEnvironmentBGP(cluster, nullptr);
   }
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    // Every write upgrades to V15. Older decoders remain supported above, but
-    // only for records whose retired cross-cluster mode was disabled.
-    MothershipProdigyClusterRecordV15 latest = {};
-    latest.managementEndpoint = cluster.managementEndpoint;
-    MothershipProdigyClusterRecordV14& versioned = latest.prior;
-    versioned.osUpdate = cluster.test.osUpdate;
-    MothershipProdigyClusterRecordV13& record = versioned.prior;
+    // Every write emits V15, the only version Mothership reads.
+    MothershipProdigyClusterRecordV15 record = {};
+    record.managementEndpoint = cluster.managementEndpoint;
+    record.osUpdate = cluster.test.osUpdate;
     record.cluster = cluster;
     record.internalTransportProfile = cluster.internalTransportProfile;
     record.adoptedMachineRackUUIDs.reserve(cluster.machines.size());
@@ -1559,8 +965,8 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    BitseryEngine::serialize(payload, latest);
-    latest.managementEndpoint.clear();
+    BitseryEngine::serialize(payload, record);
+    record.managementEndpoint.clear();
     serialized.assign(clusterRecordV15Header);
     serialized.append(payload);
   }
@@ -3642,9 +3048,7 @@ public:
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
         localAuthorityRecoveryCohortsColumnFamily,
-        localMembershipCleanupColumnFamily,
-        statefulStoreSourceBaselineRecordsColumnFamily,
-        statefulStoreSourceBaselineIntentsColumnFamily};
+        localMembershipCleanupColumnFamily};
     std::vector<std::string> names;
     for (const String& family : families) names.push_back(MothershipInlineTidesDBStore::text(family));
     return names;
@@ -5451,89 +4855,6 @@ public:
     if (!db.write(localVMBoundariesColumnFamily, key, encoded, failure)) { recorded = {}; return false; }
     if (failure) failure->clear();
     return true;
-  }
-
-  bool loadStatefulStoreSourceBaseline(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineRecord& recorded,
-                                 bool& found, String *failure = nullptr)
-  {
-    recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(operationUUID, key)) { if (failure) failure->assign("source baseline operation identity is invalid"_ctv); return false; }
-    if (!db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
-      if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
-      if (failure) *failure = readFailure; return false;
-    }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded) ||
-        recorded.command.operationUUID != operationUUID) {
-      recorded = {}; if (failure) failure->assign("source baseline record is corrupt or unsupported"_ctv); return false;
-    }
-    found = true; if (failure) failure->clear(); return true;
-  }
-
-  bool persistStatefulStoreSourceBaselineIntent(const MothershipStatefulStoreSourceBaselineIntent& proposed,
-      MothershipStatefulStoreSourceBaselineIntent& recorded,
-      bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!mothershipStatefulStoreSourceBaselineIntentValid(proposed)) { if (failure) failure->assign("source baseline intent is invalid"_ctv); return false; }
-    G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
-    String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(proposed.command.operationUUID, key)) return false;
-    if (db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded)) {
-        recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false;
-      }
-      String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = proposed;
-      resumed = BitseryEngine::serialize(oldBytes, oldCopy) && BitseryEngine::serialize(newBytes, newCopy) && oldBytes.equal(newBytes);
-      if (!resumed && failure) failure->assign("source baseline intent conflicts with durable operation"_ctv);
-      return resumed;
-    }
-    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    if (!mothershipStatefulStoreSourceBaselineCanStart(proposed, failure)) return false;
-    recorded = proposed; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, failure);
-  }
-
-  bool loadStatefulStoreSourceBaselineIntent(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineIntent& recorded,
-      bool& found, String *failure = nullptr)
-  {
-    recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(operationUUID, key)) return false;
-    if (!db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
-      if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
-      if (failure) *failure = readFailure; return false;
-    }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded) ||
-        recorded.command.operationUUID != operationUUID) { recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false; }
-    found = true; if (failure) failure->clear(); return true;
-  }
-
-  bool recordStatefulStoreSourceBaseline(const MothershipStatefulStoreSourceBaselineRecord& requested,
-                                   MothershipStatefulStoreSourceBaselineRecord& recorded, bool& resumed,
-                                   String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!mothershipStatefulStoreSourceBaselineRecordValid(requested)) {
-      if (failure) failure->assign("source baseline record does not bind an exact completed EWR command"_ctv); return false;
-    }
-    G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
-    String key = {}, encoded = {}, readFailure = {};
-    if (!statefulStoreSourceBaselineKey(requested.command.operationUUID, key)) return false;
-    if (db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded)) {
-        recorded = {}; if (failure) failure->assign("source baseline durable record is corrupt"_ctv); return false;
-      }
-      String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = requested;
-      resumed = BitseryEngine::serialize(oldBytes, oldCopy) && BitseryEngine::serialize(newBytes, newCopy) && oldBytes.equal(newBytes);
-      if (!resumed && failure) failure->assign("source baseline operation conflicts with immutable completed receipt"_ctv);
-      return resumed;
-    }
-    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    MothershipStatefulStoreSourceBaselineIntent intent; bool found = false;
-    const bool loaded = loadStatefulStoreSourceBaselineIntent(requested.command.operationUUID, intent, found, failure);
-    if (!mothershipStatefulStoreSourceBaselineCanComplete(requested, loaded && found ? &intent : nullptr, failure))
-      return false;
-    recorded = requested; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, failure);
   }
 
   bool admitLocalVMMachineFault(const MothershipLocalVMMachineFaultRequest& requested,

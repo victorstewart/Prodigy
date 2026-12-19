@@ -13,22 +13,55 @@
 #include <services/memfd.h>
 
 namespace ProdigyWire {
-// Startup 03 requires the background child descriptor in both forms.
-constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
+// Startup 04 retains the background child descriptor and uses named pairing tails.
+constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '4'};
 // The full (Bitsery) startup parameters, for wormholes, whiteholes and
 // stateful topology.  Each reader rejects the other's magic.
-constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '3'};
+constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '4'};
 constexpr static uint8_t credentialBundleMagic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static uint8_t credentialDeltaMagic[8] = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
-constexpr static uint8_t tlsResumptionApplyAckMagic[8] = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
+// The one container credential acknowledgement: TLS identity results, then
+// TLS resumption results (either list may be empty).
 constexpr static uint8_t credentialApplyAckMagic[8] = {'P', 'R', 'D', 'C', 'A', 'C', '0', '1'};
 constexpr static uint32_t maxControlFrameBytes = 256u * 1024u * 1024u;
 constexpr static uint32_t maxWireStringBytes = 16u * 1024u * 1024u;
 constexpr static uint32_t maxWireCollectionElements = 16u * 1024u;
 static_assert(maxWireCollectionElements == prodigyContainerPairingsMax);
 
+// Every Prodigy Message frame, including each one that carries a container
+// artifact (Mothership to Brain, Brain to Neuron, hot artifact staging), is
+// parsed with maxControlFrameBytes as its ceiling. MessageBase::size is a
+// uint32, so the frame code could never exceed 4294967295 bytes either.
+static_assert(uint64_t(maxControlFrameBytes) <= uint64_t(std::numeric_limits<decltype(Message::size)>::max()));
+
+// Bytes an artifact frame spends beside the artifact and the encoded plan or
+// request it carries: the 8-byte header, an identifier of at most 8 bytes, two
+// 4-byte length prefixes with their 4- and 8-byte alignment, and the 16-byte
+// tail alignment.
+constexpr static uint64_t artifactFrameFixedBytes = 64;
+
+// An artifact travels in one frame: 256 MiB is Prodigy's permanent artifact
+// limit, so Mothership refuses one that cannot fit before transferring anything.
+static inline bool containerArtifactFitsWire(uint64_t artifactBytes, uint64_t companionBytes, String *failure = nullptr)
+{
+  const uint64_t envelopeBytes = companionBytes > UINT64_MAX - artifactFrameFixedBytes
+                                     ? UINT64_MAX
+                                     : artifactFrameFixedBytes + companionBytes;
+  if (envelopeBytes <= maxControlFrameBytes && artifactBytes <= uint64_t(maxControlFrameBytes) - envelopeBytes)
+  {
+    return true;
+  }
+  if (failure)
+  {
+    failure->snprintf<"artifact is {itoa} bytes compressed; the Prodigy wire limit is {itoa} bytes (256 MiB) per message, {itoa} of which the deployment message itself needs"_ctv>(
+        artifactBytes,
+        uint64_t(maxControlFrameBytes),
+        envelopeBytes);
+  }
+  return false;
+}
+
 static bool deserializeCredentialDelta(const String& input, CredentialDelta& delta);
-static bool deserializeTlsResumptionApplyAck(const String& input, TlsResumptionApplyAck& ack);
 static bool deserializeCredentialApplyAck(const String& input, CredentialApplyAck& ack);
 
 class Writer {
@@ -887,16 +920,6 @@ static bool extractCredentialDeltaFields(Reader& reader, CredentialDelta& delta)
          extractStringVector(reader, delta.removedResumptionWormholeNames);
 }
 
-static bool appendTlsResumptionApplyAckFields(Writer& writer, const TlsResumptionApplyAck& ack)
-{
-  return appendTlsResumptionApplyResults(writer, ack.results);
-}
-
-static bool extractTlsResumptionApplyAckFields(Reader& reader, TlsResumptionApplyAck& ack)
-{
-  return extractTlsResumptionApplyResults(reader, ack.results);
-}
-
 static bool appendCredentialApplyAckFields(Writer& writer, const CredentialApplyAck& ack)
 {
   return appendTlsIdentityApplyResults(writer, ack.tlsResults) &&
@@ -1187,7 +1210,6 @@ static bool containerPairingFrameFor(uint64_t service, uint32_t peerShardGroup, 
   frame.port = port;
   frame.secret = secret;
   frame.address = address;
-  frame.pairingToken = service;
   return frame.role != 0 && frame.setPeerApplicationName(peerApplicationName.data(), peerApplicationName.size());
 }
 
@@ -1214,13 +1236,6 @@ static bool deserializeCredentialDeltaFramePayload(const uint8_t *input, uint64_
   String payload;
   payload.setInvariant(const_cast<uint8_t *>(input), inputSize);
   return deserializeCredentialDelta(payload, delta);
-}
-
-static bool deserializeTlsResumptionApplyAckFramePayload(const uint8_t *input, uint64_t inputSize, TlsResumptionApplyAck& ack)
-{
-  String payload;
-  payload.setInvariant(const_cast<uint8_t *>(input), inputSize);
-  return deserializeTlsResumptionApplyAck(payload, ack);
 }
 
 static bool deserializeCredentialApplyAckFramePayload(const uint8_t *input, uint64_t inputSize, CredentialApplyAck& ack)
@@ -1273,29 +1288,6 @@ static bool deserializeCredentialDelta(const String& input, CredentialDelta& del
   }
 
   delta = std::move(decoded);
-  return true;
-}
-
-static bool serializeTlsResumptionApplyAck(String& output, const TlsResumptionApplyAck& ack)
-{
-  output.clear();
-  Writer writer(output);
-  writer.header(tlsResumptionApplyAckMagic);
-  return appendTlsResumptionApplyAckFields(writer, ack);
-}
-
-static bool deserializeTlsResumptionApplyAck(const String& input, TlsResumptionApplyAck& ack)
-{
-  Reader reader(input);
-  TlsResumptionApplyAck decoded;
-  if (reader.header(tlsResumptionApplyAckMagic) == false ||
-      extractTlsResumptionApplyAckFields(reader, decoded) == false ||
-      reader.done() == false)
-  {
-    return false;
-  }
-
-  ack = std::move(decoded);
   return true;
 }
 
@@ -1355,7 +1347,7 @@ static bool extractStartupPairings(Reader& reader, Vector<ProdigyPairingFrame>& 
   return true;
 }
 
-// PRDPAR03, field by field as the SDK contract (WIRE.md) lists it.
+// PRDPAR04, field by field as the SDK contract (WIRE.md) lists it.
 static bool serializeContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
@@ -1579,7 +1571,7 @@ static bool startupConditionalSlotValid(const ContainerParameters& parameters)
        topology.shardGroup == parameters.shardGroup);
 }
 
-// PRDPBF03 then the Bitsery ContainerParameters.
+// PRDPBF04 then the Bitsery ContainerParameters.
 static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();

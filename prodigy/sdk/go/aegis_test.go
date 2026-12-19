@@ -24,7 +24,6 @@ func TestAegisSessionFixtures(t *testing.T) {
 		ServiceShardGroup:   NoShardGroup,
 		PeerShardGroup:      NoShardGroup,
 		Port:                3210,
-		PairingToken:        0x2233000000001001,
 		PeerApplicationName: "Inventory",
 	}
 
@@ -32,7 +31,7 @@ func TestAegisSessionFixtures(t *testing.T) {
 	if advertiser := AegisSessionFromAdvertisement(pairing); advertiser.Role != AegisRoleAdvertiser || advertiser.PairingHash() != session.PairingHash() {
 		t.Fatalf("advertiser session = %+v", advertiser)
 	}
-	if session.Role != AegisRoleSubscriber || session.PairingToken != pairing.PairingToken {
+	if session.Role != AegisRoleSubscriber || session.Secret != pairing.Secret {
 		t.Fatalf("subscriber session = %+v", session)
 	}
 	aux := []byte("mesh-aegis")

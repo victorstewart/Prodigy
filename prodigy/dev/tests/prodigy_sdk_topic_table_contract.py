@@ -99,7 +99,7 @@ class SdkTopicTableContract(unittest.TestCase):
 
     def test_stateful_store_wire_slots(self):
         # Cross-language agreement alone would miss a coordinated renumbering.
-        self.assertEqual(self.cpp[26], "statefulStoreSourceBaseline")
+        self.assertEqual(self.cpp[26], "reserved26")
         self.assertEqual(self.cpp[27], "statefulStoreSourceCut")
         self.assertEqual(self.cpp[28], "statefulStoreProofRecovery")
 
@@ -121,6 +121,109 @@ class SdkTopicTableContract(unittest.TestCase):
 
     def test_rust_decoder_matches_its_enum(self):
         self.assertEqual(self.decoded, self.rust)
+
+
+def prodigy_container_topics():
+    """enums/datacenter.h's ContainerTopic, numbered as the compiler does."""
+    text = (ROOT / "enums/datacenter.h").read_text()
+    start = text.index("enum class ContainerTopic")
+    body = text[text.index("{", start) + 1:text.index("};", start)]
+    table, value = {}, 0
+    for line in body.splitlines():
+        line = line.split("//")[0].strip().rstrip(",")
+        if not line:
+            continue
+        name, _, explicit = line.partition("=")
+        if explicit.strip():
+            value = int(explicit.strip())
+        table[value] = name.strip()
+        value += 1
+    return table
+
+
+def neuron_sent_topics():
+    """Every ContainerTopic the Neuron writes to a container's stream."""
+    sent = set()
+    for path in sorted((ROOT / "prodigy/neuron").glob("*.h")):
+        for line in path.read_text().splitlines():
+            code = line.split("//")[0]
+            if "case ContainerTopic::" in code:
+                continue
+            sent.update(re.findall(r'ContainerTopic::([A-Za-z0-9]+)', code))
+    return sent
+
+
+def squashed(name):
+    return re.sub(r'[^a-z0-9]', '', name.lower())
+
+
+def go_topics(text):
+    table = {}
+    block = text[text.index("ContainerTopicNone ContainerTopic = iota"):]
+    block = block[:block.index(")")]
+    for value, line in enumerate(block.splitlines()):
+        match = re.match(r'\s*(ContainerTopic[A-Za-z0-9]+|_)\b', line)
+        if match and match.group(1) != "_":
+            table[value] = match.group(1)[len("ContainerTopic"):]
+    for name, value in re.findall(r'\b(?:const\s+)?ContainerTopic([A-Za-z0-9]+)\s+ContainerTopic\s*=\s*(\d+)', text):
+        table[int(value)] = name
+    return table
+
+
+def sdk_topic_tables():
+    sdk = ROOT / "prodigy/sdk"
+    c_text = (sdk / "c/prodigy_neuron_hub.h").read_text()
+    python_text = (sdk / "python/neuron_hub.py").read_text()
+    python_body = python_text[python_text.index("class ContainerTopic(IntEnum)"):]
+    python_body = python_body[:python_body.index("\n\n\n")]
+    ts_text = (sdk / "typescript/neuron_hub.ts").read_text()
+    ts_body = ts_text[ts_text.index("export const ContainerTopic"):]
+    ts_body = ts_body[:ts_body.index("} as const")]
+    return {
+        "c": {int(v): n for n, v in re.findall(r'PRODIGY_CONTAINER_TOPIC_([A-Z0-9_]+)\s*=\s*(\d+)', c_text)},
+        "cpp": entries(enum_body((sdk / "cpp/neuron_hub.h").read_text(), "enum class ContainerTopic")),
+        "rust": entries(enum_body((sdk / "rust/neuron_hub.rs").read_text(), "pub enum ContainerTopic")),
+        "go": go_topics((sdk / "go/neuron_hub.go").read_text()),
+        "python": {int(v): n for n, v in re.findall(r'^\s*([A-Z][A-Z0-9_]*)\s*=\s*(\d+)\s*$', python_body, re.M)},
+        "typescript": {int(v): n for n, v in re.findall(r'^\s*([A-Za-z][A-Za-z0-9]*)\s*:\s*(\d+)', ts_body, re.M)},
+    }
+
+
+class SdkTopicsMatchProdigy(unittest.TestCase):
+    """Every SDK names Prodigy's topic at each number it decodes, and decodes
+    every topic the Neuron writes to a container. A topic the Neuron sends but
+    an SDK does not know is a protocol error there, which drops the container's
+    connection (39 and 41 once did this to every SDK)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prodigy = prodigy_container_topics()
+        cls.sent = neuron_sent_topics()
+        cls.sdks = sdk_topic_tables()
+
+    def test_tables_parsed(self):
+        self.assertEqual(self.prodigy[0], "none")
+        self.assertEqual(self.prodigy[41], "conditionalHandoff")
+        self.assertIn("statefulShardGroups", self.sent)
+        for language, table in self.sdks.items():
+            with self.subTest(language=language):
+                self.assertGreater(len(table), 14)
+
+    def test_every_sdk_topic_names_the_prodigy_topic(self):
+        for language, table in self.sdks.items():
+            with self.subTest(language=language):
+                wrong = [f"{value}: {name} != {self.prodigy.get(value)}" for value, name in sorted(table.items())
+                         if not name.lower().startswith("reserved")
+                         and squashed(name) != squashed(self.prodigy.get(value, ""))]
+                self.assertEqual(wrong, [])
+
+    def test_every_sdk_decodes_what_the_neuron_sends(self):
+        numbers = {name: value for value, name in self.prodigy.items()}
+        for language, table in self.sdks.items():
+            with self.subTest(language=language):
+                known = {squashed(name) for name in table.values()}
+                missing = sorted(f"{numbers[name]}: {name}" for name in self.sent if squashed(name) not in known)
+                self.assertEqual(missing, [])
 
 
 ROLE_VALUES = {"clients": 1, "siblings": 2, "cousins": 3, "seeding": 4, "sharding": 5}

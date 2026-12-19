@@ -53,7 +53,7 @@ public:
    int64_t authenticationDeadlineNs = 0;
    bytell_hash_map<uint64_t, PendingRequest *> requests;
 
-   void prepare(uint64_t advertisedService, int acceptedSlot)
+   void prepare(int acceptedSlot)
    {
       AegisStream::reset();
       identified = false;
@@ -65,7 +65,6 @@ public:
           int64_t(authenticationTimeoutMilliseconds) * 1'000'000;
       requests.clear();
       role = ServiceRole::advertiser;
-      service = advertisedService;
       fslot = acceptedSlot;
       isFixedFile = true;
       if (rBuffer.remainingCapacity() == 0)
@@ -660,32 +659,33 @@ public:
       return true;
    }
 
-   void pairing(uint128_t secret, uint64_t service, bool activate)
+   // Report whether this is a valid resolver advertisement. The registry
+   // handles collisions and capacity per subscriber, including at startup.
+   bool advertisementPairing(const ProdigyPairingFrame& pairing)
    {
-      if (secret == 0 || service != runtime.service)
+      if (!runtime.acceptsAdvertisement(pairing))
       {
-         return;
+         return false;
       }
 
-      const uint64_t hash = AegisStream::generateSecretServiceHash(secret, service);
-      if (activate)
+      const uint64_t hash = AegisStream::generateSecretHash(pairing.secret);
+      if (pairing.activate)
       {
          const PairingRegistry::ActivationResult result =
-             pairings.activate(hash, secret);
+             pairings.activate(hash, pairing.secret);
          if (result.displacedOwner)
          {
             closeStream(result.displacedOwner);
          }
-         return;
       }
-
-      if (Stream *stream = pairings.deactivate(hash, secret))
+      else if (Stream *stream = pairings.deactivate(hash, pairing.secret))
       {
          if (streamPool.contains(stream))
          {
             closeStream(stream);
          }
       }
+      return true;
    }
 
    void shutdown(void)
@@ -748,7 +748,7 @@ public:
          Stream *stream = streamPool.get();
          if (stream)
          {
-            stream->prepare(runtime.service, fslot);
+            stream->prepare(fslot);
             RingDispatcher::installMultiplexee(stream, this);
             Ring::queueRecv(stream, authenticationTimeoutMilliseconds);
          }
@@ -888,8 +888,7 @@ public:
       RingDispatcher::eraseMultiplexee(stream);
       if (stream->secret != 0)
       {
-         const uint64_t hash = AegisStream::generateSecretServiceHash(
-             stream->secret, stream->service);
+         const uint64_t hash = AegisStream::generateSecretHash(stream->secret);
          (void)pairings.release(hash, stream->secret, stream);
       }
       stream->clearForPool();

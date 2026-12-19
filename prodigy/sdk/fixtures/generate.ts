@@ -348,7 +348,7 @@ function byteRange(first: number): Uint8Array
 }
 
 // The canonical pairing every SDK asserts: secret 0x00..0x0f, address
-// 0x20..0x2f, the transitional pairing token, role clients, port 3210.
+// 0x20..0x2f, role clients, port 3210.
 interface PairingFixture
 {
    activate: boolean
@@ -361,7 +361,6 @@ interface PairingFixture
 
 const PAIRING_FIXTURE_SECRET = byteRange(0x00)
 const PAIRING_FIXTURE_ADDRESS = byteRange(0x20)
-const PAIRING_FIXTURE_TOKEN = 0x0003010000000003n
 
 // The subscriber is paired with an Inventory member in shard group 2.
 const SUBSCRIPTION_PAIRING_FIXTURE: PairingFixture = {
@@ -395,17 +394,16 @@ function encodePairingTail(pairing: PairingFixture): Buffer
    writer.u16(pairing.port)
    writeU128(writer, PAIRING_FIXTURE_SECRET)
    writeU128(writer, PAIRING_FIXTURE_ADDRESS)
-   writer.u64(PAIRING_FIXTURE_TOKEN)
    writer.u8(name.length)
    writer.raw(name)
    return writer.finish()
 }
 
-// version u8 (1), activate u8, then the tail: 55 + n bytes.
+// version u8 (2), activate u8, then the tail: 47 + n bytes.
 function encodePairingPayload(pairing: PairingFixture): Buffer
 {
    const writer = new Writer()
-   writer.u8(1)
+   writer.u8(2)
    writer.boolean(pairing.activate)
    writer.raw(encodePairingTail(pairing))
    return writer.finish()
@@ -693,18 +691,19 @@ function writeMalformedFixtures(
    const renamed = (peerApplicationName: string): Buffer =>
       encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
    const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
-      ["pairing.version_2", "pairingPayload", "version is 2, not 1", withByte(subscriptionPairingPayload, 0, 2)],
+      ["pairing.version_1", "pairingPayload", "retired version 1", withByte(subscriptionPairingPayload, 0, 1)],
       ["pairing.activate_2", "pairingPayload", "activate is 2, not 0 or 1", withByte(subscriptionPairingPayload, 1, 2)],
       ["pairing.role_0", "pairingPayload", "role is 0, below clients", withByte(subscriptionPairingPayload, 2, 0)],
       ["pairing.role_6", "pairingPayload", "role is 6, above sharding", withByte(subscriptionPairingPayload, 2, 6)],
       ["pairing.reserved_1", "pairingPayload", "reserved byte is 1, not 0", withByte(subscriptionPairingPayload, 3, 1)],
-      ["pairing.name_length_0", "pairingPayload", "peer name is empty (55 bytes)", renamed("")],
+      ["pairing.name_length_0", "pairingPayload", "peer name is empty (47 bytes)", renamed("")],
       ["pairing.name_length_97", "pairingPayload", "peer name is 97 bytes, above 96", renamed("A".repeat(97))],
       ["pairing.name_byte_invalid", "pairingPayload", "peer name byte '@' is outside [A-Za-z0-9_.-]", renamed("Invent@ry")],
       ["pairing.name_digit_first", "pairingPayload", "peer name 9lives starts with a digit", renamed("9lives")],
-      ["pairing.truncated", "pairingPayload", "one byte short of 55 + n", subscriptionPairingPayload.subarray(0, subscriptionPairingPayload.length - 1)],
+      ["pairing.truncated", "pairingPayload", "one byte short of 47 + n", subscriptionPairingPayload.subarray(0, subscriptionPairingPayload.length - 1)],
       ["pairing.trailing_byte", "pairingPayload", "one byte follows the name", Buffer.concat([subscriptionPairingPayload, Buffer.from([0])])],
       ["startup.magic_prdpar01", "containerParameters", "retired PRDPAR01 magic", Buffer.concat([Buffer.from("PRDPAR01", "ascii"), containerParametersBytes.subarray(8)])],
+      ["startup.magic_prdpar03", "containerParameters", "retired PRDPAR03 magic", Buffer.concat([Buffer.from("PRDPAR03", "ascii"), containerParametersBytes.subarray(8)])],
       ["startup.isolated_child_cgroups_65", "containerParameters", "65 complete isolated child descriptors exceed the limit of 64", withChildren([...atLimit, 67], 68, 69)],
       ["startup.isolated_child_cgroup_2", "containerParameters", "isolated child descriptor is below 3", withChildren([2])],
       ["startup.isolated_child_cgroup_minus_1", "containerParameters", "isolated child descriptor cannot use the background sentinel", withChildren([-1])],
@@ -969,8 +968,8 @@ function main(): void
    assert.deepEqual(decodeResizeAdoptionDeclaration(declaredPayload), { acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
    assert.deepEqual(decodeResizeAdoptionDeclaration(undeclaredPayload), { acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
 
-   assert.equal(subscriptionPairingPayload.length, 64)
-   assert.equal(advertisementPairingPayload.length, 62)
+   assert.equal(subscriptionPairingPayload.length, 56)
+   assert.equal(advertisementPairingPayload.length, 54)
    for (const [payload, fixture] of [
       [subscriptionPairingPayload, SUBSCRIPTION_PAIRING_FIXTURE],
       [advertisementPairingPayload, ADVERTISEMENT_PAIRING_FIXTURE]
@@ -984,7 +983,6 @@ function main(): void
       assert.equal(pairing.port, fixture.port)
       assert.deepEqual(pairing.secret.bytes, PAIRING_FIXTURE_SECRET)
       assert.deepEqual(pairing.address.bytes, PAIRING_FIXTURE_ADDRESS)
-      assert.equal(pairing.pairingToken, PAIRING_FIXTURE_TOKEN)
       assert.equal(pairing.peerApplicationName, fixture.peerApplicationName)
    }
    assert.deepEqual(decodedParameters.subscriptionPairings[0], decodePairingPayload(subscriptionPairingPayload))

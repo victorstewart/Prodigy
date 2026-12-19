@@ -85,9 +85,6 @@ int main(void)
   pairing.service_shard_group = PRODIGY_NO_SHARD_GROUP;
   pairing.peer_shard_group = PRODIGY_NO_SHARD_GROUP;
   pairing.port = 3210u;
-  /* Transitional and opaque: Prodigy supplies it and the Aegis hash reads it.
-   * This value reproduces the published AEGIS.md vectors. */
-  pairing.pairing_token = 0x2233000000001001ULL;
   memcpy(pairing.peer_application_name, "Inventory", sizeof("Inventory"));
   pairing.peer_application_name_length = (uint8_t)(sizeof("Inventory") - 1u);
 

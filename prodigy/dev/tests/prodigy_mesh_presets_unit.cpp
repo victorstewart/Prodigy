@@ -34,26 +34,11 @@ int main()
       MeshRegistry::app::applicationID, std::uint8_t(ProdigySDK::ServiceRole::role))); \
   if (!matchesService("MeshRegistry::" #app "::" #role, MeshRegistry::app::role)) return 3; \
   ++services;
-// The probe selects an identity without adding a public application or
-// service. The mapping counts below must still cover only the mesh rows.
-#define PRODIGY_BASELINE_PROBE(id) static_assert(MeshRegistry::sourceBaselineProbeID == (id));
+// Prodigy itself names nothing beyond DNS. A supplied manifest adds exactly
+// its own rows.
 #ifdef PRODIGY_MESH_PRESET_MANIFEST
 #include PRODIGY_MESH_PRESET_MANIFEST
-#else
-#include <services/mesh.presets.compat.inc>
 #endif
-#ifdef PRODIGY_BASELINE_PROBE_PRESENT
-  static_assert(sourceBaselineProbeDeclared);
-  static_assert(sizeof(ReservedApplicationID<sourceBaselineProbeID>) > 0);
-  if (applicationNameMappings.find(sourceBaselineProbeID) != applicationNameMappings.end()) return 6;
-#else
-  static_assert(!sourceBaselineProbeDeclared);
-#endif
-#if !defined(PRODIGY_MESH_PRESET_MANIFEST) || !defined(PRODIGY_BASELINE_PROBE_PRESENT)
-  static_assert(MeshRegistry::sourceBaselineProbeID == 11);
-#endif
-#undef PRODIGY_BASELINE_PROBE_PRESENT
-#undef PRODIGY_BASELINE_PROBE
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
   return applicationIDMappings.size() == applications && applicationNameMappings.size() == applications &&

@@ -87,6 +87,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <prodigy/child.process.signal.h>
 #include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 
 extern char **environ;
@@ -1240,14 +1241,18 @@ private:
     terminateDeadlineMs = nowMs() + terminateGraceMs;
     for (auto& connection : connections)
       if (!connection->finished.load() && connection->session && connection->pid > 1 && connection->pid != ::getpid())
-        (void)::kill(connection->pid, SIGINT);
+        (void)prodigySignalProcess(connection->pid, SIGINT);
   }
 
   // Runs hooks.ownsLiveResources on its own thread and never waits for it.
   // Until an answer arrives the daemon counts as owning resources (it stays
   // up), which is the safe side; an answer later than resourceCheckDeadlineMs
   // is logged once per occurrence so an operator can see why it stays up.
-  bool checkLiveResources(int64_t now)
+  //
+  // An answer is about the state when the check started. A client that
+  // connected after that may have created resources, so such an answer is
+  // discarded and the next idle tick asks again.
+  bool checkLiveResources(int64_t now, int64_t lastActivity)
   {
     if (!resourceCheckRunning)
     {
@@ -1266,6 +1271,11 @@ private:
     {
       resourceThread.join();
       resourceCheckRunning = false;
+      if (lastActivity >= resourceCheckStartedMs)
+      {
+        nextResourceCheckMs = now;
+        return true;
+      }
       nextResourceCheckMs = now + 5'000;
       return resourceCheckAnswer.load();
     }
@@ -1405,7 +1415,7 @@ public:
       if (!stateStillPresent()) return shutdown("state directory removed");
       if (!socketStillOurs()) return shutdown("socket removed");
       if (now - idleSince < idleMs()) continue;
-      if (hooks.ownsLiveResources && now >= nextResourceCheckMs) ownsResources = checkLiveResources(now);
+      if (hooks.ownsLiveResources && now >= nextResourceCheckMs) ownsResources = checkLiveResources(now, idleSince);
       if (!ownsResources) return shutdown("idle");
     }
   }
@@ -2011,9 +2021,11 @@ inline int stopCommand(void)
     {
       ::close(lockFD);
       // The daemon releases its lock before closing its stores; report it
-      // stopped once the process itself is gone.
+      // stopped once the process itself has finished. The daemon is not this
+      // process's child, and whatever adopted it may never reap it, so an
+      // exited daemon left as a zombie counts as finished.
       const int64_t exitDeadline = nowMs() + 10'000;
-      while (result.pid > 1 && nowMs() < exitDeadline && !(::kill(result.pid, 0) != 0 && errno == ESRCH)) ::usleep(5'000);
+      while (result.pid > 1 && nowMs() < exitDeadline && !prodigyProcessFinished(result.pid)) ::usleep(5'000);
       std::printf("stop success=1 running=1 pid=%lld\n", (long long)result.pid);
       return EXIT_SUCCESS;
     }

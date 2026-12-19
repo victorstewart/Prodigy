@@ -13,6 +13,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_mesh_applications.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 
 // Brain-to-Neuron pairing controls as the Brain sends them: the peer is named
@@ -139,19 +141,6 @@ static void createFreshTestRing()
 class TestBrain : public Brain {
 public:
 
-  // A failed deployment leaves a 90 s cleanup timer on the shared Ring.
-  // Even a cancelled timeout completes against the packet, so retire the
-  // Ring and its tracking before destroying this stack fixture.
-  ~TestBrain()
-  {
-    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
-    {
-      RingLifecycle *savedLifecycler = Ring::lifecycler;
-      createFreshTestRing();
-      Ring::lifecycler = savedLifecycler;
-    }
-  }
-
   void timeoutHandlerForTest(TimeoutPacket *packet, int result)
   {
     timeoutHandler(packet, result);
@@ -229,8 +218,10 @@ public:
     (void)machine;
   }
 
+  bool useWormholeRuntimeTimers = false;
   void armWormholeRuntimeAckDeadline(ContainerView *container) override
   {
+    if (useWormholeRuntimeTimers) return Brain::armWormholeRuntimeAckDeadline(container);
     if (weAreMaster && container != nullptr && container->wormholeRuntimePendingMachines.empty() == false)
     {
       wormholeRuntimeAckDeadlineArmCalls += 1;
@@ -2853,14 +2844,18 @@ static void testStackTimeoutLifetimes(TestSuite& suite)
     const auto space = Ring::submissionQueueSpaceLeft();
     {
       TestBrain brain = {};
-      brain.failedDeployments[1].failedAtMs = Time::now<TimeResolution::ms>();
+      // Long expired, so the cleaner is due in 1 ms.
+      brain.failedDeployments[1].failedAtMs = 1;
       brain.armFailedDeploymentCleaner();
       suite.expect(brain.failedDeploymentCleanerArmed && Ring::submissionQueueSpaceLeft() < space,
                    "stack_brain_queues_failed_deployment_cleaner");
     }
-    // Check the unsubmitted timer without waiting 90 s or dispatching stale memory.
-    suite.expect(Ring::getRingFD() > 0 && Ring::submissionQueueSpaceLeft() == space,
-                 "stack_brain_retires_failed_deployment_cleaner");
+    // The Ring outlives the Brain. Run it past the cleaner's deadline: the
+    // destroyed Brain's packet must neither expire nor complete into it.
+    const auto start = std::chrono::steady_clock::now();
+    suite.expect(Ring::getRingFD() > 0 &&
+                     pumpArtifactIOForTest([&]() { return std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(50); }),
+                 "stack_brain_abandons_failed_deployment_cleaner");
   }
 
   ScopedAsyncMothershipRing ring;
@@ -3384,7 +3379,8 @@ public:
 
   ScopedTempDir()
   {
-    char pattern[] = "/tmp/prodigy-neuron-XXXXXX";
+    std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-XXXXXX");
+    char *pattern = patternTemplate.data();
     if (char *created = ::mkdtemp(pattern))
     {
       path = created;
@@ -4097,7 +4093,7 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
 
   // This invalid policy makes the pre-fix path reject without artifact I/O.
   // Role prefixes are only ever the derivation from the application ID: an
-  // authored set (colliding raw values, or Truth's old seeding-3/cousins-4
+  // authored set (colliding raw values, or an old seeding-3/cousins-4
   // numbering) is rejected first, before any deployment is admitted.
   DeploymentPlan collidingRoles = {};
   seedStatefulDeployRequestPlan(collidingRoles, 62'020);
@@ -5386,12 +5382,31 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   successor->brainBlobEchoPeerKeys.clear();
   brain.deploymentsWaitingForDNS.erase(successorPlan.config.deploymentID());
   brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorPlan.config.deploymentID()));
-  suite.expect(successor->state == DeploymentState::none,
-               "recovered_indexed_successor_withheld_ack_retains_none_after_all_other_gates");
+  const uint64_t successorID = successorPlan.config.deploymentID();
+  const int64_t start = successor->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = brain.deploymentReplicationAttemptTimeoutMs(successor);
+  suite.expect(successor->state == DeploymentState::none && start > 0,
+               "recovered_indexed_successor_withheld_ack_arms_replication_deadline");
+  // Re-entering recovery must not restart the clock. Only the silent peer
+  // gets a new attempt on its still-live transport.
+  followerB.queuedStoreArtifactTransportEpochs.insert_or_assign(successorID, followerB.transportEpoch);
+  const bool pendingSend = followerB.pendingSend;
+  followerB.pendingSend = true;
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.driveDeploymentReplicationDeadlines(start + attemptMs);
+  followerB.pendingSend = pendingSend;
+  suite.expect(successor->brainReplicationWaitStartedMs == start &&
+                   successor->brainReplicationAttempts.size() == 1 &&
+                   successor->brainReplicationAttempts.contains(followerBUUID) &&
+                   successor->brainReplicationAttempts[followerBUUID].attempts == 2 &&
+                   !followerB.queuedStoreArtifactTransportEpochs.contains(successorID),
+               "recovered_indexed_successor_retries_only_missing_receipt");
   brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorPlan.config.deploymentID()));
   suite.expect(successor->state == DeploymentState::waitingToDeploy &&
                    brain.deploymentsWaitingForDNS.contains(successorPlan.config.deploymentID()) == false,
                "recovered_indexed_successor_final_ack_resumes_without_unrelated_event");
+  suite.expect(successor->brainReplicationWaitStartedMs == 0 && successor->brainReplicationAttempts.empty(),
+               "recovered_indexed_successor_final_ack_clears_deadline");
 
   // A full snapshot can be backpressured while a prior ArtifactIO completion
   // owns the byte lease. Keep one heartbeat-owned continuation until the
@@ -5447,6 +5462,18 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   suite.expect(successor->state == DeploymentState::none && brain.recoveryPersistenceRetryPending == false &&
                    brain.persistCalls == permanentlyRejectedPersistenceCalls,
                "recovered_indexed_successor_permanent_rejection_does_not_submit_or_retry");
+  suite.expect(std::strstr(brain.recoveryPersistenceFailure.c_str(), "indexed successor restore") != nullptr,
+               "recovered_indexed_successor_permanent_rejection_names_itself");
+  // A deferred retry whose writer then rejects permanently is a dead end:
+  // it must name the stranded recovery instead of dropping it silently.
+  brain.recoveryPersistenceFailure.clear();
+  brain.recoveryPersistenceRetryPending = true;
+  brain.retryDeferredRecoveryPersistence();
+  suite.expect(successor->state == DeploymentState::none && brain.recoveryPersistenceRetryPending == false &&
+                   brain.persistCalls == permanentlyRejectedPersistenceCalls &&
+                   std::strstr(brain.recoveryPersistenceFailure.c_str(), "deferred recovery retry") != nullptr,
+               "deferred_recovery_retry_permanent_rejection_fails_loudly");
+  brain.recoveryPersistenceFailure.clear();
   brain.rejectUpdateSelfPersistenceAdmission = false;
   // Restore the established fixture state used by the idempotency tail below.
   successor->state = DeploymentState::waitingToDeploy;
@@ -5458,11 +5485,161 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
                    brain.deployments.size() == 2 && active->containers.contains(&retained),
                "recovered_indexed_successor_normalization_is_idempotent");
 
+  // Exhaust a new wait while the predecessor still owns the retained member.
+  successor->state = DeploymentState::none;
+  successor->brainBlobEchoPeerKeys.erase(followerBUUID);
+  brain.deploymentReplicationMaxAttempts = 1;
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.driveDeploymentReplicationDeadlines(successor->brainReplicationWaitStartedMs + attemptMs);
+  suite.expect(successor->state == DeploymentState::failed && brain.failedDeployments.contains(successorID) &&
+                   brain.deploymentRecoveryOwed,
+               "recovered_indexed_successor_exhaustion_reports_failure_and_owes_recovery");
+  brain.redriveOwedDeploymentRecovery();
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, successorID));
+  suite.expect(successor->state == DeploymentState::failed && active->next == successor &&
+                   successor->previous == active && active->containers.contains(&retained) &&
+                   brain.deploymentsByApp[activePlan.config.applicationID] == successor && !brain.deploymentRecoveryOwed,
+               "recovered_indexed_successor_late_receipt_preserves_predecessor_and_failed_head");
+
   brain.deployments.clear();
   brain.deploymentsByApp.clear();
   brain.machines.erase(&activeMachine);
   delete active;
   delete successor;
+  brain.deploymentReplicationMaxAttempts = 4;
+  brain.servedDeploymentHistoryKnown = true;
+
+  // The application index can point at an already queued successor. Its
+  // first predecessor still needs the same artifact gate on promotion.
+  ApplicationDeployment hiddenFirst = {};
+  ApplicationDeployment queued = {};
+  seedDeployRequestPlan(hiddenFirst.plan, 62'034);
+  hiddenFirst.plan.canaryCount = 0;
+  queued.plan = hiddenFirst.plan;
+  queued.plan.config.versionID = 2;
+  queued.state = DeploymentState::waitingToDeploy;
+  hiddenFirst.next = &queued;
+  queued.previous = &hiddenFirst;
+  const uint64_t hiddenID = hiddenFirst.plan.config.deploymentID();
+  const uint64_t queuedID = queued.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(hiddenID, &hiddenFirst);
+  brain.deployments.insert_or_assign(queuedID, &queued);
+  brain.deploymentsByApp.insert_or_assign(hiddenFirst.plan.config.applicationID, &queued);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(hiddenFirst.brainReplicationWaitStartedMs > 0 &&
+                   !hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 0 &&
+                   queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_cannot_hide_first_plan_receipt_gate");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  suite.expect(hiddenFirst.brainBlobEchoPeerKeys.size() == 2 &&
+                   hiddenFirst.brainReplicationWaitStartedMs == 0 &&
+                   hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 1 &&
+                   brain.deploymentsByApp[hiddenFirst.plan.config.applicationID] == &queued &&
+                   queued.previous == &hiddenFirst && queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_final_receipt_releases_first_predecessor");
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+
+  // A promoted Brain can index a never-served first plan while another
+  // authoritative Brain still lacks the artifact. Recovery and the final
+  // receipt must use the same placement owner as an ordinary new master.
+  DeploymentPlan firstPlan = {};
+  seedDeployRequestPlan(firstPlan, 62'033);
+  firstPlan.canaryCount = 0;
+  firstPlan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  ApplicationDeployment *first = new ApplicationDeployment();
+  first->plan = firstPlan;
+  const uint64_t firstID = firstPlan.config.deploymentID();
+  brain.deployments.insert_or_assign(firstID, first);
+  brain.deploymentsByApp.insert_or_assign(firstPlan.config.applicationID, first);
+
+  brain.recoverDeploymentsAfterNeuronState();
+  const int64_t firstWaitStarted = first->brainReplicationWaitStartedMs;
+  suite.expect(firstWaitStarted > 0 && first->state == DeploymentState::none &&
+                   first->containers.empty() && !first->recoveredCountersRebuilt && first->nTargetBase == 0,
+               "recovered_first_head_waits_for_every_artifact_receipt");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainReplicationWaitStartedMs == firstWaitStarted &&
+                   first->brainBlobEchoPeerKeys.contains(followerAUUID) && first->containers.empty(),
+               "recovered_first_head_one_receipt_keeps_same_wait");
+
+  Rack firstRack = {};
+  firstRack.uuid = 0x6203301;
+  Machine firstMachine = {};
+  firstMachine.uuid = 0x6203302;
+  firstMachine.private4 = 0x0a002100;
+  firstMachine.slug.assign("recovered-first"_ctv);
+  firstMachine.rack = &firstRack;
+  firstMachine.state = MachineState::healthy;
+  firstMachine.lifetime = MachineLifetime::owned;
+  firstMachine.nLogicalCores_available = 8;
+  firstMachine.memoryMB_available = 8192;
+  firstMachine.storageMB_available = 4096;
+  firstMachine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+  seedPlacementInventory(firstMachine, 2048, 2048);
+  firstRack.machines.insert(&firstMachine);
+  brain.racks.insert_or_assign(firstRack.uuid, &firstRack);
+  brain.machines.insert(&firstMachine);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(first->containers.empty() && first->state == DeploymentState::none,
+               "recovered_first_head_ready_machine_cannot_bypass_receipt");
+
+  RoutableResourceLease firstDNSLease = {};
+  firstDNSLease.kind = RoutableResourceLeaseKind::dnsRecord;
+  firstDNSLease.owner.deploymentID = firstID;
+  firstDNSLease.dnsDeletePending = true;
+  brain.routableResourceLeaseRuntimeState.push_back(firstDNSLease);
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   first->containers.empty() && first->nTargetBase == 0 &&
+                   brain.deploymentsWaitingForDNS.contains(firstID),
+               "recovered_first_head_final_receipt_waits_for_dns");
+  brain.routableResourceLeaseRuntimeState.clear();
+  brain.resumeDNSReadyDeployments();
+  const size_t placed = first->containers.size();
+  const uint32_t deployed = first->nDeployed();
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   !first->brainReplicationWaitStartedMs && first->nTargetBase == 1 &&
+                   placed == 1 && deployed == 1,
+               "recovered_first_head_final_receipt_places_one_member");
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->containers.size() == placed && first->nDeployed() == deployed,
+               "recovered_first_head_reentry_does_not_place_duplicate");
+  if (placed == 1)
+  {
+    ContainerView *member = *first->containers.begin();
+    first->containerIsHealthy(member);
+    first->containerIsRuntimeReady(member);
+    suite.expect(first->schedulingStack.execution == nullptr && first->nSuspended == 0 &&
+                     first->waitingOnContainers.empty(),
+                 "recovered_first_head_health_completes_scheduler_before_cleanup");
+  }
+
+  Vector<ContainerView *> placedMembers = {};
+  for (ContainerView *member : first->containers) placedMembers.push_back(member);
+  first->waitingOnContainers.clear();
+  first->toSchedule.clear();
+  for (ContainerView *member : placedMembers)
+  {
+    first->containers.erase(member);
+    if (member->machine) member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    if (brain.mesh)
+    {
+      brain.mesh->stopAllSubscriptions(member);
+      brain.mesh->stopAllAdvertisments(member);
+    }
+    delete member;
+  }
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  brain.machines.erase(&firstMachine);
+  brain.racks.erase(firstRack.uuid);
+  firstRack.machines.erase(&firstMachine);
+  delete first;
+
   thisBrain = previousBrain;
   thisNeuron = previousNeuron;
 }
@@ -5675,6 +5852,399 @@ static void testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(Tes
   thisNeuron = previousNeuron;
   if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
 
+}
+
+// Drain both the control buffer and the bulk artifact lane into whole logical
+// frames, so a replay is counted whichever lane the peer stream selected.
+static void materializeReplicationDeadlineFrames(TestSuite& suite, BrainView& peer)
+{
+  ProdigyBulkTransfer receiver;
+  String logical;
+  auto consume = [&](Message *message) {
+    auto result = receiver.consume(message, [&](String&& complete) {
+      logical.append(complete);
+    });
+    suite.expect(result != ProdigyBulkTransfer::ConsumeResult::invalid,
+                 "replication_deadline_reassembled_artifact_is_valid");
+    if (result == ProdigyBulkTransfer::ConsumeResult::notFragment)
+      logical.append(reinterpret_cast<const uint8_t *>(message), message->size);
+  };
+  forEachMessageInBuffer(peer.wBuffer, consume);
+  peer.wBuffer.clear();
+  for (unsigned fragment = 0; fragment < 64 && peer.artifacts.queuedTransfers(); ++fragment)
+  {
+    peer.prepareNextArtifactChunk();
+    forEachMessageInBuffer(peer.wBuffer, consume);
+    peer.wBuffer.clear();
+  }
+  peer.wBuffer.append(logical);
+}
+
+// Full replicateDeployment frames (plan plus blob) addressed to one deployment.
+static uint32_t countReplicationDeadlineFrames(BrainView& peer, uint64_t deploymentID)
+{
+  uint32_t count = 0;
+  forEachMessageInBuffer(peer.wBuffer, [&](Message *frame) {
+    if (BrainTopic(frame->topic) != BrainTopic::replicateDeployment || frame->payloadSize() == sizeof(uint64_t))
+    {
+      return;
+    }
+    uint8_t *args = frame->args;
+    String serializedPlan = {};
+    Message::extractToStringView(args, serializedPlan);
+    DeploymentPlan plan = {};
+    if (BitseryEngine::deserializeSafe(serializedPlan, plan) && plan.config.deploymentID() == deploymentID)
+    {
+      count += 1;
+    }
+  });
+  return count;
+}
+
+class ReplicationDeadlineFixture {
+public:
+  static constexpr uint128_t selfUUID = 0x62'040'01;
+  static constexpr uint128_t followerAUUID = 0x62'040'02;
+  static constexpr uint128_t followerBUUID = 0x62'040'03;
+
+  TestSuite& suite;
+  ScopedAsyncMothershipRing& ring;
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mothership mothership = {};
+  TestNeuron self = {};
+  BrainView followerA = {};
+  BrainView followerB = {};
+  NeuronBase *previousNeuron = nullptr;
+  BrainBase *previousBrain = nullptr;
+  Vector<uint64_t> admitted = {};
+  String echoBuffer = {};
+
+  ReplicationDeadlineFixture(TestSuite& _suite, ScopedAsyncMothershipRing& _ring) : suite(_suite), ring(_ring)
+  {
+    self.uuid = selfUUID;
+    previousNeuron = thisNeuron;
+    previousBrain = thisBrain;
+    thisNeuron = &self;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 3;
+    brain.mothership = &mothership;
+    // Seconds-scale production budgets compress to one second per attempt.
+    brain.deploymentReplicationAttemptBaseTimeoutMs = 1'000;
+    brain.deploymentReplicationFloorBytesPerSecond = 1ull << 40;
+    brain.deploymentReplicationMaxAttempts = 4;
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    suite.expect(brain.activateMothershipConnection(&mothership), "replication_deadline_fixture_activates_mothership");
+    brain.hasAuthoritativeTopology = true;
+    for (uint128_t uuid : {selfUUID, followerAUUID, followerBUUID})
+    {
+      ClusterMachine machine = {};
+      machine.isBrain = true;
+      machine.uuid = uuid;
+      brain.authoritativeTopology.machines.push_back(std::move(machine));
+    }
+    followerA.uuid = followerAUUID;
+    followerA.connected = true;
+    followerA.isFixedFile = true;
+    followerA.fslot = 11;
+    followerA.private4 = 0x0b00000a;
+    followerB.uuid = followerBUUID;
+    followerB.connected = true;
+    followerB.isFixedFile = true;
+    followerB.fslot = 12;
+    followerB.private4 = 0x0c00000a;
+    brain.brains.insert(&followerA);
+    brain.brains.insert(&followerB);
+  }
+
+  ~ReplicationDeadlineFixture()
+  {
+    for (uint64_t deploymentID : admitted)
+    {
+      ContainerStore::destroy(deploymentID);
+      if (auto it = brain.deployments.find(deploymentID); it != brain.deployments.end())
+      {
+        if (it->second && brain.deploymentsByApp.contains(it->second->plan.config.applicationID) &&
+            brain.deploymentsByApp[it->second->plan.config.applicationID] == it->second)
+        {
+          brain.deploymentsByApp.erase(it->second->plan.config.applicationID);
+        }
+        delete it->second;
+        brain.deployments.erase(it);
+      }
+      brain.deploymentPlans.erase(deploymentID);
+      brain.failedDeployments.erase(deploymentID);
+      brain.deploymentsWaitingForDNS.erase(deploymentID);
+    }
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+    if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+  }
+
+  // Store reads and artifact publication finish on the ArtifactIO worker.
+  // Wait for it to drain (and for an optional condition) instead of a fixed
+  // sleep, so a loaded host cannot turn a slow read into a false result.
+  bool settle(const std::function<bool()>& condition = {})
+  {
+    auto idle = [&] {
+      const bool drained = !brain.artifactIO || brain.artifactIO->admissionState(0).retainedJobs == 0;
+      return drained && (!condition || condition());
+    };
+    bool done = false;
+    for (uint32_t round = 0; round < 20 && done == false; ++round)
+    {
+      done = pumpArtifactIOForTest(idle);
+    }
+    ring.runFor(20);
+    return done && idle();
+  }
+
+  ApplicationDeployment *admit(uint16_t applicationID, const char *name)
+  {
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, applicationID);
+    String reserveFailure = {};
+    String applicationName = {};
+    applicationName.assign(name);
+    suite.require(brain.reserveApplicationIDMapping(applicationName, plan.config.applicationID, &reserveFailure),
+                  std::string("replication_deadline_reserves_") + name);
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    String containerBlob = prodigyDiscombobulatorBlobHeaderText();
+    containerBlob.append("replication-deadline-artifact-"_ctv);
+    containerBlob.append(applicationName);
+    ContainerStore::destroy(plan.config.deploymentID());
+    String requestBuffer = {};
+    Message *request = buildMothershipMessage(
+        requestBuffer, MothershipTopic::spinApplication, uint16_t(plan.config.applicationID), serializedPlan, containerBlob);
+    brain.mothershipHandler(&mothership, request);
+    const uint64_t deploymentID = plan.config.deploymentID();
+    (void)settle([&] { return brain.deployments.contains(deploymentID); });
+    admitted.push_back(deploymentID);
+    auto it = brain.deployments.find(plan.config.deploymentID());
+    ApplicationDeployment *deployment = it != brain.deployments.end() ? it->second : nullptr;
+    suite.require(deployment != nullptr, std::string("replication_deadline_admits_") + name);
+    return deployment;
+  }
+
+  void echo(BrainView& follower, uint64_t deploymentID)
+  {
+    brain.brainHandler(&follower, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, deploymentID));
+    (void)settle();
+  }
+
+  // Drives the master deadline owner, then reports the full frames each
+  // follower was handed for this deployment by that turn alone.
+  void drive(int64_t nowMs, uint64_t deploymentID, uint32_t& toA, uint32_t& toB)
+  {
+    materializeReplicationDeadlineFrames(suite, followerA);
+    materializeReplicationDeadlineFrames(suite, followerB);
+    followerA.wBuffer.clear();
+    followerB.wBuffer.clear();
+    brain.driveDeploymentReplicationDeadlines(nowMs);
+    (void)settle();
+    materializeReplicationDeadlineFrames(suite, followerA);
+    materializeReplicationDeadlineFrames(suite, followerB);
+    toA = countReplicationDeadlineFrames(followerA, deploymentID);
+    toB = countReplicationDeadlineFrames(followerB, deploymentID);
+  }
+
+  bool mothershipReceivedFailure(const String& reason)
+  {
+    bool found = false;
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *frame) {
+      if (MothershipTopic(frame->topic) != MothershipTopic::spinApplication) return;
+      uint8_t *args = frame->args;
+      uint8_t responseCode = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, responseCode);
+      if (SpinApplicationResponseCode(responseCode) != SpinApplicationResponseCode::failed || args >= frame->terminal()) return;
+      String message = {};
+      Message::extractToStringView(args, message);
+      found |= message.equals(reason);
+    });
+    return found;
+  }
+};
+
+static bool stringContainsText(const String& haystack, const String& needle)
+{
+  if (needle.size() == 0 || needle.size() > haystack.size()) return needle.size() == 0;
+  for (uint64_t offset = 0; offset + needle.size() <= haystack.size(); ++offset)
+  {
+    if (memcmp(haystack.data() + offset, needle.data(), needle.size()) == 0) return true;
+  }
+  return false;
+}
+
+// cold-sat-3g-3: one Brain peer never acknowledges. The master must re-stage
+// the stored artifact to it on a bounded cadence and then fail the deployment
+// with that peer named, in Mothership's deploy stream and applicationReport.
+static void testDeploymentReplicationRetriesThenFailsSilentPeer(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *deployment = fixture.admit(62'041, "SilentPeerApp");
+  if (deployment == nullptr) return;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  fixture.echo(fixture.followerA, deploymentID);
+  fixture.echo(fixture.followerA, deploymentID);
+  suite.expect(deployment->brainBlobEchoPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   deployment->state == DeploymentState::none && deployment->brainReplicationWaitStartedMs > 0,
+               "replication_deadline_silent_peer_blocks_start_and_arms_wait");
+
+  const int64_t start = deployment->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(deployment);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs - 1, deploymentID, toA, toB);
+  suite.expect(toA == 0 && toB == 0 && deployment->state == DeploymentState::none,
+               "replication_deadline_silent_peer_waits_out_the_first_attempt");
+
+  for (uint32_t attempt = 2; attempt <= fixture.brain.deploymentReplicationMaxAttempts; ++attempt)
+  {
+    fixture.drive(start + attemptMs * int64_t(attempt - 1), deploymentID, toA, toB);
+    suite.expect(toB == 1 && toA == 0 && deployment->state == DeploymentState::none,
+                 "replication_deadline_silent_peer_restages_stored_artifact_attempt_" + std::to_string(attempt));
+  }
+
+  fixture.drive(start + attemptMs * int64_t(fixture.brain.deploymentReplicationMaxAttempts), deploymentID, toA, toB);
+  auto failed = fixture.brain.failedDeployments.find(deploymentID);
+  const bool recorded = failed != fixture.brain.failedDeployments.end();
+  String peerText = {};
+  peerText.snprintf<"peerKey={itoa}"_ctv>(uint64_t(ReplicationDeadlineFixture::followerBUUID));
+  suite.expect(deployment->state == DeploymentState::failed && recorded && toB == 0,
+               "replication_deadline_silent_peer_fails_after_last_attempt");
+  suite.expect(recorded && stringContainsText(failed->second.reason, peerText) &&
+                   stringContainsText(failed->second.reason, "never acknowledged"_ctv),
+               "replication_deadline_silent_peer_failure_names_the_peer");
+  suite.expect(recorded && failed->second.hasTerminalReport &&
+                   failed->second.terminalReport.state == DeploymentState::failed &&
+                   failed->second.terminalReport.failureReports.empty() == false &&
+                   failed->second.terminalReport.failureReports.back().report.equals(failed->second.reason),
+               "replication_deadline_silent_peer_failure_reaches_application_report");
+  suite.expect(recorded && fixture.mothershipReceivedFailure(failed->second.reason),
+               "replication_deadline_silent_peer_failure_reaches_deploy_stream");
+
+  // A receipt that arrives after the verdict cannot resurrect the deployment.
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerB, deploymentID);
+  suite.expect(deployment->state == DeploymentState::failed,
+               "replication_deadline_silent_peer_late_receipt_does_not_start_failed_deployment");
+}
+
+// The follower stored the plan (first echo) but the staged blob frame was
+// lost on a live stream. The per-transport store marker suppresses every
+// heartbeat replay, so only the bounded deadline can re-stage it.
+static void testDeploymentReplicationRestagesDroppedBlobFrame(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *deployment = fixture.admit(62'042, "DroppedFrameApp");
+  if (deployment == nullptr) return;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerB, deploymentID);
+  fixture.echo(fixture.followerA, deploymentID);
+  materializeReplicationDeadlineFrames(suite, fixture.followerA);
+  suite.expect(deployment->brainBlobQueuedPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   fixture.followerA.queuedStoreArtifactTransportEpochs.contains(deploymentID) &&
+                   countReplicationDeadlineFrames(fixture.followerA, deploymentID) >= 1,
+               "replication_deadline_dropped_frame_first_echo_stages_blob");
+  // Drop it: the stream stays up, the receipt never arrives.
+  fixture.followerA.wBuffer.clear();
+  fixture.followerA.artifacts.reset();
+  // The pre-existing recovery owner is the master's heartbeat replay. It is
+  // eligible to run for this registered peer, yet the per-transport store
+  // marker turns it into a no-op on the same live stream: the stall.
+  fixture.followerA.registrationFresh = true;
+  fixture.followerA.boottimens = 62'040;
+  fixture.followerA.existingMasterUUID = ReplicationDeadlineFixture::selfUUID;
+  suite.expect(fixture.brain.peerHasFreshExistingMasterClaim(&fixture.followerA),
+               "replication_deadline_dropped_frame_peer_is_eligible_for_heartbeat_replay");
+  fixture.brain.replayUnacknowledgedDeploymentsToRegisteredBrain(&fixture.followerA);
+  (void)fixture.settle();
+  materializeReplicationDeadlineFrames(suite, fixture.followerA);
+  suite.expect(countReplicationDeadlineFrames(fixture.followerA, deploymentID) == 0,
+               "replication_deadline_dropped_frame_heartbeat_replay_is_suppressed_by_store_marker");
+  fixture.followerA.wBuffer.clear();
+
+  const int64_t start = deployment->brainReplicationWaitStartedMs;
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(deployment);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs - 1, deploymentID, toA, toB);
+  suite.expect(toA == 0 && deployment->state == DeploymentState::none,
+               "replication_deadline_dropped_frame_waits_out_the_first_attempt");
+  fixture.drive(start + attemptMs, deploymentID, toA, toB);
+  suite.expect(toA == 1 && toB == 0,
+               "replication_deadline_dropped_frame_restages_on_the_same_live_stream");
+
+  fixture.echo(fixture.followerA, deploymentID);
+  suite.expect(deployment->brainBlobEchoPeerKeys.contains(ReplicationDeadlineFixture::followerAUUID) &&
+                   deployment->state != DeploymentState::none && deployment->state != DeploymentState::failed,
+               "replication_deadline_dropped_frame_receipt_starts_deployment");
+  suite.expect(deployment->brainReplicationWaitStartedMs == 0 && deployment->brainReplicationAttempts.empty(),
+               "replication_deadline_dropped_frame_clears_wait_after_start");
+}
+
+// Two deployments stage to the same follower at once. Each wait is owned per
+// deployment and per peer: one acknowledged staging cannot satisfy, extend or
+// fail the other, and only the missing one is re-staged.
+static void testDeploymentReplicationConcurrentStagingsToOnePeer(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ReplicationDeadlineFixture fixture(suite, scopedRing);
+  ApplicationDeployment *first = fixture.admit(62'043, "ConcurrentFirstApp");
+  ApplicationDeployment *second = fixture.admit(62'044, "ConcurrentSecondApp");
+  if (first == nullptr || second == nullptr) return;
+  const uint64_t firstID = first->plan.config.deploymentID();
+  const uint64_t secondID = second->plan.config.deploymentID();
+  for (uint64_t deploymentID : {firstID, secondID})
+  {
+    fixture.echo(fixture.followerA, deploymentID);
+    fixture.echo(fixture.followerA, deploymentID);
+  }
+  materializeReplicationDeadlineFrames(suite, fixture.followerB);
+  fixture.followerB.wBuffer.clear();
+  // Both first echoes land before either store read completes.
+  String firstEcho = {}, secondEcho = {};
+  fixture.brain.brainHandler(&fixture.followerB, buildBrainMessage(firstEcho, BrainTopic::replicateDeployment, firstID));
+  fixture.brain.brainHandler(&fixture.followerB, buildBrainMessage(secondEcho, BrainTopic::replicateDeployment, secondID));
+  (void)fixture.settle();
+  materializeReplicationDeadlineFrames(suite, fixture.followerB);
+  suite.expect(countReplicationDeadlineFrames(fixture.followerB, firstID) == 1 &&
+                   countReplicationDeadlineFrames(fixture.followerB, secondID) == 1,
+               "replication_deadline_concurrent_stagings_queue_both_blobs_to_one_peer");
+
+  // The first staged blob is acknowledged; the second frame is lost.
+  fixture.followerB.wBuffer.clear();
+  fixture.followerB.artifacts.reset();
+  fixture.echo(fixture.followerB, firstID);
+  suite.expect(first->state != DeploymentState::none && first->state != DeploymentState::failed &&
+                   second->state == DeploymentState::none,
+               "replication_deadline_concurrent_first_receipt_starts_only_first");
+
+  const int64_t start = std::max(first->brainReplicationWaitStartedMs, second->brainReplicationWaitStartedMs);
+  const int64_t attemptMs = fixture.brain.deploymentReplicationAttemptTimeoutMs(second);
+  uint32_t toA = 0, toB = 0;
+  fixture.drive(start + attemptMs, secondID, toA, toB);
+  const uint32_t firstReplays = countReplicationDeadlineFrames(fixture.followerB, firstID);
+  suite.expect(toB == 1 && toA == 0 && firstReplays == 0,
+               "replication_deadline_concurrent_restages_only_the_unacknowledged_deployment");
+
+  for (uint32_t attempt = 3; attempt <= fixture.brain.deploymentReplicationMaxAttempts + 1; ++attempt)
+  {
+    fixture.drive(start + attemptMs * int64_t(attempt - 1), secondID, toA, toB);
+  }
+  suite.expect(second->state == DeploymentState::failed &&
+                   fixture.brain.failedDeployments.contains(secondID) &&
+                   stringContainsText(fixture.brain.failedDeployments[secondID].reason,
+                                      "stored the plan but never acknowledged the staged blob"_ctv),
+               "replication_deadline_concurrent_fails_only_the_unacknowledged_deployment");
+  suite.expect(first->state != DeploymentState::failed && fixture.brain.failedDeployments.contains(firstID) == false,
+               "replication_deadline_concurrent_failure_does_not_touch_acknowledged_deployment");
 }
 
 static void testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(TestSuite& suite)
@@ -6290,6 +6860,7 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
   authorizeMasterPeerForTest(follower, master, masterSlot, uint128_t(0x62'030'01), 62'030);
   // Keep any attempted control frame in the fixture outbox.
   master.pendingSend = true;
+  master.transportEpoch = 7;
   follower.brains.insert(&master);
   if (suite.require(follower.ensureArtifactIO(), "replicated_artifact_conflict_starts_worker") == false) return;
 
@@ -6337,6 +6908,7 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
   authorizeMasterPeerForTest(
       follower, conflictingPeer, conflictingSlot, uint128_t(0x62'030'02), 62'031);
   conflictingPeer.pendingSend = true;
+  conflictingPeer.transportEpoch = 9;
   follower.brains.insert(&conflictingPeer);
 
   // This sentinel is queued behind the artifact preparation. Its completion
@@ -6361,6 +6933,11 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
                    follower.deployments.contains(plan.config.deploymentID()) == false &&
                    master.wBuffer.empty() && conflictingPeer.wBuffer.empty(),
                "replicated_artifact_inflight_master_conflict_suppresses_apply_persist_and_ack");
+  // Silence would leave the master's per-transport store marker set with no
+  // receipt coming; close the same live stream so its replay owner resends.
+  suite.expect(master.queuedCloseTransportEpoch == master.transportEpoch &&
+                   conflictingPeer.queuedCloseTransportEpoch != conflictingPeer.transportEpoch,
+               "replicated_artifact_inflight_master_conflict_closes_live_master_stream");
 
   if (follower.artifactIO)
   {
@@ -8120,6 +8697,15 @@ static Wormhole makeTlsResumptionTestWormhole(void)
   return wormhole;
 }
 
+// A container's resumption-only acknowledgement: a CredentialApplyAck that
+// carries no TLS identity results.
+static bool serializeResumptionOnlyAck(String& output, const TlsResumptionApplyAck& ack)
+{
+  CredentialApplyAck credentialAck = {};
+  credentialAck.resumptionResults = ack.results;
+  return ProdigyWire::serializeCredentialApplyAck(output, credentialAck);
+}
+
 static TlsResumptionApplyAck makeTlsResumptionAck(const String& wormholeName, uint64_t generation)
 {
   TlsResumptionApplyAck ack = {};
@@ -8412,7 +8998,7 @@ static void testCredentialBundleBuildAndApply(TestSuite& suite)
   suite.expect(noPolicyContainerPlan.hasCredentialBundle == false, "apply_credentials_clears_bundle_without_policy");
   suite.expect(noPolicyContainerPlan.credentialBundle.apiCredentials.size() == 0, "apply_credentials_empty_without_policy");
 
-  // Keep this credential-free application separate from app 6's API generation.
+  // Keep this credential-free application separate from the API application's generation.
   DeploymentPlan resumptionPlan = makeDeploymentPlan(16, 909);
   resumptionPlan.wormholes.push_back(makeTlsResumptionTestWormhole());
 
@@ -9411,7 +9997,7 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 
 // Topic values that carried the retired multi-cluster protocols (cluster
 // pairs, COUSIN sessions/routes/permissions, MASQUE gateways, private BGP
-// secrets, cross-cluster path faults, app6 Truth receipts and global
+// secrets, cross-cluster path faults, single-writer mesh receipts and global
 // single-writer control). Every ingress boundary must reject them, empty or
 // with a payload.
 static void testRetiredMultiClusterTopicsRejectedAtIngress(TestSuite& suite)
@@ -9485,7 +10071,8 @@ static void testClusterReportIncludesMothershipConnectivityStatus(TestSuite& sui
 
 static void testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(TestSuite& suite)
 {
-  char scratchTemplate[] = "/tmp/prodigy-cluster-report-bundle-XXXXXX";
+  std::string scratchTemplateTemplate = prodigyTestScratchTemplate("prodigy-cluster-report-bundle-XXXXXX");
+  char *scratchTemplate = scratchTemplateTemplate.data();
   char *scratch = ::mkdtemp(scratchTemplate);
   suite.require(scratch != nullptr, "cluster_report_creates_private_bundle_fixture");
   if (scratch == nullptr)
@@ -14103,6 +14690,201 @@ static void testRestoredRunningWaitsForReplayedWormholeRoutes(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// Routes another machine has not applied are owed to that machine, not a
+// fault of the member: a router that is down, flaps, or refuses through its
+// retries never fails a member hosted elsewhere. The owed routes end when the
+// router's next stream applies them or the machine-failure owner retires the
+// router. Only the member's own host, refusing through every retry on one
+// live stream, still fails it.
+static void testRemoteRouterRouteFailureIsOwedNotFatal(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'083;
+  auto setup = [&](Machine& machine, uint128_t uuid, uint32_t fragment, int fslot) {
+    machine.uuid = uuid;
+    machine.fragment = fragment;
+    machine.state = MachineState::healthy;
+    machine.rack = &rack;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = fslot;
+    machine.neuron.pendingSend = true;
+    machine.neuron.ioGeneration = 4;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  };
+  Machine host = {};
+  Machine router = {};
+  setup(host, uint128_t(0x5830), 0x583u, 12);
+  setup(router, uint128_t(0x5840), 0x584u, 13);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'083, 1);
+  deployment.plan.canaryCount = 0;
+  deployment.plan.stateless.nBase = 4;
+  deployment.plan.wormholes.emplace_back();
+  deployment.state = DeploymentState::deploying;
+  deployment.nTargetBase = 4;
+  deployment.nDeployedBase = 4;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  auto member = [&](uint128_t uuid, uint32_t fragment) -> ContainerView * {
+    ContainerView *container = new ContainerView();
+    container->uuid = uuid;
+    container->fragment = fragment;
+    container->deploymentID = deploymentID;
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &host;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    deployment.containers.insert(container);
+    deployment.countPerMachine[&host] += 1;
+    deployment.countPerRack[&rack] += 1;
+    deployment.waitingOnContainers.insert_or_assign(container, ContainerState::healthy);
+    brain.containers.insert_or_assign(container->uuid, container);
+    host.upsertContainerIndexEntry(deploymentID, container);
+    return container;
+  };
+  Vector<Wormhole> empty = {};
+  String inbound = {};
+  auto acknowledge = [&](Machine& machine, ContainerView *container, SwitchboardWormholeOperationStatus status) {
+    brain.neuronHandler(&machine.neuron,
+                        buildNeuronSwitchboardWormholeAcknowledgement(inbound,
+                                                                      container->generateContainerID(),
+                                                                      container->wormholeRuntimeRevision,
+                                                                      status,
+                                                                      pendingWormholeRequestGeneration(*container, machine.fragment)));
+  };
+  auto killed = [&](uint128_t uuid) {
+    bool found = false;
+    forEachMessageInBuffer(host.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::killContainer) return;
+      uint8_t *args = queued->args;
+      uint128_t target = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, target);
+      if (target == uuid) found = true;
+    });
+    return found;
+  };
+  auto refuseThroughEveryRetry = [&](Machine& machine, ContainerView *container) {
+    const uint128_t uuid = container->uuid;
+    acknowledge(machine, container, SwitchboardWormholeOperationStatus::rejected);
+    for (uint8_t attempt = 0; attempt < prodigyWormholeRuntimeMaximumRetryAttempts &&
+                              brain.containers.contains(uuid); ++attempt)
+    {
+      brain.retryFailedWormholeRuntimeAcknowledgements(container);
+      if (brain.containers.contains(uuid)) acknowledge(machine, container, SwitchboardWormholeOperationStatus::rejected);
+    }
+    if (brain.containers.contains(uuid)) brain.failMemberWithExhaustedWormholeRoutes(container);
+  };
+
+  // A live router refuses through every retry: the member on its own healthy
+  // host stays alive and is owed the router's routes.
+  ContainerView *owed = member(uint128_t(0x5831), 31);
+  const uint128_t owedUUID = owed->uuid;
+  brain.useWormholeRuntimeTimers = true;
+  brain.sendNeuronOpenSwitchboardWormholes(owed, empty);
+  acknowledge(host, owed, SwitchboardWormholeOperationStatus::applied);
+  refuseThroughEveryRetry(router, owed);
+  suite.expect(brain.containers.contains(owedUUID) && killed(owedUUID) == false &&
+                   deployment.state == DeploymentState::deploying &&
+                   owed->wormholeRuntimeFailedMachines.contains(router.fragment) &&
+                   deployment.containerWormholeRoutesApplied(owed) == false,
+               "wormhole_routes_remote_router_exhaustion_keeps_member_alive");
+
+  // Rejection of reconnect replay must actually arm a fresh retry, even
+  // after the old stream exhausted its budget.
+  router.neuron.ioGeneration += 1;
+  const bool owedAlive = brain.containers.contains(owedUUID);
+  if (owedAlive)
+  {
+    const int64_t since = owed->wormholeRuntimeAwaitingSinceMs;
+    brain.sendNeuronSwitchboardStateSync(&router);
+    acknowledge(router, owed, SwitchboardWormholeOperationStatus::rejected);
+    suite.expect(owed->wormholeRuntimeAckDeadline && owed->wormholeRuntimeAckDeadlineIsRetry &&
+                     owed->wormholeRuntimeRetryAttempts[router.fragment] == 0 &&
+                     since >= 0 && owed->wormholeRuntimeAwaitingSinceMs == since,
+                 "wormhole_routes_rejected_replay_arms_retry_without_extending_rollout");
+    brain.retryFailedWormholeRuntimeAcknowledgements(owed);
+  }
+  suite.expect(owedAlive && owed->wormholeRuntimePendingMachines.contains(router.fragment) &&
+                   owed->wormholeRuntimeRetryAttempts[router.fragment] == 1,
+               "wormhole_routes_new_router_stream_gets_fresh_retry_budget");
+  if (owedAlive) acknowledge(router, owed, SwitchboardWormholeOperationStatus::applied);
+  suite.expect(owedAlive && deployment.containerWormholeRoutesApplied(owed) && killed(owedUUID) == false,
+               "wormhole_routes_owed_router_applies_after_reconnect");
+
+  brain.useWormholeRuntimeTimers = false;
+  // A router that is declared lost has its owed routes retired with it.
+  ContainerView *retired = member(uint128_t(0x5832), 32);
+  const uint128_t retiredUUID = retired->uuid;
+  brain.sendNeuronOpenSwitchboardWormholes(retired, empty);
+  acknowledge(host, retired, SwitchboardWormholeOperationStatus::applied);
+  refuseThroughEveryRetry(router, retired);
+  suite.expect(brain.containers.contains(retiredUUID) && killed(retiredUUID) == false,
+               "wormhole_routes_refusing_router_keeps_second_member_alive");
+  brain.retireWormholeRuntimeMachine(&router);
+  const bool retiredAlive = brain.containers.contains(retiredUUID);
+  suite.expect(retiredAlive && retired->wormholeRuntimeFailedMachines.empty() &&
+                   retired->wormholeRuntimePendingMachines.empty() && deployment.containerWormholeRoutesApplied(retired),
+               "wormhole_routes_retired_router_releases_owed_member");
+  brain.machines.erase(&router);
+  brain.machinesByUUID.erase(router.uuid);
+
+  // The member's own host flaps: attempts on a dead stream do not carry to
+  // the next one.
+  ContainerView *flapping = member(uint128_t(0x5833), 33);
+  const uint128_t flappingUUID = flapping->uuid;
+  // A failed member is freed: stop driving it once it is gone.
+  auto refuseOnce = [&](bool retry) {
+    if (!brain.containers.contains(flappingUUID)) return;
+    if (retry) brain.retryFailedWormholeRuntimeAcknowledgements(flapping);
+    if (!brain.containers.contains(flappingUUID)) return;
+    acknowledge(host, flapping, SwitchboardWormholeOperationStatus::rejected);
+  };
+  brain.sendNeuronOpenSwitchboardWormholes(flapping, empty);
+  refuseOnce(false);
+  for (uint8_t attempt = 1; attempt < prodigyWormholeRuntimeMaximumRetryAttempts; ++attempt) refuseOnce(true);
+  host.neuron.ioGeneration += 1;
+  refuseOnce(true);
+  if (brain.containers.contains(flappingUUID)) brain.failMemberWithExhaustedWormholeRoutes(flapping);
+  suite.expect(brain.containers.contains(flappingUUID) && killed(flappingUUID) == false &&
+                   flapping->wormholeRuntimeRetryAttempts[host.fragment] == 1,
+               "wormhole_routes_flapping_host_stream_does_not_exhaust_budget");
+
+  // Refusal through every retry on one live stream of the member's own host
+  // still fails it: it cannot be served.
+  for (uint8_t attempt = 1; attempt < prodigyWormholeRuntimeMaximumRetryAttempts; ++attempt) refuseOnce(true);
+  if (brain.containers.contains(flappingUUID)) brain.failMemberWithExhaustedWormholeRoutes(flapping);
+  suite.expect(brain.containers.contains(flappingUUID) == false && killed(flappingUUID),
+               "wormhole_routes_own_host_exhaustion_still_fails_member");
+
+  brain.deployments.erase(deploymentID);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  // Members the Brain failed were freed by it; free only the survivors.
+  for (const auto& [uuid, container] : {std::pair{owedUUID, owed}, std::pair{retiredUUID, retired}})
+  {
+    if (!brain.containers.contains(uuid)) continue;
+    brain.containers.erase(uuid);
+    deployment.containers.erase(container);
+    delete container;
+  }
+  brain.containers.clear();
+  deployment.containers.clear();
+  thisBrain = previousBrain;
+}
+
 static void testSwitchboardWormholeFleetAcknowledgementTransaction(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -15107,7 +15889,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
                                                          brain.restoredRunningRouteWaitLimitMs) == false &&
                    deployment.state == DeploymentState::none,
                "retained_health_route_wait_holds_until_its_bound");
-  brain.expireRestoredRunningRouteWaits(waitStartMs + brain.restoredRunningRouteWaitLimitMs);
+  brain.expireWormholeRouteWaits(waitStartMs + brain.restoredRunningRouteWaitLimitMs);
   bool namedWait = false;
   if (brain.spinApplicationProgressMessages.size() > progressBefore)
   {
@@ -16480,7 +17262,8 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   pending->digest = brain.updateSelfWorkerExpectedBundleSHA256;
   // The prepare completion started this renewal, so the artifact is staged
   // but unpublished: publication must continue an ArtifactIO job.
-  char stageDirectory[] = "/tmp/prodigy-admitted-renewal-XXXXXX";
+  std::string stageDirectoryTemplate = prodigyTestScratchTemplate("prodigy-admitted-renewal-XXXXXX");
+  char *stageDirectory = stageDirectoryTemplate.data();
   const bool staged = ::mkdtemp(stageDirectory) != nullptr;
   String stagedBundlePath = {};
   stagedBundlePath.assign(stageDirectory);
@@ -17715,7 +18498,8 @@ static void testCompletedLegacyControllerBootstrap(TestSuite& suite)
   sourceAuthority.hasCompletedInitialMasterElection = true;
   sourceAuthority.machineFragmentAssignments.push_back({brainUUID, brainFragment});
 
-  char scratch[] = "/tmp/prodigy-completed-controller-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-completed-controller-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (!suite.require(::mkdtemp(scratch) != nullptr, "completed_legacy_controller_has_private_fixture_store")) return;
   String path;
   path.snprintf<"{}/state"_ctv>(String(scratch));
@@ -18271,7 +19055,8 @@ static void testStagedWorkerRegistrationReplaysTargetForFreshGeneration(TestSuit
 static void testExactWorkerBundleStageRejectsMissingUpgradeContract(
     TestSuite& suite, bool requireApprovedFixture = false)
 {
-  char scratch[] = "/tmp/prodigy-worker-stage-contract-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-worker-stage-contract-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *created = ::mkdtemp(scratch);
   suite.require(created != nullptr, "worker_stage_contract_creates_scratch");
   if (created == nullptr) return;
@@ -21278,7 +22063,9 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   brain.holdRuntimePersistence = true;
   brain.mothershipHandler(&mothership, message);
   brain.commitMasterAuthorityStateChangeAsync({});
-  suite.expect(brain.pendingRuntimePersistence.size() == 2 && mothership.wBuffer.empty(),
+  // The newer revision queues behind the registration's write.
+  suite.expect(brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1 &&
+                   mothership.wBuffer.empty(),
                "routable_prefix_overlap_registration_and_newer_revision_in_flight");
 
   brain.finishRuntimePersistence(true);
@@ -21359,7 +22146,9 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   String newerBuffer = {};
   registerPrefix(ownBuffer, "overlap-own"_ctv, "198.18.0.4");
   registerPrefix(newerBuffer, "overlap-newer"_ctv, "198.18.0.5");
-  suite.expect(brain.pendingRuntimePersistence.size() == 2, "routable_prefix_overlap_two_registrations_in_flight");
+  // The newer registration's revision queues behind the first write.
+  suite.expect(brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1,
+               "routable_prefix_overlap_two_registrations_in_flight");
   brain.finishRuntimePersistence(false);
   suite.expect(mothership.wBuffer.empty(), "routable_prefix_overlap_failed_own_write_waits_for_newer_write");
   brain.finishRuntimePersistence(true);
@@ -22153,6 +22942,26 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
   brain.finishRuntimePersistence(true);
   suite.expect(released == std::vector<uint64_t>{17, promotion} && failures.empty(),
                "majority_authority_one_brain_promotion_releases_prior_term_in_order");
+  {
+    // Evidence that becomes ready after the commit, observed only by a
+    // heartbeat past the deadline, still releases the change as committed.
+    bool evidence = false;
+    const uint64_t late = stage();
+    brain.awaitAuthorityCommit(brain.masterAuthorityEpoch, late, 30'000,
+        [&, late](Outcome outcome, const String& failure) {
+          if (outcome == Outcome::committed) released.push_back(late);
+          else failures.emplace_back(failure.size() ? reinterpret_cast<const char *>(failure.data()) : "", failure.size());
+        }, [&] { return evidence; });
+    brain.finishRuntimePersistence(true);
+    suite.expect(brain.committedAuthorityGeneration == late && released.size() == 2 && brain.authorityCommitWaiters.size() == 1,
+                 "majority_authority_committed_waiter_holds_for_evidence");
+    evidence = true;
+    brain.observeAuthorityCommits(Time::msSinceBoot() + 60'000);
+    suite.expect(released.size() == 3 && released.back() == late && failures.empty() && brain.authorityCommitWaiters.empty(),
+                 "majority_authority_committed_waiter_with_evidence_is_not_indeterminate_past_deadline");
+    released = {17, promotion};
+  }
+  const uint64_t settled = brain.committedAuthorityGeneration;
 
   BrainView peer;
   peer.uuid = 0x7632;
@@ -22190,7 +22999,7 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
   brain.observeAuthorityCommits(Time::msSinceBoot() + 30'000);
   suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 30'000) && brain.weAreMaster,
                "majority_authority_peer_timeout_is_not_a_local_writer_stall");
-  suite.expect(brain.committedAuthorityGeneration == promotion && failures.size() == 1 &&
+  suite.expect(brain.committedAuthorityGeneration == settled && failures.size() == 1 &&
                    failures[0].find("1 of 2 Brains") != std::string::npos &&
                    failures[0].find("indeterminate") != std::string::npos &&
                    failures[0].find("both Brains") != std::string::npos,
@@ -22262,9 +23071,13 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
                    failures.size() == 4 && failures[2].find("writer stalled") != std::string::npos &&
                    failures[3].find("indeterminate") != std::string::npos,
                "majority_authority_stall_steps_down_and_fails_bounded_waits");
-  brain.finishRuntimePersistence(true);
-  suite.expect(!brain.localBrainEligibleForMasterElection() && brain.masterAuthorityPersistencePending == 1,
-               "majority_authority_first_late_receipt_cannot_unfence_a_busy_writer");
+  // Coalescing admits one authority write at a time: the stalled write is the
+  // writer's only outstanding receipt, and the newer request still queued
+  // behind it can never be written in this epoch. Until that write drains,
+  // re-election stays barred.
+  suite.expect(!brain.localBrainEligibleForMasterElection() && brain.masterAuthorityPersistencePending == 2 &&
+                   brain.pendingRuntimePersistence.size() == 1 && brain.masterAuthorityCommitQueue.size() == 1,
+               "majority_authority_stalled_write_keeps_the_writer_fenced_until_it_drains");
   brain.finishRuntimePersistence(true);
   suite.expect(brain.localBrainEligibleForMasterElection() && !brain.weAreMaster &&
                    !brain.masterAuthorityPersistencePending && !brain.committedAuthorityGeneration &&
@@ -23336,15 +24149,18 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
   const uint64_t firstGeneration = noted.masterAuthorityRuntimeState.generation;
   noted.noteMasterAuthorityRuntimeStateChanged();
   const uint64_t newestGeneration = noted.masterAuthorityRuntimeState.generation;
+  // Authority commits coalesce: the second change waits behind the one
+  // write in flight and is carried by the next write.
   suite.require(firstGeneration == 42 && newestGeneration == 43 &&
                     noted.masterAuthorityPersistencePending == 2 &&
-                    noted.pendingRuntimePersistence.size() == 2 &&
+                    noted.pendingRuntimePersistence.size() == 1 &&
+                    noted.masterAuthorityCommitQueue.size() == 1 &&
                     authorityFrames(peer) == 0,
                 "authority_persistence_note_changes_stay_unpublished_until_receipts");
 
   noted.retryMasterAuthorityRuntimeStatePersistence();
-  suite.expect(noted.persistCalls == 2 && noted.masterAuthorityPersistencePending == 2 &&
-                   noted.pendingRuntimePersistence.size() == 2,
+  suite.expect(noted.persistCalls == 1 && noted.masterAuthorityPersistencePending == 2 &&
+                   noted.pendingRuntimePersistence.size() == 1,
                "authority_persistence_pending_notes_coalesce_retry");
   noted.finishRuntimePersistence(false);
   noted.retryMasterAuthorityRuntimeStatePersistence();
@@ -23405,10 +24221,12 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
       tlsPlan, tlsPlan.wormholes[0], 1'700'300'000'000, true, &tlsFailure);
   const uint64_t stagedGeneration = stagedSnapshot ? stagedSnapshot->generation : 0;
   suite.require(stagedSnapshot != nullptr && tlsFailure.empty() &&
-                    tlsRetry.pendingRuntimePersistence.size() == 2 && tlsMachine.neuron.wBuffer.empty(),
+                    tlsRetry.pendingRuntimePersistence.size() == 1 &&
+                    tlsRetry.masterAuthorityCommitQueue.size() == 1 && tlsMachine.neuron.wBuffer.empty(),
                 "authority_persistence_tls_rollout_holds_live_publication_for_receipt");
   // Snapshot creation first persists the changed authority state; the rollout
-  // then adds its own durable-publication completion. Reject both receipts.
+  // then adds its own durable-publication completion, which waits behind
+  // that write and is carried by the next one. Reject both writes.
   tlsRetry.finishRuntimePersistence(false);
   tlsRetry.finishRuntimePersistence(false);
   suite.expect(tlsRetry.masterAuthorityRuntimeStateDurable == false && tlsMachine.neuron.wBuffer.empty(),
@@ -25459,21 +26277,21 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   sameApplicationSameID.config.applicationID = 51'000;
   identityFailure.clear();
   suite.expect(brain.validateDeploymentApplicationIdentity(sameApplicationSameID, identityFailure), "deploy_identity_accepts_same_application_id_without_binary_path");
-  // Nametag plans take the same generic admission as any other application:
-  // shapes the removed Nametag gates refused are admitted as declared.
+  // Every plan takes the same generic admission: a store client and stores
+  // with any declared shape are admitted as declared.
   DeploymentPlan databaseClient = {};
-  databaseClient.config.applicationID = MeshRegistry::Nametag::applicationID;
-  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
+  databaseClient.config.applicationID = TestMesh::Frontend::applicationID;
+  databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(TestMesh::ShardedB::clients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
   identityFailure.assign("stale"_ctv);
   suite.expect(brain.validateDeploymentApplicationIdentity(databaseClient, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_a_nametag_client_plan_as_declared");
+      "deploy_identity_admits_a_store_client_plan_as_declared");
 
   DeploymentPlan hot = {};
-  const uint16_t hotID = MeshRegistry::Hot::applicationID;
+  const uint16_t hotID = TestMesh::ShardedA::applicationID;
   hot.config.applicationID = hotID; hot.config.versionID = 1001; hot.config.type = ApplicationType::stateful;
   hot.isStateful = true;
-  prodigyDeriveStatefulServicePrefixes(hot.stateful, MeshRegistry::Hot::applicationID);
+  prodigyDeriveStatefulServicePrefixes(hot.stateful, TestMesh::ShardedA::applicationID);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) && identityFailure.empty(),
       "deploy_identity_admits_a_local_single_writer_hot_plan_as_declared");
   ApplicationDeployment priorHot;
@@ -25481,7 +26299,7 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   priorHot.nShardGroups = 2;
   brain.deploymentsByApp.insert_or_assign(hotID, &priorHot);
   DeploymentPlan radar = hot;
-  radar.config.applicationID = MeshRegistry::Radar::applicationID;
+  radar.config.applicationID = TestMesh::ReplicatedA::applicationID;
   radar.stateful.neverShard = false;
   VerticalScaler grow = {};
   grow.name.assign("runtime.container.memory_util_pct"_ctv);
@@ -25489,14 +26307,14 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   radar.verticalScalers.push_back(grow);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) &&
       brain.validateDeploymentApplicationIdentity(radar, identityFailure) && identityFailure.empty(),
-      "deploy_identity_admits_multi_group_and_vertically_scaled_nametag_plans");
+      "deploy_identity_admits_multi_group_and_vertically_scaled_store_plans");
   brain.deploymentsByApp.erase(hotID);
 }
 
-// Every Nametag store is admitted from its own plan, and App6's `any`
+// Every store is admitted from its own plan, and a client's `any`
 // subscription to each store's client prefix holds one pairing per shard
-// group, including a group added after App6 subscribed.
-static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
+// group, including a group added after the client subscribed.
+static void testStorePlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
   BrainBase *savedBrain = thisBrain; thisBrain = &brain;
@@ -25516,13 +26334,13 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     (void)prefix;
     return plan;
   };
-  constexpr uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
-      MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
-  auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 208);
-  app6.config.type = ApplicationType::stateless; app6.hasApiCredentialPolicy = false;
+  constexpr uint64_t prefixes[] = {TestMesh::ShardedA::clients, TestMesh::ShardedB::clients,
+      TestMesh::ReplicatedA::clients, TestMesh::ReplicatedB::clients, TestMesh::SingleWriter::clients};
+  auto client = makeDeploymentPlan(TestMesh::Frontend::applicationID, 208);
+  client.config.type = ApplicationType::stateless; client.hasApiCredentialPolicy = false;
   for (uint64_t prefix : prefixes)
-    app6.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
-  brain.deploymentPlans.insert_or_assign(app6.config.deploymentID(), app6);
+    client.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  brain.deploymentPlans.insert_or_assign(client.config.deploymentID(), client);
   String failure;
 
   for (const uint64_t prefix : prefixes) {
@@ -25536,12 +26354,12 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 
     failure.assign("stale"_ctv);
     DeploymentPlan successor = store.plan; ++successor.config.versionID;
-    suite.expect(brain.validateDeploymentApplicationIdentity(app6, failure) &&
+    suite.expect(brain.validateDeploymentApplicationIdentity(client, failure) &&
         brain.validateDeploymentApplicationIdentity(successor, failure) && failure.empty(),
-        "nametag_generic_admission_accepts_app6_and_a_two_group_store_successor");
+        "generic_admission_accepts_a_client_and_a_two_group_store_successor");
 
     ContainerView subscriber = {}, group0 = {}, group1 = {}, group2 = {};
-    subscriber.applicationID = app6.config.applicationID; subscriber.deploymentID = app6.config.deploymentID();
+    subscriber.applicationID = client.config.applicationID; subscriber.deploymentID = client.config.deploymentID();
     subscriber.uuid = 0x8601; subscriber.meshAddress = 0x8602; subscriber.suppressStartupPairingNotifications = true;
     subscriber.state = ContainerState::healthy; subscriber.runtimeReady = true;
     subscriber.subscriptions.insert_or_assign(prefix,
@@ -25562,9 +26380,9 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     for (uint32_t group = 0; group < 2; ++group)
       mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, uint16_t(group)), owners[group], uint16_t(300 + group), true);
     mesh.subscribe(prefix, &subscriber, SubscriptionNature::any, true);
-    // A whole group added after App6 subscribed gets its own pairing.
+    // A whole group added after the client subscribed gets its own pairing.
     mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, 2), owners[2], uint16_t(302), true);
-    ContainerPlan launched = subscriber.generatePlan(app6);
+    ContainerPlan launched = subscriber.generatePlan(client);
     bool everyGroupRouted = true;
     for (uint32_t group = 0; group < 3; ++group) {
       const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, uint16_t(group));
@@ -25578,7 +26396,7 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
           subscriber.subscribedTo.countEntriesFor(service) == 1;
     }
     suite.expect(everyGroupRouted && launched.subscriptionPairings.size() == 3,
-        "app6_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
+        "client_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
     mesh.stopSubscription(prefix, &subscriber, SubscriptionNature::any, false);
     for (uint32_t group = 0; group < 3; ++group) {
       mesh.stopAllAdvertisments(owners[group]);
@@ -25611,13 +26429,13 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   uint16_t reservedApplicationID = 0;
   suite.expect(brain.resolveReservedApplicationID("DNS"_ctv, reservedApplicationID), "reservation_initializer_restores_dns_application");
   suite.expect(reservedApplicationID == MeshRegistry::DNS::applicationID, "reservation_initializer_restores_dns_application_id");
-  suite.expect(brain.resolveReservedApplicationID("Hot"_ctv, reservedApplicationID), "reservation_initializer_restores_hot_application");
-  suite.expect(reservedApplicationID == MeshRegistry::Hot::applicationID, "reservation_initializer_restores_hot_application_id");
+  // Prodigy seeds no application name beyond DNS; every other name comes
+  // from an explicit reservation.
+  suite.expect(brain.resolveReservedApplicationID("ShardedA"_ctv, reservedApplicationID) == false &&
+      brain.reservedApplicationIDsByName.size() == 1, "reservation_initializer_seeds_only_dns");
   suite.expect(brain.resolveReservedApplicationID("EphemeralApp"_ctv, reservedApplicationID) == false, "reservation_initializer_clears_ephemeral_application");
-  // The optional source probe reserves an ID without publishing a mesh name.
-  constexpr uint16_t first = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == 11 ? 12 : 11;
-  constexpr uint16_t second = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == first + 1 ?
-      first + 2 : first + 1;
+  constexpr uint16_t first = MeshRegistry::DNS::applicationID + 1;
+  constexpr uint16_t second = first + 1;
   suite.expect(brain.takeNextReservableApplicationID() == first, "reservation_initializer_next_application_id_starts_after_builtin_max");
   suite.expect(brain.takeNextReservableApplicationID() == second, "reservation_initializer_next_application_id_advances");
 
@@ -25634,14 +26452,6 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   suite.expect(restoredDNSResolver.kind == ApplicationServiceIdentity::Kind::stateless, "reservation_initializer_restores_dns_resolver_kind");
   suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::DNS::applicationID) == 2, "reservation_initializer_next_dns_slot_starts_after_resolver");
 
-  ApplicationServiceIdentity restoredHotClients = {};
-  suite.expect(
-      brain.resolveReservedApplicationService(MeshRegistry::Hot::applicationID, "clients"_ctv, restoredHotClients),
-      "reservation_initializer_restores_hot_clients_service");
-  suite.expect(restoredHotClients.serviceSlot == 1, "reservation_initializer_restores_hot_clients_slot");
-  suite.expect(restoredHotClients.kind == ApplicationServiceIdentity::Kind::stateful, "reservation_initializer_restores_hot_clients_kind");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Hot::applicationID) == 6, "reservation_initializer_next_hot_slot_starts_after_builtin_range");
-  suite.expect(brain.takeNextReservableServiceSlot(MeshRegistry::Telnyx::applicationID) == 2, "reservation_initializer_next_telnyx_slot_starts_after_builtin_client");
   suite.expect(brain.takeNextReservableServiceSlot(61'000) == 1, "reservation_initializer_fresh_application_service_slot_starts_at_one");
 }
 
@@ -25980,7 +26790,8 @@ static void testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(Te
 // hardware profile, then refreshed hours later and never sooner.
 static void testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(TestSuite& suite)
 {
-  char pattern[] = "/tmp/prodigy-neuron-inetbench-XXXXXX";
+  std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-inetbench-XXXXXX");
+  char *pattern = patternTemplate.data();
   suite.expect(::mkdtemp(pattern) != nullptr, "neuron_internet_benchmark_tempdir");
   String directory = {};
   directory.assign(pattern);
@@ -28846,7 +29657,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
 
       String ackPayload = {};
       suite.expect(
-          ProdigyWire::serializeTlsResumptionApplyAck(ackPayload, ack),
+          serializeResumptionOnlyAck(ackPayload, ack),
           "neuron_recv_credential_typed_ack_serializes_result");
 
       String inbound = {};
@@ -29716,135 +30527,6 @@ static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
       !neuron.credentialedPreparationMatchesForTest(owner + 1, owner + 1),
       "hot_preparation_rejects_owner_enrollment_disagreement");
 }
-static void testNeuronSourceBaselineRelayRequiresApp11(TestSuite& suite)
-{
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  ProdigyNametagSourceBaselineEnvelope envelope = {};
-  auto& command = envelope.command;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = 0x5300;
-  command.probeDeploymentID = (uint64_t(11) << 48) | 0x5302;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-
-  for (uint16_t appID : {uint16_t(11), uint16_t(MeshRegistry::Nametag::applicationID)})
-  {
-    TestNeuron neuron = {};
-    neuron.seedBrainStreamForTest(false);
-    neuron.setControlClusterUUIDForTest(uint128_t(0x5300));
-    Container container = {};
-    container.plan.uuid = 0x5301; container.plan.runtimeReady = true;
-    container.plan.config.applicationID = appID; container.plan.config.versionID = 0x5302;
-    neuron.registerContainerForTest(&container);
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::execute;
-    envelope.receipt = {};
-    String encoded = {}, frame = {};
-    BitseryEngine::serialize(encoded, envelope);
-    Message *executeFrame = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline,
-                                               container.plan.uuid, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal()),
-                 "neuron_source_baseline_execute_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(executeFrame->topic, executeFrame->args, executeFrame->terminal() - 1),
-                 "neuron_source_baseline_execute_frame_truncated");
-    neuron.dispatchBrainMessageForTest(executeFrame);
-    suite.expect((container.wBuffer.size() != 0) == (appID == 11),
-                 "neuron_source_baseline_execute_only_app11");
-
-    envelope.direction = ProdigyNametagSourceBaselineDirection::receipt;
-    auto& receipt = envelope.receipt;
-    receipt.operationUUID = command.operationUUID; receipt.ewrClusterUUID = command.ewrClusterUUID;
-    receipt.localContainerUUID = container.plan.uuid; receipt.probeDeploymentID = command.probeDeploymentID;
-    receipt.fixtureManifestSHA256 = digest; receipt.canonicalReadbackDigest = digest;
-    receipt.deadlineAtMilliseconds = 100; receipt.observedAtMilliseconds = 99;
-    for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-      for (uint32_t group = 0; group < 3; ++group) receipt.storeDigests.push_back({id, group, digest});
-    for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-      receipt.storeDigests.push_back({id, 0, digest});
-    encoded.clear(); frame.clear(); BitseryEngine::serialize(encoded, envelope);
-    Message *brainReceipt = buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal()),
-                 "brain_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(brainReceipt->topic, brainReceipt->args, brainReceipt->terminal() - 1),
-                 "brain_source_baseline_receipt_frame_truncated");
-    frame.clear();
-    Message *containerReceipt = buildContainerMessage(frame, ContainerTopic::nametagSourceBaseline, encoded);
-    suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal()),
-                 "neuron_source_baseline_receipt_frame_valid");
-    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(containerReceipt->topic, containerReceipt->args, containerReceipt->terminal() - 1),
-                 "neuron_source_baseline_receipt_frame_truncated");
-    const uint64_t before = neuron.brainOutboundForTest().size();
-    neuron.containerHandler(&container, containerReceipt);
-    suite.expect((neuron.brainOutboundForTest().size() > before) == (appID == 11),
-                 "neuron_source_baseline_receipt_only_app11");
-  }
-}
-
-static void testBrainSourceBaselineQueryRecoversReceipt(TestSuite& suite)
-{
-  ScopedRing ring = {};
-  TestBrain brain = {}; brain.weAreMaster = true; brain.masterAuthorityEpoch = 1;
-  brain.brainConfig.clusterUUID = 0x5300;
-  Machine machine = {}; machine.uuid = 0x5309; machine.neuron.machine = &machine;
-  machine.neuron.connected = true; machine.neuron.isFixedFile = true; machine.neuron.fslot = 19;
-  machine.neuron.ioGeneration = 3; brain.machines.insert(&machine);
-  ApplicationDeployment deployment = {}; deployment.plan = makeDeploymentPlan(11, 0x5302);
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  ContainerView container = {}; container.uuid = 0x5301; container.applicationID = 11;
-  container.deploymentID = deployment.plan.config.deploymentID(); container.machine = &machine;
-  container.runtimeReady = true; brain.containers.insert_or_assign(container.uuid, &container);
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  MothershipNametagSourceBaselineExchange request = {}, response = {};
-  auto& command = request.command;
-  command.action = ProdigyNametagSourceBaselineAction::query;
-  command.operationUUID = 0x5303; command.ewrClusterUUID = brain.brainConfig.clusterUUID;
-  command.probeDeploymentID = container.deploymentID;
-  command.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1;
-  command.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 1;
-  command.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 1;
-  command.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 1;
-  command.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 1;
-  command.fixtureManifestSHA256 = digest; command.deadlineAtMilliseconds = 100;
-  auto legacyExecute = request;
-  legacyExecute.command.action = ProdigyNametagSourceBaselineAction::execute;
-  suite.expect(!brain.mothershipNametagSourceBaselineResponse(legacyExecute, response),
-      "brain_source_baseline_legacy_protocol_cannot_start_a_fresh_execution");
-  bool accepted = brain.mothershipNametagSourceBaselineResponse(request, response);
-  bool queryForwarded = false;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
-    if (NeuronTopic(message->topic) != NeuronTopic::nametagSourceBaseline) return;
-    uint8_t *args = message->args; uint128_t uuid = 0; String encoded;
-    Message::extractArg<ArgumentNature::fixed>(args, uuid); Message::extractToStringView(args, encoded);
-    ProdigyNametagSourceBaselineEnvelope envelope;
-    queryForwarded = args == message->terminal() && uuid == container.uuid &&
-        BitseryEngine::deserializeSafe(encoded, envelope) &&
-        envelope.direction == ProdigyNametagSourceBaselineDirection::query &&
-        prodigyNametagSourceBaselineCommandSameOperation(envelope.command, command);
-  });
-  suite.expect(accepted && response.success && !response.completed && queryForwarded,
-               "brain_source_baseline_cache_loss_forwards_query_without_completion");
-  ProdigyNametagSourceBaselineEnvelope receipt = {}; receipt.direction = ProdigyNametagSourceBaselineDirection::receipt;
-  receipt.command = command; receipt.receipt.operationUUID = command.operationUUID;
-  receipt.receipt.ewrClusterUUID = command.ewrClusterUUID; receipt.receipt.localContainerUUID = container.uuid;
-  receipt.receipt.probeDeploymentID = command.probeDeploymentID; receipt.receipt.fixtureManifestSHA256 = digest;
-  receipt.receipt.canonicalReadbackDigest = digest; receipt.receipt.deadlineAtMilliseconds = 100;
-  receipt.receipt.observedAtMilliseconds = 99;
-  for (uint16_t id : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
-    for (uint32_t group = 0; group < 3; ++group) receipt.receipt.storeDigests.push_back({id, group, digest});
-  for (uint16_t id : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
-    receipt.receipt.storeDigests.push_back({id, 0, digest});
-  String encoded, frame; BitseryEngine::serialize(encoded, receipt);
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
-  response = {};
-  suite.expect(brain.mothershipNametagSourceBaselineResponse(request, response) && response.completed &&
-               mothershipNametagSourceBaselineExchangeResponseValid(request, response),
-               "brain_source_baseline_query_completes_only_after_authenticated_receipt");
-  brain.containers.erase(container.uuid); brain.deployments.erase(container.deploymentID); brain.machines.erase(&machine);
-}
-
 static void testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -30412,7 +31094,7 @@ static void testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutB
 
   TlsResumptionApplyAck ack = makeTlsResumptionAck(plan.wormholes[0].name, generation);
   String serializedAck = {};
-  suite.require(ProdigyWire::serializeTlsResumptionApplyAck(serializedAck, ack),
+  suite.require(serializeResumptionOnlyAck(serializedAck, ack),
                 "neuron_local_resumption_ack_serializes_typed_receipt");
   String frame = {};
   suite.require(ProdigyWire::constructPackedFrame(frame, ContainerTopic::credentialsRefresh, serializedAck),
@@ -30681,7 +31363,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
     String root = {};
     ScopedArtifactStore()
     {
-      char pattern[] = "/tmp/prodigy-neuron-artifact-XXXXXX";
+      std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-artifact-XXXXXX");
+      char *pattern = patternTemplate.data();
       if (char *created = ::mkdtemp(pattern)) root.assign(created);
     }
     ~ScopedArtifactStore()
@@ -30742,7 +31425,8 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
 
 static void testContainerStoreEvictsExternallyRemovedCachedImage(TestSuite& suite)
 {
-  char scratch[] = "/tmp/prodigy-container-store-cache-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-container-store-cache-XXXXXX");
+  char *scratch = scratchTemplate.data();
   char *scratchPath = ::mkdtemp(scratch);
   suite.expect(scratchPath != nullptr, "container_store_stale_cache_create_root");
   if (scratchPath == nullptr)
@@ -31327,7 +32011,8 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
     return;
   }
   const int pidfd = int(syscall(SYS_pidfd_open, rogue, 0));
-  char cgroupRoot[] = "/tmp/prodigy-drain-cgroup.XXXXXX";
+  std::string cgroupRootTemplate = prodigyTestScratchTemplate("prodigy-drain-cgroup.XXXXXX");
+  char *cgroupRoot = cgroupRootTemplate.data();
   const bool cgroupCreated = mkdtemp(cgroupRoot) != nullptr;
   const int cgroupFD = cgroupCreated ? open(cgroupRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
   suite.expect(pidfd >= 0 && cgroupFD >= 0, "neuron_drain_rogue_fixture_opens_pidfd_and_cgroup");
@@ -31609,7 +32294,8 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
       getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0;
   const uint16_t port = bound ? ntohs(address.sin_port) : 0;
   const int pidfd = child > 0 ? int(syscall(SYS_pidfd_open, child, 0)) : -1;
-  char recordRootTemplate[] = "/tmp/prodigy-ingress-admission.XXXXXX";
+  std::string recordRootTemplateTemplate = prodigyTestScratchTemplate("prodigy-ingress-admission.XXXXXX");
+  char *recordRootTemplate = recordRootTemplateTemplate.data();
   const char *recordRoot = mkdtemp(recordRootTemplate);
   suite.expect(child > 0 && port && pidfd >= 0 && recordRoot != nullptr, "local_ingress_admission_fixture_ready");
   String recordPath = {};
@@ -38341,7 +39027,7 @@ static VerticalScaler statefulCpuGrowthScaler(void)
 
 static VerticalScaler statefulMemoryResizeScaler(void)
 {
-  // Radar's and Pulse's checked-in memory scaler.
+  // A fixed all-master store's memory scaler.
   VerticalScaler resize = {};
   resize.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
   resize.percentile = 90.0;
@@ -38353,7 +39039,7 @@ static VerticalScaler statefulMemoryResizeScaler(void)
   return resize;
 }
 
-// Radar's shape (a memory and a CPU vertical scaler) on a stateful member:
+// A store with a memory and a CPU vertical scaler on a stateful member:
 // the Neuron's memory and CPU samples must land in the series the autoscaler
 // reads, under the key it derives from each scaler's name.
 static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& suite)
@@ -38393,7 +39079,7 @@ static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& sui
                "stateful_metrics_reach_autoscaler_cpu_samples_land_under_the_scaler_key");
 }
 
-// Pulse's shape: a never-shard store with only a memory vertical scaler. Its
+// A never-shard store with only a memory vertical scaler. Its
 // sampled memory pressure must produce an in-place resize of every member.
 static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& suite)
 {
@@ -43247,6 +43933,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   peer.ioGeneration = 2;
   peer.transportEpoch = 3;
   peer.registrationFresh = true;
+  peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   peer.existingMasterUUID = self.uuid;
   Machine peerMachine = {};
   peerMachine.uuid = peer.uuid;
@@ -43262,6 +43949,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   secondPeer.ioGeneration = 4;
   secondPeer.transportEpoch = 5;
   secondPeer.registrationFresh = true;
+  secondPeer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   secondPeer.existingMasterUUID = self.uuid;
   Machine secondPeerMachine = {};
   secondPeerMachine.uuid = secondPeer.uuid;
@@ -43272,6 +43960,9 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   brain.persistedMachineInventoryUploaded.insert(secondPeerMachine.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(peer.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(secondPeer.uuid);
+  suite.require(brain.peerCanReceiveMasterAuthorityState(&peer) &&
+                    brain.peerCanReceiveMasterAuthorityState(&secondPeer),
+                "update_self_recovery_witness_both_peers_can_receive_authority");
   auto serializeState = [&](const ProdigyMasterAuthorityRuntimeState& authority, String& digest) {
     String serialized = {};
     serializeMasterAuthorityTransition(serialized, authority, brain.brainConfig);
@@ -43350,6 +44041,90 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
 // inherited, moves the Brain left on the source, and records its own transfer
 // naming the failed incarnation. Until then the source owner keeps inventory
 // ownership so deployments recover.
+// A follower stages a peer bundle on the artifact worker. When its master
+// view moves meanwhile, it drops the bundle; the sender keeps that bundle
+// issued to this peer until the stream that carried it closes, so a silent
+// drop leaves the rollout waiting for an echo that never comes. The drop must
+// close the still-live delivering stream so the coordinator resends.
+static void testPeerBundleDroppedOnMasterChangeForcesResend(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestBrain follower = {};
+  NoopBrainIaaS iaas = {};
+  follower.iaas = &iaas;
+  ScopedSocketPair masterSockets = {};
+  if (masterSockets.create(suite, "peer_bundle_master_change_socket") == false) return;
+  const int fixedSlot = masterSockets.adoptLeftIntoFixedFileSlot();
+  if (suite.require(fixedSlot >= 0, "peer_bundle_master_change_adopts_fixed_slot") == false) return;
+  BrainView master = {};
+  authorizeMasterPeerForTest(follower, master, fixedSlot, uint128_t(0x5E1A3001ULL), 5'013'001);
+  master.pendingSend = true;
+  follower.brains.insert(&master);
+  suite.expect(follower.getExistingMasterUUID() == master.uuid,
+               "peer_bundle_master_change_fixture_follows_the_sender");
+  suite.expect(follower.queuePeerBundleArtifact(&master, "peer-bundle-master-change-bytes"_ctv) &&
+                   follower.pendingPeerBundleArtifact != nullptr,
+               "peer_bundle_master_change_fixture_stages_the_bundle");
+  const uint64_t deliveringGeneration = master.ioGeneration;
+  // While the worker stages it, this follower stops recognizing the sender.
+  master.isMasterBrain = false;
+  master.existingMasterUUID = 0;
+  follower.noMasterYet = true;
+  const bool settled = scopedRing.runUntil([&] { return follower.pendingPeerBundleArtifact == nullptr; });
+  // The close may already have completed inside the Ring run: either way the
+  // delivering stream generation is gone, which is what clears the sender's
+  // issued bundle and makes it resend.
+  suite.expect(settled && (Ring::socketIsClosing(&master) || master.ioGeneration != deliveringGeneration),
+               "peer_bundle_dropped_on_master_change_closes_the_delivering_stream_for_resend");
+  // Retire the worker's raw poll and the queued close before the Ring goes.
+  follower.stopArtifactIO();
+  scopedRing.runFor(10);
+}
+
+// A former coordinator prepares its own successor transaction on the artifact
+// worker. A full worker queue refuses that submission before any of it runs,
+// and nothing re-drives a cancelled preparation on that exec path, so the
+// refusal must wait for a worker slot and resubmit instead of cancelling.
+static void testBundleExecInstallWaitsForArtifactSlot(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  if (suite.require(brain.ensureArtifactIO(), "bundle_exec_install_slot_wait_worker_starts") == false) return;
+  std::atomic<bool> release = false;
+  uint32_t blockersDone = 0;
+  bool filled = true;
+  for (uint32_t index = 0; index < ProdigyArtifactIO::maximumJobs; ++index)
+  {
+    filled = brain.artifactIO->submit(0,
+        [&release] { while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+        [&blockersDone] { ++blockersDone; }, [](std::exception_ptr) {}) && filled;
+  }
+  suite.expect(filled && brain.artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity,
+               "bundle_exec_install_slot_wait_fixture_fills_the_worker");
+  auto preparation = std::make_shared<Brain::BundleExecInstallPreparation>();
+  // Under the unit's private staged-bundle path; neither entry exists.
+  preparation->installRoot.assign(prodigyStagedBundlePath());
+  preparation->installRoot.append(".slot-wait-install"_ctv);
+  preparation->stagedBundlePath.assign(prodigyStagedBundlePath());
+  preparation->stagedBundlePath.append(".slot-wait-missing"_ctv);
+  brain.bundleInstallPreparing = true;
+  brain.bundleExecInstall = preparation->install;
+  brain.submitBundleExecInstallPreparation(preparation, 0);
+  suite.expect(brain.bundleInstallPreparing && brain.bundleExecInstall == preparation->install,
+               "bundle_exec_install_full_worker_waits_instead_of_cancelling");
+  release = true;
+  const bool settled = scopedRing.runUntil([&] { return brain.bundleInstallPreparing == false; });
+  // The missing staged bundle fails approval: only a resubmitted job records it.
+  suite.expect(settled && blockersDone == ProdigyArtifactIO::maximumJobs && preparation->failure.empty() == false &&
+                   brain.bundleExecInstall == nullptr,
+               "bundle_exec_install_resubmits_once_a_worker_slot_frees");
+  release = true;
+  brain.stopArtifactIO();
+  scopedRing.runFor(10);
+}
+
 static void testInheritedUpgradeRolloutResumesOnTarget(TestSuite& suite)
 {
   using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
@@ -44153,10 +44928,16 @@ static void testFollowerBrainMachineCarrierLifecycle(TestSuite& suite)
                "follower_with_an_unretired_carrier_has_not_recovered");
   String proof = {};
   bool applied = false, suppressed = false;
-  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed) &&
-                   !applied && !suppressed &&
+  follower.switchboardStateSyncPending = true;
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration - 1;
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(transitionMarkers().empty(), "heartbeat_ignores_stale_follower_sync_generation");
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration;
+  brain.driveBrainMachineCarrierResets();
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(follower.switchboardStateSyncPending &&
                    transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::solicitWorkerBundleResetReceipt},
-               "follower_reset_is_solicited_never_suppressed");
+               "heartbeat_solicits_the_follower_reset_once");
   suite.expect(deliverToFollower() == 1 && returnReceipts() == 1 &&
                    follower.neuron.workerBundleResetReadyOperation == operationID,
                "follower_neuron_answers_for_its_carrier");
@@ -44907,6 +45688,64 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
   suite.expect(brain.racks.contains(rackUUID) == false, "brain_neuron_hardware_failure_removes_empty_rack");
 }
 
+static void testTerminalMachineRetirementRetriesAfterJournalBusy(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.nBrains = 1;
+  brain.holdRuntimePersistence = true;
+
+  Rack *rack = new Rack();
+  rack->uuid = uint128_t(0x62028);
+  brain.racks.insert_or_assign(rack->uuid, rack);
+  Machine *machine = new Machine();
+  machine->uuid = uint128_t(0x5216);
+  machine->cloudID.assign("cloud-5216"_ctv);
+  machine->state = MachineState::hardwareFailure;
+  machine->rack = rack;
+  machine->neuron.machine = machine;
+  rack->machines.insert(machine);
+  brain.machines.insert(machine);
+  brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+  brain.neurons.insert(&machine->neuron);
+  ClusterMachine topologyMachine = {};
+  topologyMachine.uuid = machine->uuid;
+  topologyMachine.source = ClusterMachineSource::created;
+  topologyMachine.backing = ClusterMachineBacking::cloud;
+  topologyMachine.hasCloud = true;
+  topologyMachine.cloud.cloudID.assign("cloud-5216"_ctv);
+  brain.authoritativeTopology.machines.push_back(std::move(topologyMachine));
+
+  // A previous machine's journal write can still own the persistence slot
+  // when a second machine reaches its terminal failure bound.
+  brain.machineRetirementPersistencePending = true;
+  brain.decommissionMachine(machine);
+  suite.expect(!brain.machineIdentityIsRetiring(*machine) && brain.machineRetirementRecheckArmed,
+               "terminal_machine_retirement_retries_busy_journal");
+  brain.machineRetirementPersistencePending = false;
+  brain.reapRetiringMachines();
+  suite.expect(brain.machineIdentityIsRetiring(*machine) &&
+                   brain.machineRetirementPersistencePending && brain.pendingRuntimePersistence.size() == 1,
+               "terminal_machine_retirement_admits_after_prior_receipt");
+
+  if (brain.machineIdentityIsRetiring(*machine))
+  {
+    brain.finishRuntimePersistence(true);
+    brain.finishRuntimePersistence(true);
+    brain.closeHandler(&machine->neuron);
+    for (uint32_t receipts = 0; receipts < 8 && brain.findMachineByUUIDForTest(uint128_t(0x5216)) != nullptr; ++receipts)
+    {
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+    suite.expect(brain.findMachineByUUIDForTest(uint128_t(0x5216)) == nullptr,
+                 "terminal_machine_retirement_finishes_after_busy_journal");
+  }
+}
+
 static void testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45059,7 +45898,8 @@ static void testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(TestSuite&
   brain.machines.erase(&machine);
 }
 
-static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite)
+static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite,
+                                                                                   bool alreadyFailed = false)
 {
   ScopedRing scopedRing = {};
 
@@ -45080,7 +45920,7 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   Machine *machine = new Machine();
   machine->uuid = machineUUID;
   machine->cloudID.assign("cloud-5215"_ctv);
-  machine->state = MachineState::hardRebooting;
+  machine->state = alreadyFailed ? MachineState::hardwareFailure : MachineState::hardRebooting;
   machine->rack = rack;
   machine->neuron.machine = machine;
 
@@ -45109,7 +45949,19 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(iaas.lastReportedHardwareFailureUUID == machineUUID, "cluster_health_hard_reboot_timeout_preserves_failure_uuid");
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
-               "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+               alreadyFailed ? "cluster_health_existing_failure_waits_for_retirement_journal_receipt" :
+                   "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+  if (alreadyFailed && !brain.machineRetirementPersistencePending)
+  {
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machineUUID);
+    brain.machines.erase(machine);
+    rack->machines.erase(machine);
+    brain.racks.erase(rackUUID);
+    delete machine;
+    delete rack;
+    return;
+  }
   brain.finishRuntimePersistence(true);
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
@@ -46717,10 +47569,14 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   const StatefulMeshRoles newest = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1);
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x621b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -46780,7 +47636,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
     {
       if (candidate == nullptr || candidate->uuid == lostUUID) continue;
       bool original = false;
-      for (ContainerView *member : originals) original = original || candidate == member;
+      for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
       if (!original) return candidate;
     }
     return nullptr;
@@ -46817,7 +47673,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   for (ContainerView *candidate : deployment.containers)
   {
     bool original = false;
-    for (ContainerView *member : originals) original = original || candidate == member;
+    for (uint128_t uuid : originalUUIDs) original = original || (candidate != nullptr && candidate->uuid == uuid);
     if (candidate != nullptr && !original) replacements += 1;
   }
   const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
@@ -47019,12 +47875,16 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
   }
 
   Vector<ContainerView *> originals = {};
+  // Compare by UUID: a retired member is freed, and its address may be
+  // reused by the very replacement the test looks for.
+  Vector<uint128_t> originalUUIDs = {};
   for (uint32_t index = 0; index < 3; ++index)
   {
     if (emptyAtTakeover && index != 1) continue;
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x622b20 + index);
+    originalUUIDs.push_back(member->uuid);
     member->deploymentID = deployment.plan.config.deploymentID();
     member->applicationID = applicationID;
     member->machine = &machines[index];
@@ -47102,7 +47962,7 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
       {
         if (candidate == nullptr || candidate->uuid == lostUUID) continue;
         bool original = false;
-        for (ContainerView *member : originals) original = original || candidate == member;
+        for (uint128_t uuid : originalUUIDs) original = original || candidate->uuid == uuid;
         if (!original) return candidate;
       }
       return nullptr;
@@ -50134,9 +50994,30 @@ static void testDeploymentCommitReceipts(TestSuite& suite, DeploymentCommitCase 
     BitseryEngine::serialize(bytes, ack);
     brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeDeploymentCancellation, bytes));
   };
+  // A phase the follower dropped is resent until acknowledged, and only then.
+  auto resentPhases = [&] {
+    const bool pendingSend = peer.pendingSend;
+    peer.pendingSend = true;
+    peer.wBuffer.clear();
+    brain.resendUnacknowledgedCancellationPhases();
+    unsigned resent = 0;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateDeploymentCancellation) return;
+      String bytes;
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      FailedDeploymentRecord sent = {};
+      if (BitseryEngine::deserializeSafe(bytes, sent) && sent.operationID.equals(record.operationID) &&
+          sent.cancellationGeneration == record.cancellationGeneration) ++resent;
+    });
+    peer.wBuffer.clear();
+    peer.pendingSend = pendingSend;
+    return resent;
+  };
   stage();
   transition();
   const uint64_t accepted = record.cancellationGeneration;
+  suite.expect(resentPhases() == 1, "cancellation_unacknowledged_phase_is_resent_on_heartbeat");
   phase("123e4567-e89b-42d3-a456-426614174022"_ctv, accepted);
   suite.expect(brain.committedAuthorityGeneration == accepted && !released && brain.pendingCancellationPersistence.contains(id),
                "cancellation_transition_and_another_operation_cannot_release_phase");
@@ -50144,6 +51025,7 @@ static void testDeploymentCommitReceipts(TestSuite& suite, DeploymentCommitCase 
   phase(record.operationID, accepted);
   suite.expect(released == 1 && brain.pendingCancellationPersistence.empty() && brain.authorityCommitWaiters.empty(),
                "cancellation_matching_phase_releases_once");
+  suite.expect(resentPhases() == 0, "cancellation_acknowledged_phase_is_not_resent");
   record.cancellationPhase = CancelDeploymentPhase::containersTerminated;
   stage();
   phase(record.operationID, accepted);
@@ -52539,6 +53421,22 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(machine.neuron.transportPeerProjectionNonce == 0x9a3207 &&
                      machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
                  "transport_credential_projection_ack_rejects_missing_capability");
+
+    // Promotion (or a forfeit and re-promotion) advances the master epoch but
+    // preserves a live Neuron control stream, which never registers again.
+    // That stream must stay eligible for the peer projection once the new
+    // epoch's authority qualifies; before the rebind the authorization gate
+    // skipped it forever and its Brain never became projection-durable.
+    armProjectionAck(0x9a3208, revision, "acknowledged-under-earlier-epoch"_ctv);
+    machine.neuron.transportPeerProjectionAcknowledgedFingerprint.assign("acknowledged-under-earlier-epoch"_ctv);
+    projectionBrain.advanceMasterAuthorityEpoch();
+    suite.expect(projectionBrain.transportPeerProjectionNeuronAuthorized(&machine.neuron) &&
+                     machine.neuron.transportPeerProjectionNonce == 0 &&
+                     machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
+                 "transport_peer_projection_promotion_rebinds_preserved_neuron_stream");
+    projectionBrain.acknowledgeTransportCredentialPeerProjection(&machine.neuron, 0x9a3208, revision, true);
+    suite.expect(machine.neuron.transportPeerProjectionAcknowledgedFingerprint.empty(),
+                 "transport_peer_projection_promotion_rejects_earlier_epoch_ack");
   }
 
   Vector<uint128_t> voters = {selfUUID, peerAUUID, peerBUUID};
@@ -53977,7 +54875,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
     database.plan.config.containerBlobBytes = 101;
     database.plan.isStateful = true;
     database.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    database.plan.stateful.clientPrefix = app == 3 ? MeshRegistry::Hot::clients : MeshRegistry::Cold::clients;
+    database.plan.stateful.clientPrefix = app == 3 ? TestMesh::ShardedA::clients : TestMesh::ShardedB::clients;
     database.plan.stateful.neverShard = false;
     database.state = DeploymentState::running;
     database.nShardGroups = 1;
@@ -54388,6 +55286,307 @@ static void testBrainMachineExecSealsBoundCarrier(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// New-flow ring admission of another machine's stateless replica follows its
+// health, including while a promoted master recovers persisted inventory.
+struct NewFlowRingFixture
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  BrainBase *previousBrain = nullptr;
+  Rack rack = {};
+  Machine lost = {};
+  Machine router = {};
+  ApplicationDeployment deployment = {};
+  ContainerView replica = {};
+  ContainerView sibling = {};
+
+  static void activate(Machine& machine, uint128_t uuid, uint32_t fragment, int slot, Rack& rack)
+  {
+    machine.uuid = uuid;
+    machine.private4 = uint32_t(0x0A000000u | fragment);
+    machine.fragment = fragment;
+    machine.rack = &rack;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = slot;
+    machine.neuron.pendingSend = true;
+  }
+
+  static void place(ContainerView& container, uint128_t uuid, uint8_t fragment, ContainerState state,
+                    ApplicationDeployment& deployment, Machine& machine, TestBrain& brain)
+  {
+    container.uuid = uuid;
+    container.deploymentID = deployment.plan.config.deploymentID();
+    container.applicationID = deployment.plan.config.applicationID;
+    container.machine = &machine;
+    container.fragment = fragment;
+    container.lifetime = ApplicationLifetime::base;
+    container.state = state;
+    container.runtimeReady = state == ContainerState::healthy;
+    deployment.containers.insert(&container);
+    brain.containers.insert_or_assign(container.uuid, &container);
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+  }
+
+  NewFlowRingFixture()
+  {
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.datacenterFragment = 1;
+    previousBrain = thisBrain;
+    thisBrain = &brain;
+    rack.uuid = 71'001;
+    activate(lost, uint128_t(0x71A1), 0x711u, 71, rack);
+    activate(router, uint128_t(0x71A2), 0x712u, 72, rack);
+    for (Machine *machine : {&lost, &router})
+    {
+      brain.machines.insert(machine);
+      brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+      brain.neurons.insert(&machine->neuron);
+    }
+    deployment.plan = makeDeploymentPlan(7'101, 710'010'001ULL);
+    deployment.plan.stateless.nBase = 2;
+    deployment.state = DeploymentState::running;
+    deployment.nTargetBase = 2;
+    deployment.nDeployedBase = 2;
+    deployment.nHealthyBase = 2;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+    place(replica, uint128_t(0x71C1), 5, ContainerState::healthy, deployment, lost, brain);
+    place(sibling, uint128_t(0x71C2), 6, ContainerState::healthy, deployment, router, brain);
+  }
+
+  ~NewFlowRingFixture()
+  {
+    brain.cancelMachineSoftWatchdog(&lost);
+    brain.cancelMachineHardRebootWatchdog(&lost);
+    for (ContainerView *container : {&replica, &sibling})
+    {
+      prodigyCancelWormholeRuntimeAckDeadline(container);
+      if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+    }
+    deployment.containers.clear();
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+    for (Machine *machine : {&lost, &router})
+    {
+      brain.neurons.erase(&machine->neuron);
+      brain.machinesByUUID.erase(machine->uuid);
+      brain.machines.erase(machine);
+    }
+    thisBrain = previousBrain;
+  }
+
+  void clearBuffers(void)
+  {
+    lost.neuron.wBuffer.clear();
+    router.neuron.wBuffer.clear();
+  }
+
+  // Ordered close/open events for one container on one router's stream.
+  static String routeEvents(Machine& machine, const ContainerView& container)
+  {
+    String events = {};
+    const uint32_t containerID = const_cast<ContainerView&>(container).generateContainerID();
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      const NeuronTopic topic = NeuronTopic(queued->topic);
+      if (topic == NeuronTopic::closeSwitchboardWormholesToContainer)
+      {
+        uint8_t *args = queued->args;
+        uint32_t id = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, id);
+        if (id == containerID) events.append("C"_ctv);
+      }
+      else if (topic == NeuronTopic::openSwitchboardWormholes)
+      {
+        SwitchboardWormholeOperation operation = {};
+        Vector<Wormhole> decoded = {};
+        if (decodeSwitchboardWormholeOperation(queued, operation, decoded) && operation.containerID == containerID)
+          events.append("O"_ctv);
+      }
+    });
+    return events;
+  }
+};
+
+static void testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.brain.recoveringPersistedNeuronInventory = true;
+  // Skip SSH: the remediation budget is already spent.
+  f.lost.sshRestartAttempts = 2;
+
+  f.brain.handleMachineStateChange(&f.lost, MachineState::missing);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("C"_ctv),
+               "new_flow_ring_missing_during_recovery_closes_lost_replica_on_other_routers");
+  suite.expect(f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_missing_during_recovery_withholds_lost_replica");
+  suite.expect(f.brain.containers.contains(f.replica.uuid) && f.replica.state == ContainerState::healthy &&
+                   f.deployment.containers.contains(&f.replica),
+               "new_flow_ring_missing_during_recovery_keeps_the_unproven_owner");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.sibling).size() == 0 && !f.sibling.switchboardAdmissionWithheld,
+               "new_flow_ring_missing_during_recovery_leaves_other_machines_replicas");
+
+  // No publication path may re-admit it before health.
+  f.clearBuffers();
+  Vector<Wormhole> empty = {};
+  f.brain.sendNeuronOpenSwitchboardWormholes(&f.replica, empty);
+  f.brain.sendNeuronSwitchboardStateSync(&f.router);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0,
+               "new_flow_ring_withdrawn_replica_is_not_republished_before_health");
+}
+
+static void testNewFlowRingWithdrawsReplicaOnNeuronBootChange(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.lost.neuronBootTimeMs = 1'700'000'000'000;
+  auto registerNeuron = [&](int64_t bootTimeMs) {
+    String buffer = {};
+    Message *message = buildNeuronMessage(buffer, NeuronTopic::registration, bootTimeMs,
+                                          "linux-7.0.0"_ctv, "fedora"_ctv, "44"_ctv, true);
+    f.brain.neuronHandler(&f.lost.neuron, message);
+  };
+
+  // A control reconnect of the same Neuron process proves nothing was lost.
+  registerNeuron(1'700'000'000'000);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 && !f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_same_neuron_boot_keeps_replica_admitted");
+
+  // A planned in-place exec keeps its containers; its inventory decides.
+  f.clearBuffers();
+  f.lost.inBinaryUpdate = true;
+  registerNeuron(1'700'000'000'200);
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 && !f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_planned_exec_boot_change_defers_to_inventory");
+  f.lost.inBinaryUpdate = false;
+
+  // A replaced Neuron process: its replicas may be gone.
+  f.clearBuffers();
+  registerNeuron(1'700'000'000'500);
+  suite.expect(f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_neuron_boot_change_withholds_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("C"_ctv),
+               "new_flow_ring_neuron_boot_change_closes_replica_on_other_routers");
+  suite.expect(f.brain.containers.contains(f.replica.uuid) && f.replica.state != ContainerState::destroyed,
+               "new_flow_ring_neuron_boot_change_does_not_destroy_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.lost, f.replica).size() == 0,
+               "new_flow_ring_neuron_boot_change_keeps_host_local_endpoints");
+}
+
+static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  // The recovered inventory says scheduled: launched, health not yet proven.
+  f.replica.state = ContainerState::scheduled;
+  f.replica.runtimeReady = false;
+  f.deployment.nHealthyBase = 1;
+  f.deployment.recoverAfterReboot();
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 &&
+                   NewFlowRingFixture::routeEvents(f.lost, f.replica).size() == 0,
+               "new_flow_ring_recovery_does_not_publish_scheduled_replica");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.sibling).equals("O"_ctv),
+               "new_flow_ring_recovery_republishes_healthy_replica");
+}
+
+static void testRemoteRouterBoundsRollout(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.brain.useWormholeRuntimeTimers = true;
+  f.deployment.state = DeploymentState::deploying;
+  f.deployment.plan.wormholes.push_back(makeTlsResumptionTestWormhole());
+  f.deployment.waitingOnContainers.insert_or_assign(&f.replica, ContainerState::healthy);
+  f.brain.sendNeuronOpenSwitchboardWormholes(&f.replica, f.deployment.plan.wormholes);
+  String inbound = {};
+  auto acknowledge = [&](Machine& machine, SwitchboardWormholeOperationStatus status) {
+    f.brain.neuronHandler(&machine.neuron, buildNeuronSwitchboardWormholeAcknowledgement(
+        inbound, f.replica.generateContainerID(), f.replica.wormholeRuntimeRevision, status,
+        pendingWormholeRequestGeneration(f.replica, machine.fragment)));
+  };
+  acknowledge(f.lost, SwitchboardWormholeOperationStatus::applied);
+  acknowledge(f.router, SwitchboardWormholeOperationStatus::rejected);
+  for (uint8_t attempt = 0; attempt < prodigyWormholeRuntimeMaximumRetryAttempts; ++attempt)
+  {
+    f.brain.retryFailedWormholeRuntimeAcknowledgements(&f.replica);
+    acknowledge(f.router, SwitchboardWormholeOperationStatus::rejected);
+  }
+  const int64_t end = f.replica.wormholeRuntimeAwaitingSinceMs + f.brain.rolloutRouteWaitLimitMs;
+  f.brain.expireWormholeRouteWaits(end - 1);
+  suite.expect(f.deployment.state == DeploymentState::deploying && !f.replica.wormholeRuntimeAckDeadline,
+               "wormhole_routes_remote_router_can_recover_before_rollout_deadline");
+  f.brain.expireWormholeRouteWaits(end);
+  auto failed = f.brain.failedDeployments.find(f.replica.deploymentID);
+  bool killed = false;
+  forEachMessageInBuffer(f.lost.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) == NeuronTopic::killContainer) killed = true;
+  });
+  suite.expect(f.deployment.state == DeploymentState::failed && failed != f.brain.failedDeployments.end() &&
+                   stringContainsText(failed->second.reason, "machine fragments 1810"_ctv) && !killed &&
+                   f.replica.state == ContainerState::healthy &&
+                   f.replica.wormholeRuntimeFailedMachines.contains(f.router.fragment),
+               "wormhole_routes_remote_router_timeout_fails_rollout_without_killing_member");
+}
+
+static void testNewFlowRingReadmitsWithdrawnReplicaOnHealth(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.deployment.plan.wormholes.push_back(makeTlsResumptionTestWormhole());
+  f.deployment.waitingOnContainers.insert_or_assign(&f.replica, ContainerState::healthy);
+  f.brain.sendNeuronOpenSwitchboardWormholes(&f.replica, f.deployment.plan.wormholes);
+  suite.require(f.brain.withdrawReplicaFromNewFlowRings(&f.replica, "unit"),
+                "new_flow_ring_readmit_fixture_withdraws");
+  suite.expect(!f.deployment.containerWormholeRoutesApplied(&f.replica) &&
+                   !f.replica.wormholeRuntimeFailureSuppressedReady,
+               "new_flow_ring_withdrawal_does_not_confirm_routes");
+  f.clearBuffers();
+
+  // The replica's own state is still healthy (it was never destroyed); a
+  // current health receipt is the one re-admission.
+  f.deployment.containerIsHealthy(&f.replica);
+  suite.expect(!f.replica.switchboardAdmissionWithheld,
+               "new_flow_ring_health_clears_withdrawal");
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("O"_ctv),
+               "new_flow_ring_health_republishes_withdrawn_replica");
+  suite.expect(f.deployment.waitingOnContainers.contains(&f.replica),
+               "new_flow_ring_duplicate_health_keeps_waiter_until_fresh_ack");
+  String inbound = {};
+  for (Machine *machine : {&f.lost, &f.router})
+    f.brain.neuronHandler(&machine->neuron, buildNeuronSwitchboardWormholeAcknowledgement(
+        inbound, f.replica.generateContainerID(), f.replica.wormholeRuntimeRevision,
+        SwitchboardWormholeOperationStatus::applied, pendingWormholeRequestGeneration(f.replica, machine->fragment)));
+  suite.expect(!f.deployment.waitingOnContainers.contains(&f.replica),
+               "new_flow_ring_fresh_ack_releases_waiter");
+
+  // A withdrawn replica relaunched as scheduled re-enters on its first health.
+  suite.require(f.brain.withdrawReplicaFromNewFlowRings(&f.sibling, "unit"),
+                "new_flow_ring_readmit_fixture_withdraws_sibling");
+  f.sibling.state = ContainerState::scheduled;
+  f.deployment.nHealthyBase -= 1;
+  f.clearBuffers();
+  f.deployment.containerIsHealthy(&f.sibling);
+  suite.expect(!f.sibling.switchboardAdmissionWithheld && f.sibling.state == ContainerState::healthy &&
+                   NewFlowRingFixture::routeEvents(f.lost, f.sibling).equals("O"_ctv),
+               "new_flow_ring_health_readmits_relaunched_replica");
+}
+
+static void runNewFlowRingWithdrawalTests(TestSuite& suite)
+{
+  testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(suite);
+  testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
+  testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
+  testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
+}
+
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -54408,6 +55607,11 @@ int main(void)
         "authority-majority",
         "authority-replies",
         "async-recovery",
+        "new-flow-ring-withdrawal",
+        "bundle-exec-backpressure",
+        "deployment-replication-bound",
+        "owed-recovery-redrive",
+        "recovered-indexed-successor",
         "async-request",
         "async-retirement",
         "async-routable",
@@ -54473,7 +55677,6 @@ int main(void)
         "managed-machine-demand",
         "master-machine-loss",
         "missing-owner-inventory-observation",
-        "source-baseline-relay",
         "neuron-accept-control",
         "neuron-internet-benchmark",
         "neuron-kill-pending-restart",
@@ -54784,7 +55987,7 @@ int main(void)
   {
     TestSuite suite;
     testAllMastersSeedBootstrapSchema(suite);
-    testNametagPlansTakeGenericAdmissionAndPairing(suite);
+    testStorePlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
@@ -54798,12 +56001,12 @@ int main(void)
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
     testStatefulServingResourceAdjustment(suite);
-    // Nametag's stores take the same generic vertical path as any other.
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Truth::applicationID, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false, true);
-    testStatefulServingResourceAdjustment(suite, MeshRegistry::Cold::applicationID, false, true);
+    // Stores take the same generic vertical path as any other application.
+    testStatefulServingResourceAdjustment(suite, TestMesh::ReplicatedA::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::SingleWriter::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedA::applicationID, false, true);
+    testStatefulServingResourceAdjustment(suite, TestMesh::ShardedB::applicationID, false, true);
     std::fprintf(stderr, "stateful_serving_authority passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -55048,6 +56251,8 @@ int main(void)
   {
     testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
     testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+    testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
+    testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
@@ -55105,15 +56310,45 @@ int main(void)
     testAsyncTopologyCallers(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "owed-recovery-redrive") == 0)
+  {
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "recovered-indexed-successor") == 0)
+  {
+    testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "new-flow-ring-withdrawal") == 0)
+  {
+    runNewFlowRingWithdrawalTests(suite);
+    std::printf("NEW_FLOW_RING_WITHDRAWAL_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
   {
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsAfterFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true, RetirementReceiptTicket::drainsAfterFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsBeforeFinalReceipt);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, false, RetirementReceiptTicket::drainsAfterEpochLoss);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testAuthorityMajorityCommit(suite);
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "deployment-replication-bound") == 0)
+  {
+    testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+    testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+    testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
+    testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(suite);
+    std::printf("DEPLOYMENT_REPLICATION_BOUND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-retirement") == 0)
@@ -55148,6 +56383,7 @@ int main(void)
     testAsyncAddMachinesRecoveryPersistence(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
+    testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testAsyncMachineRetirementJournalDurability(suite);
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
@@ -55174,6 +56410,9 @@ int main(void)
     testOwnedArtifactStagesRetiredOnTeardown(suite);
     testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
     testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
+    testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+    testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+    testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
     testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
     testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(suite);
@@ -55245,6 +56484,13 @@ int main(void)
   {
     testPromotedMasterCompletesInheritedWorkerTransition(suite);
     std::printf("INHERITED_WORKER_RESUME_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "bundle-exec-backpressure") == 0)
+  {
+    testBundleExecInstallWaitsForArtifactSlot(suite);
+    testPeerBundleDroppedOnMasterChangeForcesResend(suite);
+    std::printf("BUNDLE_EXEC_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-rollout-resume") == 0)
@@ -55566,8 +56812,9 @@ int main(void)
   {
     testSwitchboardWormholeFleetAcknowledgementTransaction(suite);
     testWormholeRoutesGateRolloutAndEndBounded(suite);
-  testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
     testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
+    testRemoteRouterRouteFailureIsOwedNotFatal(suite);
+    testRemoteRouterBoundsRollout(suite);
     std::printf("WORMHOLE_RUNTIME_ACK_RETRY_RESULT failed_assertions=%d\n", suite.failed);
     if (createdRing)
     {
@@ -55761,14 +57008,6 @@ int main(void)
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "source-baseline-relay") == 0)
-  {
-    testNeuronSourceBaselineRelayRequiresApp11(suite);
-    testBrainSourceBaselineQueryRecoversReceipt(suite);
-    if (createdRing) Ring::shutdownForExec();
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (std::getenv("PRODIGY_TEST_TASK_LIFECYCLE_ONLY") != nullptr)
   {
     testNeuronCloseHandlerPaths(suite);
@@ -55862,6 +57101,9 @@ int main(void)
   testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
   testContainerStoreRootIsHonoured(suite);
   testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
+  testDeploymentReplicationRetriesThenFailsSilentPeer(suite);
+  testDeploymentReplicationRestagesDroppedBlobFrame(suite);
+  testDeploymentReplicationConcurrentStagingsToOnePeer(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
   testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
   testReplicatedDeploymentAcknowledgesOnlyAfterDurablePersistence(suite);
@@ -55918,6 +57160,9 @@ int main(void)
   testRegisteredRoutablePrefixWormholesRefreshHostedIngressBeforeOpen(suite);
   testSwitchboardWormholeFleetAcknowledgementTransaction(suite);
   testWormholeRoutesGateRolloutAndEndBounded(suite);
+  testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
+  testRemoteRouterRouteFailureIsOwedNotFatal(suite);
+  testRemoteRouterBoundsRollout(suite);
   testRecoveredStatelessWormholesReplayAndAwaitAcknowledgement(suite);
   testRetainedStatelessHealthRestoresRunning(suite);
   testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(suite);
@@ -55993,7 +57238,7 @@ int main(void)
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
   testApplicationIdentityInvariants(suite);
-  testNametagPlansTakeGenericAdmissionAndPairing(suite);
+  testStorePlansTakeGenericAdmissionAndPairing(suite);
   testApplicationReservationInitializersAndAllocators(suite);
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);
@@ -56042,8 +57287,6 @@ int main(void)
   testNeuronRecvAndSendSocketWrappers(suite);
   testNeuronContainerHandlerForwardsHealthyToBrain(suite);
   testNeuronStatefulPreparationBindsPersistedOwner(suite);
-  testNeuronSourceBaselineRelayRequiresApp11(suite);
-  testBrainSourceBaselineQueryRecoversReceipt(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithoutBrainStream(suite);
   testNeuronContainerHandlerRelaysHealthyToMasterPeerWithoutBrainStream(suite);
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithActiveBrainStream(suite);
@@ -56137,15 +57380,19 @@ int main(void)
   testMachineConstructionInitializesLifecycleState(suite);
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
   testInheritedUpgradeRolloutResumesOnTarget(suite);
+  testBundleExecInstallWaitsForArtifactSlot(suite);
+  testPeerBundleDroppedOnMasterChangeForcesResend(suite);
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
   testFollowerBrainMachineCarrierLifecycle(suite);
   testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
+  testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
   testBrainHealthyRecoveryCancelsStaleSshRemediation(suite);
   testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(suite);
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+  testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
@@ -56162,6 +57409,7 @@ int main(void)
   testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
+  runNewFlowRingWithdrawalTests(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
   testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
   testDeferredDeploymentResumeArmsRecoveryRecheck(suite);

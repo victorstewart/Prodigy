@@ -9,7 +9,7 @@ This repo ships all Prodigy SDKs from one source tree, but each language should 
   - `prodigy-sdk-cpp.DepoFile`
   - `prodigy-sdk-cpp-<version>.tar.gz`
 - Rust: `crates.io`
-- Go: repo subdirectory tags like `sdk/go/v1.0.0`
+- Go: repo subdirectory tags like `prodigy/sdk/go/v2.0.0`
 - Python: PyPI
 - TypeScript: npm as `@victorstewart/prodigy-sdk`
 
@@ -58,16 +58,16 @@ Publish [`rust/Cargo.toml`](./rust/Cargo.toml) to `crates.io`.
 
 ## Go
 
-Keep the module in this repo at [`go/go.mod`](./go/go.mod) and publish with subdirectory-prefixed tags:
+The [Go module](./go/go.mod) lives in `prodigy/sdk/go` within the `victorstewart/prodigy` repository. Prefix each release tag with that directory. For SDK 2.0.0, use the following tag.
 
 ```text
-sdk/go/v1.0.0
+prodigy/sdk/go/v2.0.0
 ```
 
-Consumers install through the module path already in the repo:
+The import path includes the repository name, the module directory and the major version suffix.
 
 ```text
-github.com/victorstewart/prodigy/sdk/go
+github.com/victorstewart/prodigy/prodigy/sdk/go/v2
 ```
 
 ## Python

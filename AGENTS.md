@@ -126,7 +126,7 @@ cluster. Keep a source-contract test that rejects forbidden ownership leakage.
 On this Apple machine, all privileged Linux runtime verification must use Apple
 Containers exclusively. Do not use QEMU, TCG, OrbStack, Docker, or a fallback
 virtualization backend. Inventory Apple Containers before launch, stop stale
-duplicates, and keep at most one bounded Prodigy/Nametag Linux container
+duplicates, and keep at most one bounded Prodigy Linux container
 running. Containers are disposable: create one only when Linux-only or
 privileged verification needs it, through `dev-container run`, and destroy it
 when that work finishes, fails, or is interrupted. Only the immutable image, the

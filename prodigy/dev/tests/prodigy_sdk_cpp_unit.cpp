@@ -238,8 +238,8 @@ struct LimitCollection {
 // and pairings, whose role and peer name must be valid (see LimitEncoder).
 static const LimitCollection limitParamsCollections[] = {
     {"ownServices", 7},
-    {"subscriptionPairings", 54},
-    {"advertisementPairings", 54},
+    {"subscriptionPairings", 46},
+    {"advertisementPairings", 46},
     {"flags", 8},
     {"tlsIdentities", 52},
     {"dnsSANs", 4},
@@ -337,10 +337,10 @@ static ProdigySDK::Bytes limitOwnServiceElement(void)
 
 static ProdigySDK::Bytes limitPairingTailElement(void)
 {
-  ProdigySDK::Bytes element(54, 0);
+  ProdigySDK::Bytes element(46, 0);
   element[0] = std::uint8_t(ProdigySDK::ServiceRole::clients);
-  element[52] = 1;
-  element[53] = 'A';
+  element[44] = 1;
+  element[45] = 'A';
   return element;
 }
 
@@ -350,7 +350,7 @@ static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std:
   e.target = target;
   e.count = count;
   e.elements = elements;
-  e.text("PRDPAR03");
+  e.text("PRDPAR04");
   e.zeros(16);
   e.u32(1);        // memoryMB
   e.u32(1);        // storageMB
@@ -646,7 +646,7 @@ static void testStatefulMemberRetired(TestSuite& suite)
 }
 
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
-// port 3210, secret 0x00.., address 0x20.., and the opaque pairingToken.
+// port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
 {
   return pairing.activate &&
@@ -656,7 +656,6 @@ static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint
          pairing.port == 3210 &&
          pairing.secret == u128Sequence(0x00) &&
          pairing.address == u128Sequence(0x20) &&
-         pairing.pairingToken == 0x0003010000000003ULL &&
          pairing.peerApplicationName == peerName;
 }
 
@@ -666,7 +665,7 @@ static void testPairings(TestSuite& suite)
 {
   const ProdigySDK::Bytes subscription = readFixture("payload.subscription_pairing.activate.bin");
   const ProdigySDK::Bytes advertisement = readFixture("payload.advertisement_pairing.activate.bin");
-  suite.expect(subscription.size() == 64 && advertisement.size() == 62, "pairing fixture sizes");
+  suite.expect(subscription.size() == 56 && advertisement.size() == 54, "pairing fixture sizes");
 
   ProdigySDK::Pairing pairing;
   ProdigySDK::Bytes encoded;
@@ -703,8 +702,8 @@ static void testPairings(TestSuite& suite)
   trailing.push_back(0);
   ProdigySDK::Bytes versionZero = subscription;
   versionZero[0] = 0;
-  ProdigySDK::Bytes versionTwo = subscription;
-  versionTwo[0] = 2;
+  ProdigySDK::Bytes versionOne = subscription;
+  versionOne[0] = 1;
   ProdigySDK::Bytes activateTwo = subscription;
   activateTwo[1] = 2;
   ProdigySDK::Bytes roleZero = subscription;
@@ -714,36 +713,36 @@ static void testPairings(TestSuite& suite)
   ProdigySDK::Bytes reserved = subscription;
   reserved[3] = 1;
   ProdigySDK::Bytes nameZero = subscription;
-  nameZero[54] = 0;
-  nameZero.resize(55);
+  nameZero[46] = 0;
+  nameZero.resize(47);
   ProdigySDK::Bytes nameLonger = subscription;
-  nameLonger[54] += 1;
+  nameLonger[46] += 1;
   ProdigySDK::Bytes nameShorter = subscription;
-  nameShorter[54] -= 1;
+  nameShorter[46] -= 1;
   ProdigySDK::Bytes nameSpace = subscription;
-  nameSpace[55] = ' ';
+  nameSpace[47] = ' ';
   ProdigySDK::Bytes nameSlash = subscription;
-  nameSlash[56] = '/';
+  nameSlash[48] = '/';
   ProdigySDK::Bytes nameHigh = subscription;
-  nameHigh[57] = 0x80;
-  ProdigySDK::Bytes name97(55, 0);
-  std::copy(subscription.begin(), subscription.begin() + 54, name97.begin());
-  name97[54] = 97;
-  name97.resize(55 + 97, 'a');
-  suite.expect(rejects(trailing) && rejects(versionZero) && rejects(versionTwo) && rejects(activateTwo) &&
+  nameHigh[49] = 0x80;
+  ProdigySDK::Bytes name97(47, 0);
+  std::copy(subscription.begin(), subscription.begin() + 46, name97.begin());
+  name97[46] = 97;
+  name97.resize(47 + 97, 'a');
+  suite.expect(rejects(trailing) && rejects(versionZero) && rejects(versionOne) && rejects(activateTwo) &&
                    rejects(roleZero) && rejects(roleSix) && rejects(reserved) && rejects(nameZero) &&
                    rejects(nameLonger) && rejects(nameShorter) && rejects(nameSpace) && rejects(nameSlash) &&
                    rejects(nameHigh) && rejects(name97),
                "malformed pairings rejected");
 
   ProdigySDK::Bytes name96 = name97;
-  name96[54] = 96;
+  name96[46] = 96;
   name96.pop_back();
-  name96[55] = 'Z';
-  name96[56] = '_';
-  name96[57] = '.';
-  name96[58] = '-';
-  name96[59] = '9';
+  name96[47] = 'Z';
+  name96[48] = '_';
+  name96[49] = '.';
+  name96[50] = '-';
+  name96[51] = '9';
   suite.expect(ProdigySDK::decodePairingPayload(name96, pairing) == ProdigySDK::Result::ok &&
                    pairing.peerApplicationName.size() == 96,
                "96-byte peer name accepted");
@@ -765,8 +764,8 @@ static void testStartupVersions(TestSuite& suite)
 {
   ProdigySDK::Bytes startup = readFixture("startup.container_parameters.full.bin");
   ProdigySDK::ContainerParameters parameters;
-  suite.expect(startup.size() >= 8 && std::memcmp(startup.data(), "PRDPAR03", 8) == 0,
-               "PRDPAR03 startup fixture");
+  suite.expect(startup.size() >= 8 && std::memcmp(startup.data(), "PRDPAR04", 8) == 0,
+               "PRDPAR04 startup fixture");
   if (startup.size() < 8) return;
   ProdigySDK::Bytes legacy = startup;
   legacy[7] = '1';
@@ -775,6 +774,9 @@ static void testStartupVersions(TestSuite& suite)
   legacy[7] = '2';
   suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
                "PRDPAR02 startup rejected");
+  legacy[7] = '3';
+  suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
+               "PRDPAR03 startup rejected");
   ProdigySDK::Bytes trailing = startup;
   trailing.push_back(0);
   ProdigySDK::Bytes missingTask = startup;
@@ -966,14 +968,15 @@ int main(void)
           equalBytes(builtFrame, readFixture("frame.credentials_refresh_ack.empty.bin")),
       "build credentials refresh ack frame");
 
-  ProdigySDK::TlsResumptionApplyAck resumptionAck;
-  resumptionAck.results.push_back(ProdigySDK::TlsResumptionApplyResult {
+  // A resumption-only acknowledgement: no TLS identity results.
+  ProdigySDK::CredentialApplyAck resumptionAck;
+  resumptionAck.resumptionResults.push_back(ProdigySDK::TlsResumptionApplyResult {
       "public-api-quic",
       12'345,
       true,
       "",
   });
-  resumptionAck.results.push_back(ProdigySDK::TlsResumptionApplyResult {
+  resumptionAck.resumptionResults.push_back(ProdigySDK::TlsResumptionApplyResult {
       "admin-api-quic",
       12'346,
       false,
@@ -982,20 +985,22 @@ int main(void)
 
   ProdigySDK::Bytes typedCredentialAckFrame;
   ProdigySDK::MessageFrame typedAckFrame;
-  ProdigySDK::TlsResumptionApplyAck decodedResumptionAck;
+  ProdigySDK::CredentialApplyAck decodedResumptionAck;
   suite.expect(
       ProdigySDK::buildCredentialsRefreshAckFrame(typedCredentialAckFrame, resumptionAck) == ProdigySDK::Result::ok &&
           ProdigySDK::parseMessageFrame(typedCredentialAckFrame, typedAckFrame) == ProdigySDK::Result::ok &&
           typedAckFrame.topic == ProdigySDK::ContainerTopic::credentialsRefresh &&
           typedAckFrame.payload.empty() == false &&
-          ProdigySDK::decodeTlsResumptionApplyAckPayload(typedAckFrame.payload, decodedResumptionAck) == ProdigySDK::Result::ok,
+          std::memcmp(typedAckFrame.payload.data(), "PRDCAC01", 8) == 0 &&
+          ProdigySDK::decodeCredentialApplyAckPayload(typedAckFrame.payload, decodedResumptionAck) == ProdigySDK::Result::ok,
       "build typed credentials refresh ack frame");
   suite.expect(
-      decodedResumptionAck.results.size() == 2 &&
-          decodedResumptionAck.results[0].wormholeName == "public-api-quic" &&
-          decodedResumptionAck.results[0].generation == 12'345 &&
-          decodedResumptionAck.results[0].success &&
-          decodedResumptionAck.results[1].failureReason == "stale generation",
+      decodedResumptionAck.tlsResults.empty() &&
+          decodedResumptionAck.resumptionResults.size() == 2 &&
+          decodedResumptionAck.resumptionResults[0].wormholeName == "public-api-quic" &&
+          decodedResumptionAck.resumptionResults[0].generation == 12'345 &&
+          decodedResumptionAck.resumptionResults[0].success &&
+          decodedResumptionAck.resumptionResults[1].failureReason == "stale generation",
       "typed credentials refresh ack payload preserves resumption apply results");
 
   ProdigySDK::CredentialApplyAck credentialAck;
@@ -1011,7 +1016,7 @@ int main(void)
       false,
       "application rejected TLS identity",
   });
-  credentialAck.resumptionResults = resumptionAck.results;
+  credentialAck.resumptionResults = resumptionAck.resumptionResults;
 
   ProdigySDK::Bytes credentialApplyAckFrame;
   ProdigySDK::MessageFrame credentialApplyAckMessage;
@@ -1249,12 +1254,12 @@ int main(void)
 
   ProdigySDK::Bytes outboundTypedCredentialAckFrame;
   ProdigySDK::MessageFrame outboundTypedAckFrame;
-  ProdigySDK::TlsResumptionApplyAck outboundDecodedResumptionAck;
+  ProdigySDK::CredentialApplyAck outboundDecodedResumptionAck;
   suite.expect(
       hub.acknowledgeCredentialsRefresh(outboundTypedCredentialAckFrame, resumptionAck) == ProdigySDK::Result::ok &&
           ProdigySDK::parseMessageFrame(outboundTypedCredentialAckFrame, outboundTypedAckFrame) == ProdigySDK::Result::ok &&
-          ProdigySDK::decodeTlsResumptionApplyAckPayload(outboundTypedAckFrame.payload, outboundDecodedResumptionAck) == ProdigySDK::Result::ok &&
-          outboundDecodedResumptionAck.results.size() == 2,
+          ProdigySDK::decodeCredentialApplyAckPayload(outboundTypedAckFrame.payload, outboundDecodedResumptionAck) == ProdigySDK::Result::ok &&
+          outboundDecodedResumptionAck.resumptionResults.size() == 2,
       "hub typed credentials refresh ack builder");
 
   ProdigySDK::Bytes outboundCredentialApplyAckFrame;

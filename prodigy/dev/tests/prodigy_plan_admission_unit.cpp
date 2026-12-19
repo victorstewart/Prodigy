@@ -11,6 +11,8 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <dirent.h>
+#include <algorithm>
 #include <unistd.h>
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
@@ -19,6 +21,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 #include <prodigy/deployment.plan.admission.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -189,7 +192,7 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   bool inUseForms = true;
   for (const char *form : {"${service:CMeshPingPongAdvertiser/clients}", "${service:CppMeshPingPongAdvertiser/clients}",
                            "${service:ExampleName/clients}", "${service:GoMeshPingPongAdvertiser/clients}",
-                           "${service:HelloProdigy/clients}", "${service:PingPongSmoke/clients}",
+                           "${service:HelloProdigy/clients}", "${service:HarnessApp.40/clients}",
                            "${service:PythonMeshPingPongAdvertiser/clients}", "${service:RustMeshPingPongAdvertiser/clients}",
                            "${service:TypeScriptMeshPingPongAdvertiser/clients}", "${svc:ExampleName/clients.group2}"})
   {
@@ -205,30 +208,27 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   }
   suite.expect(inUseForms, "service_reference_in_use_clients_forms_resolve_to_the_clients_role_service");
 
-  // A role names the same number the compiled registry gives that role.
+  // A role names the same number an application manifest gives that role.
+  // The neutral fixture manifest is expanded here with local macros, so the
+  // unit itself compiles no application into MeshRegistry.
   bool registryAgrees = true;
   uint32_t registryRoles = 0;
-  for (const auto& [key, value] : MeshRegistry::serviceMappings)
   {
-    const std::string_view text(reinterpret_cast<const char *>(key.data()), key.size());
-    const size_t roleAt = text.rfind("::");
-    const size_t applicationAt = text.rfind("::", roleAt - 1);
-    if (roleAt == std::string_view::npos || applicationAt == std::string_view::npos) continue;
-    String applicationKey = {}, roleName = {};
-    applicationKey.assign(text.substr(0, roleAt).data(), roleAt);
-    roleName.assign(text.substr(roleAt + 2).data(), text.size() - roleAt - 2);
-    if (mothershipServiceRoleFromName(roleName) == 0) continue;
-    String name = {};
-    name.assign(text.substr(applicationAt + 2, roleAt - applicationAt - 2).data(), roleAt - applicationAt - 2);
-    const auto application = MeshRegistry::applicationIDMappings.find(name);
-    if (application == MeshRegistry::applicationIDMappings.end()) continue;
-    uint64_t service = 0;
-    String failure = {};
-    registryAgrees = registryAgrees && mothershipResolveRoleService(roleName, false, 0, application->second, service, failure) &&
-        service == value;
-    registryRoles += 1;
+    uint16_t manifestApplicationID = 0;
+    auto agree = [&](const char *roleName, uint64_t expected) {
+      uint64_t service = 0;
+      String failure = {};
+      registryAgrees = registryAgrees && mothershipResolveRoleService(String(roleName), false, 0, manifestApplicationID, service, failure) &&
+          service == expected;
+      registryRoles += 1;
+    };
+#define PRODIGY_MESH_APPLICATION(app, id) manifestApplicationID = (id);
+#define PRODIGY_MESH_ROLE(app, role) agree(#role, MeshServices::generateStatefulService(manifestApplicationID, MeshStatefulRole::role));
+#include <prodigy/dev/tests/fixtures/mesh.presets.fixture.inc>
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
   }
-  suite.expect(registryAgrees && registryRoles > 0, "service_reference_roles_match_the_compiled_registry_role_values");
+  suite.expect(registryAgrees && registryRoles > 0, "service_reference_roles_match_the_manifest_role_values");
 
   // Through the deploy parser: roles of a stateful and of a stateless
   // reserved application, a group, and a never-reserved application, which
@@ -506,6 +506,146 @@ static void testDeploymentSelector(TestSuite& suite, Mothership& mothership, Fak
 
 // The named-service reservation topic is retired: its slot stays reserved and
 // Brain ingress refuses every payload on it.
+// A release is its artifact plus its plan. Mothership names it by two
+// digests, and the Brain decides from them: an exact resubmission of the
+// latest release keeps its version, any other release (a rollback included)
+// takes the next one (prodigy_brain_deployment_version_tests.h). This checks
+// Mothership's half: the same release always yields the same digests, and
+// the version and artifact identity the plan carries never change them.
+static void testDeploymentReleaseDigests(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity,
+                                         const std::string& directory)
+{
+  auto writeArtifact = [&](const char *name, const char *bytes) -> String {
+    String path = {};
+    path.assign((directory + "/" + name).c_str());
+    FILE *file = std::fopen(path.c_str(), "wb");
+    if (file != nullptr)
+    {
+      std::fputs(bytes, file);
+      std::fclose(file);
+    }
+    return path;
+  };
+  String artifactA = writeArtifact("release-a.blob", "artifact a");
+  String artifactB = writeArtifact("release-b.blob", "artifact b");
+
+  DeploymentPlan plan = {};
+  plan.config.applicationID = 40'101;
+  plan.config.memoryMB = 512;
+  plan.config.nLogicalCores = 1;
+  brainIdentity.versionFailure.clear();
+  brainIdentity.nextVersionID = 3;
+  brainIdentity.versionCreated = true;
+
+  auto reserve = [&](DeploymentPlan candidate, const String& artifact, DeploymentVersionReserveRequest& sent) -> bool {
+    bool created = false;
+    String failure = {};
+    const uint32_t before = brainIdentity.versionRequests;
+    const bool reserved = mothership.unitTestReserveDeploymentPlanVersionID(candidate, artifact, created, failure);
+    sent = brainIdentity.lastVersionRequest;
+    return reserved && brainIdentity.versionRequests == before + 1 && candidate.config.versionID == 3 &&
+        sent.applicationID == 40'101 && prodigyIsSHA256HexDigest(sent.artifactSHA256) &&
+        prodigyIsSHA256HexDigest(sent.planSHA256);
+  };
+
+  DeploymentVersionReserveRequest first = {}, again = {}, carriedIdentity = {}, changedPlan = {}, changedArtifact = {};
+  const bool firstSent = reserve(plan, artifactA, first);
+  const bool againSent = reserve(plan, artifactA, again);
+  suite.expect(firstSent && againSent && first.artifactSHA256.equals(again.artifactSHA256) &&
+                   first.planSHA256.equals(again.planSHA256),
+               "release_digests_are_stable_for_an_exact_resubmission");
+
+  DeploymentPlan carried = plan;
+  carried.config.versionID = 9;
+  carried.config.containerBlobSHA256.assign("ffff"_ctv);
+  carried.config.containerBlobBytes = 77;
+  suite.expect(reserve(carried, artifactA, carriedIdentity) && carriedIdentity.planSHA256.equals(first.planSHA256) &&
+                   carriedIdentity.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_ignores_the_version_and_artifact_identity_a_plan_carries");
+
+  DeploymentPlan edited = plan;
+  edited.config.memoryMB = 1024;
+  suite.expect(reserve(edited, artifactA, changedPlan) && !changedPlan.planSHA256.equals(first.planSHA256) &&
+                   changedPlan.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_changes_with_a_plan_only_change");
+  suite.expect(reserve(plan, artifactB, changedArtifact) && changedArtifact.planSHA256.equals(first.planSHA256) &&
+                   !changedArtifact.artifactSHA256.equals(first.artifactSHA256),
+               "release_digest_changes_with_the_artifact");
+
+  ::unlink(artifactA.c_str());
+  ::unlink(artifactB.c_str());
+}
+
+// An application owner's plans, rendered into one directory, through the
+// deploy parser of a Mothership that compiles no application ID. Each plan's
+// referenced names are reserved (by the fake Brain, on demand, as a real
+// cluster does), and every subscription and advertisement must resolve to a
+// role service of a reserved application, never to a placeholder. The plans
+// stay with their owner: the directory is the unit's only argument.
+static void testPlanDirectoryResolves(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity,
+                                      const char *planDirectory)
+{
+  mothership.unitTestPullApplicationReport = [](uint16_t applicationID, ApplicationStatusReport& report) {
+    report = {};
+    report.applicationID = applicationID;
+    DeploymentStatusReport& deployment = report.deploymentReports.emplace_back();
+    deployment.versionID = 1;
+    deployment.deploymentID = (uint64_t(applicationID) << 48) | 1;
+    deployment.state = DeploymentState::running;
+    return true;
+  };
+  auto reservedID = [&](uint16_t applicationID) {
+    for (const auto& [name, id] : brainIdentity.reserved)
+    {
+      (void)name;
+      if (id == applicationID) return true;
+    }
+    return false;
+  };
+  std::vector<std::string> paths;
+  if (DIR *directory = ::opendir(planDirectory))
+  {
+    while (dirent *entry = ::readdir(directory))
+    {
+      const std::string name(entry->d_name);
+      if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0)
+        paths.push_back(std::string(planDirectory) + "/" + name);
+    }
+    ::closedir(directory);
+  }
+  std::sort(paths.begin(), paths.end());
+  suite.expect(paths.empty() == false, "plan_directory_holds_rendered_plans");
+  for (const std::string& path : paths)
+  {
+    DeploymentPlan plan = {};
+    String failure = {};
+    const std::string argument = "@" + path;
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", argument.c_str(), plan, failure);
+    bool resolved = parsed && plan.config.applicationID != 0 && reservedID(plan.config.applicationID);
+    uint32_t services = 0;
+    auto check = [&](uint64_t service, const char *kind) {
+      const uint16_t owner = uint16_t(service >> 48);
+      const bool dns = service == MeshRegistry::DNS::resolver;
+      const bool ok = dns || (owner != 0 && reservedID(owner) && ((service >> 40) & 0xffu) != 0);
+      if (!ok) basics_log("plan %s: %s service %llx is not a reserved application's role\n", path.c_str(), kind,
+                          (unsigned long long)service);
+      resolved = resolved && ok;
+      services += 1;
+    };
+    if (parsed)
+    {
+      for (const Subscription& subscription : plan.subscriptions) check(subscription.service, "subscription");
+      for (const Advertisement& advertisement : plan.advertisements) check(advertisement.service, "advertisement");
+    }
+    else basics_log("plan %s: %s\n", path.c_str(), failure.c_str());
+    basics_log("plan %s: applicationID=%u services=%u resolved=%d\n", path.c_str(), unsigned(plan.config.applicationID),
+               services, int(resolved));
+    const std::string check_name = "plan_directory_plan_resolves_by_name_and_role: " + path;
+    suite.expect(resolved, check_name.c_str());
+  }
+  mothership.unitTestPullApplicationReport = nullptr;
+}
+
 static void testRetiredServiceReservationTopic(TestSuite& suite)
 {
   static_assert(uint16_t(MothershipTopic::reserved12) == 12);
@@ -533,14 +673,17 @@ static void testRetiredServiceReservationTopic(TestSuite& suite)
 #include PRODIGY_PLAN_ADMISSION_TEST_SOURCE
 #endif
 
-int main(void)
+// With one argument, a directory of rendered plans, the unit checks only that
+// those plans resolve (testPlanDirectoryResolves).
+int main(int argc, char **argv)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
   // The generic role plans resolve "local" by checking the socket path.
   // Their Brain requests use the in-memory callbacks below.
-  char directory[] = "/tmp/prodigy-plan-XXXXXX";
+  std::string directoryTemplate = prodigyTestScratchTemplate("prodigy-plan-XXXXXX");
+  char *directory = directoryTemplate.data();
   if (::mkdtemp(directory) == nullptr) return EXIT_FAILURE;
   std::string socketPath = std::string(directory) + "/control.sock";
   sockaddr_un address = {};
@@ -560,13 +703,20 @@ int main(void)
   Mothership mothership = {};
   FakeBrainIdentity brainIdentity;
   brainIdentity.install(mothership);
+  if (argc == 2)
+  {
+    testPlanDirectoryResolves(suite, mothership, brainIdentity, argv[1]);
+  }
+  else
+  {
 #ifdef PRODIGY_PLAN_ADMISSION_TEST_SOURCE
-  testProductPlanAdmission(suite, mothership, brainIdentity, listening);
+    testProductPlanAdmission(suite, mothership, brainIdentity, listening);
 #endif
-
-  testServiceReferenceRoles(suite, mothership, brainIdentity);
-  testDeploymentSelector(suite, mothership, brainIdentity);
-  testRetiredServiceReservationTopic(suite);
+    testServiceReferenceRoles(suite, mothership, brainIdentity);
+    testDeploymentSelector(suite, mothership, brainIdentity);
+    testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
+    testRetiredServiceReservationTopic(suite);
+  }
 
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
   if (listener >= 0) ::close(listener);

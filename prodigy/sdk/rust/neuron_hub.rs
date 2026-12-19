@@ -8,11 +8,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 
-pub const SDK_VERSION: &str = "1.0.0";
-pub const WIRE_SERIES: &str = "WIRE_V2";
-pub const WIRE_PROTOCOL_VERSION: u32 = 5;
+pub const SDK_VERSION: &str = "2.0.0";
+pub const WIRE_SERIES: &str = "WIRE_V3";
+pub const WIRE_PROTOCOL_VERSION: u32 = 6;
 
-const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR03";
+const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR04";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
 const CREDENTIAL_DELTA_MAGIC: &[u8; 8] = b"PRDDEL01";
 const FRAME_HEADER_SIZE: usize = 8;
@@ -513,9 +513,9 @@ pub struct OwnService
    pub port: u16,
 }
 
-pub const PAIRING_FRAME_VERSION: u8 = 1;
+pub const PAIRING_FRAME_VERSION: u8 = 2;
 /// Fixed bytes of a pairing frame body; the peer name follows.
-pub const PAIRING_FRAME_FIXED_BYTES: usize = 55;
+pub const PAIRING_FRAME_FIXED_BYTES: usize = 47;
 /// Fixed bytes of a startup pairing (the body from `role` onward).
 pub const PAIRING_TAIL_FIXED_BYTES: usize = PAIRING_FRAME_FIXED_BYTES - 2;
 
@@ -539,9 +539,6 @@ pub struct Pairing
    pub secret: U128,
    /// The peer container's address.
    pub address: U128,
-   /// Transitional and opaque: Prodigy removes it once no application reads
-   /// it. Applications must not read it; only the Aegis pairing hash uses it.
-   pub pairing_token: u64,
    pub peer_application_name: String,
 }
 
@@ -551,7 +548,7 @@ pub type SubscriptionPairing = Pairing;
 
 impl Pairing
 {
-   /// Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid
+   /// Strict: version 2, activate 0 or 1, a role of 1-5, reserved 0, a valid
    /// peer name of 1-96 bytes, and no byte beyond the name.
    pub fn decode_payload(bytes: &[u8]) -> io::Result<Self>
    {
@@ -593,7 +590,6 @@ impl Pairing
          port: reader.u16()?,
          secret: U128::decode(reader)?,
          address: U128::decode(reader)?,
-         pairing_token: reader.u64()?,
          peer_application_name: decode_application_name(reader)?,
       })
    }
@@ -607,7 +603,6 @@ impl Pairing
       writer.u16(self.port);
       self.secret.encode(writer);
       self.address.encode(writer);
-      writer.u64(self.pairing_token);
       encode_application_name(writer, &self.peer_application_name)
    }
 }
@@ -1041,7 +1036,7 @@ impl Default for ContainerParameters
 
 impl ContainerParameters
 {
-   /// Accepts only compact `PRDPAR03` startup parameters.
+   /// Accepts only compact `PRDPAR04` startup parameters.
    pub fn decode(bytes: &[u8]) -> io::Result<Self>
    {
       let mut reader = Reader::new(bytes);
@@ -1258,13 +1253,12 @@ pub enum ContainerTopic
    WormholesRefresh = 13,
    RuntimeReady = 14,
    TaskResult = 15,
-   // 16-21, 24 and 25 carried retired multi-cluster topics (cousin sessions,
-   // cousin carrier frames, cross-cluster stateful data authority,
-   // single-writer mesh receipts, three-site qualification).  They are never
+   // 16-21, 24, 25 and 26 carried retired topics (cousin sessions, cousin
+   // carrier frames, cross-cluster stateful data authority, single-writer mesh
+   // receipts, three-site qualification, single-site source baseline).  They are never
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   StatefulStoreSourceBaseline = 26,
    StatefulStoreSourceCut = 27,
    StatefulStoreProofRecovery = 28,
    // 29-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
@@ -1273,6 +1267,14 @@ pub enum ContainerTopic
    // Neuron -> container only: this member's status for one of its
    // single-holder advertisements.
    SingleHolder = 38,
+   // Neuron -> container only: the member's shard group and the deployment's
+   // current shard-group count, sent when the count grows. No reply; the SDK
+   // accepts it and ignores the body.
+   StatefulShardGroups = 39,
+   // 40 is container -> Neuron recovery progress, which no SDK sends yet.
+   // One encoded conditional handoff, relayed to a member of a group with
+   // conditional routing. The SDK accepts it and ignores the body.
+   ConditionalHandoff = 41,
 }
 
 impl ContainerTopic
@@ -1298,11 +1300,12 @@ impl ContainerTopic
          15 => Ok(Self::TaskResult),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         26 => Ok(Self::StatefulStoreSourceBaseline),
          27 => Ok(Self::StatefulStoreSourceCut),
          28 => Ok(Self::StatefulStoreProofRecovery),
          37 => Ok(Self::StatefulMemberRetired),
          38 => Ok(Self::SingleHolder),
+         39 => Ok(Self::StatefulShardGroups),
+         41 => Ok(Self::ConditionalHandoff),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -1903,9 +1906,10 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::StatefulStoreSourceBaseline
          | ContainerTopic::StatefulStoreSourceCut
-         | ContainerTopic::StatefulStoreProofRecovery => {}
+         | ContainerTopic::StatefulStoreProofRecovery
+         | ContainerTopic::StatefulShardGroups
+         | ContainerTopic::ConditionalHandoff => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));
@@ -2715,7 +2719,6 @@ mod tests {
       include_bytes!("../fixtures/frame.advertisement_pairing.activate.bin");
 
    // The canonical fixture values every SDK asserts.
-   const CANONICAL_PAIRING_TOKEN: u64 = 0x0003_0100_0000_0003;
    const CANONICAL_DEPLOYMENT_ID: u64 = 0x0005_0000_0000_0009;
 
    fn ascending(first: u8) -> [u8; 16]
@@ -2733,7 +2736,6 @@ mod tests {
          port: 3210,
          secret: U128 { bytes: ascending(0x00) },
          address: U128 { bytes: ascending(0x20) },
-         pairing_token: CANONICAL_PAIRING_TOKEN,
          peer_application_name: "Inventory".into(),
       }
    }
@@ -2748,7 +2750,6 @@ mod tests {
          port: 3210,
          secret: U128 { bytes: ascending(0x00) },
          address: U128 { bytes: ascending(0x20) },
-         pairing_token: CANONICAL_PAIRING_TOKEN,
          peer_application_name: "Gateway".into(),
       }
    }
@@ -2757,13 +2758,12 @@ mod tests {
    // from the encoder under test.
    fn spec_pairing_payload(activate: u8, service_shard_group: u32, peer_shard_group: u32, name: &[u8]) -> Vec<u8>
    {
-      let mut bytes = vec![1, activate, 1, 0];
+      let mut bytes = vec![2, activate, 1, 0];
       bytes.extend_from_slice(&service_shard_group.to_le_bytes());
       bytes.extend_from_slice(&peer_shard_group.to_le_bytes());
       bytes.extend_from_slice(&3210u16.to_le_bytes());
       bytes.extend_from_slice(&ascending(0x00));
       bytes.extend_from_slice(&ascending(0x20));
-      bytes.extend_from_slice(&CANONICAL_PAIRING_TOKEN.to_le_bytes());
       bytes.push(name.len() as u8);
       bytes.extend_from_slice(name);
       bytes
@@ -2934,8 +2934,8 @@ mod tests {
       let mut long = valid.clone();
       long.push(b'x');
       rejects.push(long);
-      // version 0 and 2, activate 2, role 0/6/255, reserved 1.
-      rejects.extend([mutated(0, 0), mutated(0, 2), mutated(1, 2)]);
+      // version 0 and 1, activate 2, role 0/6/255, reserved 1.
+      rejects.extend([mutated(0, 0), mutated(0, 1), mutated(1, 2)]);
       rejects.extend([mutated(2, 0), mutated(2, 6), mutated(2, 255), mutated(3, 1)]);
       // Name length 0, a name byte outside the alphabet, and a name length
       // that disagrees with the bytes present.
@@ -2943,8 +2943,8 @@ mod tests {
       rejects.push(spec_pairing_payload(1, 2, 2, b"Inven tory"));
       rejects.push(spec_pairing_payload(1, 2, 2, b"Inven/tory"));
       rejects.push(spec_pairing_payload(1, 2, 2, &[b'I', 0xC3, 0xA9]));
-      rejects.push(mutated(54, 10));
-      rejects.push(mutated(54, 8));
+      rejects.push(mutated(46, 10));
+      rejects.push(mutated(46, 8));
       // Name length 97, even with all 97 bytes present.
       rejects.push(spec_pairing_payload(1, 2, 2, &[b'x'; 97]));
       assert!(Pairing::decode_payload(&spec_pairing_payload(1, 2, 2, &[b'x'; 96])).is_ok());
@@ -3444,11 +3444,11 @@ mod tests {
       }
    }
 
-   // `PRDPAR03` written out field by field from the spec (9.2), apart from
+   // `PRDPAR04` written out field by field from the spec (9.2), apart from
    // the encoder under test, with the fixture's credential bundle or none.
    fn spec_container_parameters_with(bundle: bool) -> Vec<u8>
    {
-      let mut bytes = b"PRDPAR03".to_vec();
+      let mut bytes = b"PRDPAR04".to_vec();
       bytes.extend_from_slice(&ascending(0x80));
       bytes.extend_from_slice(&512u32.to_le_bytes());
       bytes.extend_from_slice(&1024u32.to_le_bytes());
@@ -3553,9 +3553,9 @@ mod tests {
    #[test]
    fn compact_startup_magic()
    {
-      assert_eq!(SDK_VERSION, "1.0.0");
-      assert_eq!(WIRE_SERIES, "WIRE_V2");
-      assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+      assert_eq!(SDK_VERSION, "2.0.0");
+      assert_eq!(WIRE_SERIES, "WIRE_V3");
+      assert_eq!(WIRE_PROTOCOL_VERSION, 6);
       let params = ContainerParameters {
          application_name: "Inventory".into(),
          shard_group: NO_SHARD_GROUP,
@@ -3563,9 +3563,9 @@ mod tests {
          ..Default::default()
       };
       let mut bytes = params.encode().unwrap();
-      assert_eq!(&bytes[..8], b"PRDPAR03");
+      assert_eq!(&bytes[..8], b"PRDPAR04");
       assert_eq!(ContainerParameters::decode(&bytes).unwrap(), params);
-      for magic in [b"PRDPAR01", b"PRDPAR02", b"PRDPBF02", b"PRDPBF03"]
+      for magic in [b"PRDPAR01", b"PRDPAR02", b"PRDPAR03", b"PRDPBF02", b"PRDPBF03", b"PRDPBF04"]
       {
          bytes[..8].copy_from_slice(magic);
          assert!(ContainerParameters::decode(&bytes).is_err(), "accepted {magic:?}");
@@ -4119,8 +4119,8 @@ mod tests {
    // role (own_services) or a pairing tail, which `minimal_element` writes.
    const LIMIT_PARAMS_COLLECTIONS: &[(&str, usize)] = &[
       ("own_services", 7),
-      ("subscription_pairings", 54),
-      ("advertisement_pairings", 54),
+      ("subscription_pairings", 46),
+      ("advertisement_pairings", 46),
       ("flags", 8),
       ("tls_identities", 52),
       ("dns_sans", 4),
@@ -4194,7 +4194,7 @@ mod tests {
    fn encode_limit_container_parameters(target: &'static str, count: u32, elements: bool) -> Vec<u8>
    {
       let mut e = LimitEncoder { out: Vec::new(), collections: LIMIT_PARAMS_COLLECTIONS, target, count, elements };
-      e.out.extend_from_slice(b"PRDPAR03");
+      e.out.extend_from_slice(b"PRDPAR04");
       e.zeros(16);
       e.u32(1);
       e.u32(1);

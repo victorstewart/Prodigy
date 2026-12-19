@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -51,7 +52,8 @@ static MachineDiskHardwareProfile makeDisk(const char *mountPath)
 static void storageOwnershipUnitTests(TestSuite& suite)
 {
   if (geteuid() != 0) { basics_log("SKIP: storage ownership UID fixtures require root\n"); return; }
-  char path[] = "/tmp/prodigy-ownership-unit-XXXXXX";
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-ownership-unit-XXXXXX");
+  char *path = pathTemplate.data();
   char *created = mkdtemp(path);
   suite.expect(created != nullptr, "ownership fixture directory");
   if (!created) return;

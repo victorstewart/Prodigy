@@ -158,11 +158,24 @@ public:
   // remains the revision plus desired bytes above; a recovered Brain may make
   // a fresh bounded delivery attempt for an unresolved machine.
   bytell_hash_map<uint32_t, uint8_t> wormholeRuntimeRetryAttempts;
+  // The Neuron control stream incarnation each machine's attempts were
+  // counted on. A new stream starts a fresh bounded budget: its replay is a
+  // new delivery, and a stream that dies mid-budget never exhausts it.
+  bytell_hash_map<uint32_t, uint64_t> wormholeRuntimeRetryIOGenerations;
   String wormholeRuntimeRetryRevision;
   String wormholeRuntimeFailure;
+  // Unlike a stream's retry budget, the rollout wait survives reconnects.
+  int64_t wormholeRuntimeAwaitingSinceMs = -1;
   TimeoutPacket *wormholeRuntimeAckDeadline = nullptr;
   bool wormholeRuntimeAckDeadlineIsRetry = false;
   bool wormholeRuntimeFailureSuppressedReady = false;
+  // Master-local. Set when this stateless replica's machine was lost or its
+  // Neuron process was replaced, or a fresh inventory no longer reports it
+  // healthy: its endpoints were closed on every other Switchboard exactly as
+  // at destroy, and no publication may re-open them until containerIsHealthy
+  // accepts a current process. Not replicated: a successor master derives the
+  // same verdict from its own machine-loss and inventory observations.
+  bool switchboardAdmissionWithheld = false;
   bool statefulTopologyCutoverReady = false;
   uint32_t statefulTopologyCutoverSourceEpoch = 0;
   uint32_t statefulTopologyCutoverTargetEpoch = 0;

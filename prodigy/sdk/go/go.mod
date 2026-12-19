@@ -1,4 +1,4 @@
-module github.com/victorstewart/prodigy/sdk/go
+module github.com/victorstewart/prodigy/prodigy/sdk/go/v2
 
 go 1.26
 

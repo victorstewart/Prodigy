@@ -126,6 +126,36 @@ run_mothership_timeout()
       "${mothership_bin}" "$@"
 }
 
+# Copy the provider's records and every node's log while the cluster still
+# exists. A failure copies them from cleanup; a preserved passing run copies
+# them before its own removeCluster, which deletes the workspace.
+collect_cluster_evidence()
+{
+   mkdir -p "${evidence}/guest-control" "${evidence}/guest-node-logs"
+   if [[ -n "${workspace}" && -d "${workspace}/cancel-deployment-test" ]]
+   then
+      cp -a "${workspace}/cancel-deployment-test/." "${evidence}/guest-control/" 2>/dev/null || true
+   fi
+   # The provider's own record of machine exits, faults and restarts, and
+   # the cluster as it stood at failure, read before removal.
+   local provider_log=""
+   for provider_log in machine-exits.log fault-events.log virtual-datacenter.log
+   do
+      [[ -n "${workspace}" && -f "${workspace}/${provider_log}" ]] &&
+         cp -p "${workspace}/${provider_log}" "${evidence}/provider-${provider_log}" 2>/dev/null
+   done
+   cluster_report "${evidence}/failure.cluster.log" >/dev/null 2>&1 || true
+   if [[ -n "${workspace}" && -f "${workspace}/test-cluster-manifest.json" ]]
+   then
+      cp -p "${workspace}/test-cluster-manifest.json" "${evidence}/guest-manifest.json" 2>/dev/null || true
+      while IFS= read -r log_path
+      do
+         [[ -n "${log_path}" && -f "${log_path}" ]] || continue
+         cp -p "${log_path}" "${evidence}/guest-node-logs/$(basename "${log_path}")" 2>/dev/null || true
+      done < <(jq -r '.nodes[] | .stdoutLog, .stderrLog' "${workspace}/test-cluster-manifest.json" 2>/dev/null)
+   fi
+}
+
 cleanup()
 {
    local status="$?"
@@ -138,29 +168,7 @@ cleanup()
    done
    if [[ "${status}" -ne 0 || "${preserve}" == 1 ]]
    then
-      mkdir -p "${evidence}/guest-control" "${evidence}/guest-node-logs"
-      if [[ -n "${workspace}" && -d "${workspace}/cancel-deployment-test" ]]
-      then
-         cp -a "${workspace}/cancel-deployment-test/." "${evidence}/guest-control/" 2>/dev/null || true
-      fi
-      # The provider's own record of machine exits, faults and restarts, and
-      # the cluster as it stood at failure, read before removal.
-      local provider_log=""
-      for provider_log in machine-exits.log fault-events.log virtual-datacenter.log
-      do
-         [[ -n "${workspace}" && -f "${workspace}/${provider_log}" ]] &&
-            cp -p "${workspace}/${provider_log}" "${evidence}/provider-${provider_log}" 2>/dev/null
-      done
-      cluster_report "${evidence}/failure.cluster.log" >/dev/null 2>&1 || true
-      if [[ -n "${workspace}" && -f "${workspace}/test-cluster-manifest.json" ]]
-      then
-         cp -p "${workspace}/test-cluster-manifest.json" "${evidence}/guest-manifest.json" 2>/dev/null || true
-         while IFS= read -r log_path
-         do
-            [[ -n "${log_path}" && -f "${log_path}" ]] || continue
-            cp -p "${log_path}" "${evidence}/guest-node-logs/$(basename "${log_path}")" 2>/dev/null || true
-         done < <(jq -r '.nodes[] | .stdoutLog, .stderrLog' "${workspace}/test-cluster-manifest.json" 2>/dev/null)
-      fi
+      collect_cluster_evidence
    fi
    if [[ "${cluster_created}" == 1 ]]
    then
@@ -608,6 +616,7 @@ deployment_field_equals "${evidence}/healthy-final.report.log" 1 nHealthy 1 ||
    fail "unrelated healthy application did not survive all recovery scenarios"
 
 mark_phase remove
+[[ "${preserve}" != 1 ]] || collect_cluster_evidence
 run_mothership removeCluster "${cluster_name}" >"${evidence}/remove-cluster.log" 2>&1 ||
    fail "Mothership failed to remove its test cluster"
 cluster_created=0

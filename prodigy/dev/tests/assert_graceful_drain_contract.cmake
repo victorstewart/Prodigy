@@ -6,7 +6,7 @@ endif()
 # drained, how it is told to stop and how long Prodigy waits for it depend only
 # on the container's shape (stateless, TCP wormhole, successor), never on which
 # application it is. Reject any application number, MeshRegistry application
-# or App6-specific name in the drain and stop paths, and pin the bound.
+# or application-specific name in the drain and stop paths, and pin the bound.
 set(_violations "")
 
 function(_drain_region _file _begin _end _out)
@@ -37,8 +37,7 @@ macro(_check_drain_region _file _begin _end)
       OR _region MATCHES "[0-9][ \t]*[!=<>]=?[ \t]*[A-Za-z_.>()-]*applicationID"
       OR _region MATCHES "MeshRegistry::[A-Za-z]+::applicationID"
       OR _region MATCHES "[Aa]pp6"
-      OR _region MATCHES "GracefulDrain"
-      OR _region MATCHES "Nametag")
+      OR _region MATCHES "GracefulDrain")
       string(APPEND _violations "\n  ${_file}: an application-specific check in the drain path starting at: ${_begin}")
    endif()
 endmacro()
@@ -64,7 +63,7 @@ foreach(_source IN LISTS _runtime)
    endif()
    file(READ "${_source}" _body)
    if(_body MATCHES "GracefulDrain")
-      string(APPEND _violations "\n  ${_source}: names the retired App6 graceful-drain topic or flags")
+      string(APPEND _violations "\n  ${_source}: names the retired application-specific graceful-drain topic or flags")
    endif()
    if(_body MATCHES "Message::construct\\([^;]*ContainerTopic::reserved36")
       string(APPEND _violations "\n  ${_source}: sends the retired topic 36")

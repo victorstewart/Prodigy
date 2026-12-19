@@ -20,8 +20,8 @@ type limitCollection struct {
 // (ownServices) or a pairing tail, which collection writes.
 var limitParamsCollections = []limitCollection{
 	{"ownServices", 7},
-	{"subscriptionPairings", 54},
-	{"advertisementPairings", 54},
+	{"subscriptionPairings", 46},
+	{"advertisementPairings", 46},
 	{"flags", 8},
 	{"tlsIdentities", 52},
 	{"dnsSANs", 4},
@@ -90,7 +90,7 @@ func (encoder *limitEncoder) collection(name string) {
 
 func encodeLimitContainerParameters(target string, count uint32, elements bool) []byte {
 	encoder := newLimitEncoder(limitParamsCollections, target, count, elements)
-	encoder.out.WriteString("PRDPAR03")
+	encoder.out.WriteString("PRDPAR04")
 	encoder.zeros(16)
 	encoder.u32(1)
 	encoder.u32(1)

@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	SDKVersion          = "1.0.0"
-	WireSeries          = "WIRE_V2"
-	WireProtocolVersion = uint32(5)
+	SDKVersion          = "2.0.0"
+	WireSeries          = "WIRE_V3"
+	WireProtocolVersion = uint32(6)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -54,7 +54,7 @@ const (
 )
 
 var (
-	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '3'}
+	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '4'}
 	credentialBundleMagic    = [8]byte{'P', 'R', 'D', 'B', 'U', 'N', '0', '1'}
 	credentialDeltaMagic     = [8]byte{'P', 'R', 'D', 'D', 'E', 'L', '0', '1'}
 )
@@ -182,8 +182,8 @@ type OwnService struct {
 }
 
 const (
-	PairingFrameVersion    = 1
-	PairingFrameFixedBytes = 55 // the peer name follows
+	PairingFrameVersion    = 2
+	PairingFrameFixedBytes = 47 // the peer name follows
 	PairingTailFixedBytes  = PairingFrameFixedBytes - 2
 )
 
@@ -203,13 +203,9 @@ type Pairing struct {
 	// peer is stateless.
 	PeerShardGroup uint32
 	// Port is the advertiser's port.
-	Port    uint16
-	Secret  U128
-	Address U128 // the peer container's address
-	// PairingToken is transitional and opaque: Prodigy removes it once no
-	// application reads it. Applications must not read it; only the Aegis
-	// pairing hash uses it.
-	PairingToken        uint64
+	Port                uint16
+	Secret              U128
+	Address             U128 // the peer container's address
 	PeerApplicationName string
 }
 
@@ -377,13 +373,34 @@ const (
 	ContainerTopicRuntimeReady
 )
 
-// Topics 15-36 are not SDK topics (30-36 are Prodigy-internal); HandleFrame
-// rejects them as unsupported.
+// Topics 15-22, 24-26 and 29-36 are not SDK topics (30-36 are
+// Prodigy-internal); HandleFrame rejects them as unsupported.
+
+// Neuron -> container stateful-store authority, source cut and proof
+// recovery. The SDK accepts them and ignores the body.
+const (
+	ContainerTopicStatefulStoreSeedAuthority ContainerTopic = 23
+	ContainerTopicStatefulStoreSourceCut     ContainerTopic = 27
+	ContainerTopicStatefulStoreProofRecovery ContainerTopic = 28
+)
+
 const ContainerTopicStatefulMemberRetired ContainerTopic = 37
 
 // ContainerTopicSingleHolder is Neuron -> container only: this member's status
 // for one of its single-holder advertisements.
 const ContainerTopicSingleHolder ContainerTopic = 38
+
+// ContainerTopicStatefulShardGroups is Neuron -> container only: the member's
+// shard group and the deployment's current shard-group count, sent when the
+// count grows. No reply; the SDK accepts it and ignores the body.
+const ContainerTopicStatefulShardGroups ContainerTopic = 39
+
+// 40 is container -> Neuron recovery progress, which no SDK sends yet.
+
+// ContainerTopicConditionalHandoff carries one encoded conditional handoff,
+// relayed to a member of a group with conditional routing. The SDK accepts it
+// and ignores the body.
+const ContainerTopicConditionalHandoff ContainerTopic = 41
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
 // version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
@@ -713,6 +730,10 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	case ContainerTopicPong:
 		return outbound, nil
 	case ContainerTopicRuntimeReady:
+		return outbound, nil
+	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
+		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
+		ContainerTopicConditionalHandoff:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested = true
@@ -1056,7 +1077,7 @@ func LoadContainerParametersFromEnvOrArgs(args []string) (ContainerParameters, e
 	return ContainerParameters{}, errors.New("prodigy: missing startup parameters")
 }
 
-// DecodeContainerParameters accepts only compact PRDPAR03 startup parameters.
+// DecodeContainerParameters accepts only compact PRDPAR04 startup parameters.
 func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 	decoder := newDecoder(data)
 	if err := decoder.expectMagic(containerParametersMagic); err != nil {
@@ -1454,7 +1475,7 @@ func BuildStatefulMemberRetiredAckFrame(retirement StatefulMemberRetirement) ([]
 	return BuildMessageFrame(ContainerTopicStatefulMemberRetired, payload), nil
 }
 
-// DecodePairingPayload is strict: version 1, activate 0 or 1, a role of 1-5,
+// DecodePairingPayload is strict: version 2, activate 0 or 1, a role of 1-5,
 // reserved 0, a valid peer name of 1-96 bytes, and no byte beyond the name.
 func DecodePairingPayload(payload []byte) (Pairing, error) {
 	decoder := newDecoder(payload)
@@ -1499,9 +1520,8 @@ func EncodePairingPayload(pairing Pairing) ([]byte, error) {
 	binary.LittleEndian.PutUint16(payload[12:14], pairing.Port)
 	copy(payload[14:30], pairing.Secret[:])
 	copy(payload[30:46], pairing.Address[:])
-	binary.LittleEndian.PutUint64(payload[46:54], pairing.PairingToken)
-	payload[54] = byte(len(pairing.PeerApplicationName))
-	copy(payload[55:], pairing.PeerApplicationName)
+	payload[46] = byte(len(pairing.PeerApplicationName))
+	copy(payload[47:], pairing.PeerApplicationName)
 	return payload, nil
 }
 
@@ -2026,9 +2046,6 @@ func (decoder *byteDecoder) pairingTail() (Pairing, error) {
 		return Pairing{}, err
 	}
 	if pairing.Address, err = decoder.u128(); err != nil {
-		return Pairing{}, err
-	}
-	if pairing.PairingToken, err = decoder.u64(); err != nil {
 		return Pairing{}, err
 	}
 	if pairing.PeerApplicationName, err = decoder.applicationName(); err != nil {

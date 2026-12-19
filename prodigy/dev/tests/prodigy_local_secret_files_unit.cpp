@@ -8,6 +8,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 // Local staging helpers write bootstrap secrets and build the tree that is
 // extracted onto a remote host's root filesystem.
@@ -173,7 +174,8 @@ int main(void)
 {
   TestSuite suite;
 
-  char scratch[] = "/tmp/prodigy-local-secret-files-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-local-secret-files-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (::mkdtemp(scratch) == nullptr)
   {
     std::fprintf(stderr, "mkdtemp failed\n");

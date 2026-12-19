@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class HttpFixture final
 {
@@ -183,8 +184,7 @@ public:
    }
 };
 
-template <size_t Size>
-static bool writeHostsFile(char (&path)[Size])
+static bool writeHostsFile(char *path)
 {
    const int fd = mkstemp(path);
    if (fd < 0)
@@ -203,7 +203,8 @@ static int runScenario(void)
    (void)unsetenv("HTTPS_PROXY");
    (void)unsetenv("ALL_PROXY");
    HttpFixture http;
-   char hostsPath[] = "/tmp/prodigy-host-control-XXXXXX";
+   std::string hostsPathTemplate = prodigyTestScratchTemplate("prodigy-host-control-XXXXXX");
+   char *hostsPath = hostsPathTemplate.data();
    if (!http.ready() || !writeHostsFile(hostsPath))
    {
       unlink(hostsPath);

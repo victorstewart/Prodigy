@@ -7,6 +7,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 // Persistent Prodigy state holds TLS keys and SSH credentials. These cases
 // prove the store is owner-only regardless of the caller's umask and refuses
@@ -123,7 +124,8 @@ int main(void)
   // The library must not rely on its host process's umask.
   ::umask(022);
 
-  char scratch[] = "/tmp/prodigy-private-state-XXXXXX";
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-private-state-XXXXXX");
+  char *scratch = scratchTemplate.data();
   if (::mkdtemp(scratch) == nullptr)
   {
     std::fprintf(stderr, "mkdtemp failed\n");

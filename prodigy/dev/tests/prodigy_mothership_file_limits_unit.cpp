@@ -136,6 +136,22 @@ static tidesdb_t *openDescriptorFixture(const char *path)
 static constexpr uint32_t descriptorFixtureValues = 1061;
 static constexpr uint32_t descriptorFixtureValuesPerSession = 16;
 
+static std::string descriptorFixtureKey(uint32_t index)
+{
+  char key[32] = {};
+  const int size = std::snprintf(key, sizeof(key), "cluster-%04u", index);
+  require(size > 0 && size_t(size) < sizeof(key), "render descriptor fixture key");
+  return std::string(key, size_t(size));
+}
+
+static std::array<uint8_t, 8192> descriptorFixtureValue(uint32_t index)
+{
+  std::array<uint8_t, 8192> value = {};
+  value.fill('v');
+  std::memcpy(value.data(), &index, sizeof(index));
+  return value;
+}
+
 static void createNonemptySegmentFixture(const char *path)
 {
   tidesdb_t *db = openDescriptorFixture(path);
@@ -145,33 +161,23 @@ static void createNonemptySegmentFixture(const char *path)
   tidesdb_column_family_t *columnFamily = tidesdb_get_column_family(db, "clusters");
   require(columnFamily != nullptr, "get descriptor fixture column family");
 
-  std::array<uint8_t, 8192> value = {};
-  value.fill('v');
   for (uint32_t index = 0; index < descriptorFixtureValues; ++index)
   {
     if (index > 0 && index % descriptorFixtureValuesPerSession == 0)
     {
-      // Open fault in TidesDB 10.2.1, owned by lane P-T and not fixed here: a value-log
-      // reclaim race. engine_vlog_gc restates segment liveness from the installed sstables
-      // before vlog_reclaim reads the builders' floors, so a flush that installs and drops
-      // its floors in between has its segments unlinked (keys remain, values read TDB_ERR_IO).
-      // Each reopen zeroes segment live counts and queues that GC while the recovered WAL
-      // generation flushes. Flushing before close leaves no recovered generation, which
-      // avoids the race; without it the fixture can recover fewer than 1024 segments.
-      // Remove this flush once the fault is fixed.
-      require(tidesdb_flush_memtable(db) == TDB_SUCCESS, "flush descriptor fixture session");
+      // Leave this session in the WAL. Its recovered flush must keep all
+      // referenced segments live even when value-log reclamation runs.
       require(tidesdb_close(db) == TDB_SUCCESS, "close descriptor fixture session");
       db = openDescriptorFixture(path);
       columnFamily = tidesdb_get_column_family(db, "clusters");
       require(columnFamily != nullptr, "reopen descriptor fixture column family");
     }
-    char key[32] = {};
-    const int keySize = std::snprintf(key, sizeof(key), "cluster-%04u", index);
-    require(keySize > 0 && size_t(keySize) < sizeof(key), "render descriptor fixture key");
+    const auto key = descriptorFixtureKey(index);
+    const auto value = descriptorFixtureValue(index);
     tidesdb_txn_t *transaction = nullptr;
     require(tidesdb_txn_begin(db, &transaction) == TDB_SUCCESS, "begin descriptor fixture write");
-    require(tidesdb_txn_put(transaction, columnFamily, reinterpret_cast<const uint8_t *>(key),
-                            size_t(keySize), value.data(), value.size(), 0) == TDB_SUCCESS,
+    require(tidesdb_txn_put(transaction, columnFamily, reinterpret_cast<const uint8_t *>(key.data()),
+                            key.size(), value.data(), value.size(), 0) == TDB_SUCCESS,
             "write descriptor fixture value");
     require(tidesdb_txn_commit(transaction) == TDB_SUCCESS, "commit descriptor fixture write");
     tidesdb_txn_free(transaction);
@@ -193,21 +199,21 @@ static void verifyNonemptySegmentRecovery(const char *path, rlim_t hardLimit)
     require(cf != nullptr, "recover fixture column family");
     tidesdb_txn_t *read = nullptr;
     require(tidesdb_txn_begin(db, &read) == TDB_SUCCESS, "begin fixture read");
-    std::array<uint8_t, 8192> expected = {};
-    expected.fill('v');
-    for (const char *key : {"cluster-0000", "cluster-1060"})
+    for (uint32_t index = 0; index < descriptorFixtureValues; ++index)
     {
+      const auto key = descriptorFixtureKey(index);
+      const auto expected = descriptorFixtureValue(index);
       uint8_t *value = nullptr;
       size_t size = 0;
-      require(tidesdb_txn_get(read, cf, reinterpret_cast<const uint8_t *>(key), std::strlen(key), &value, &size) == TDB_SUCCESS,
+      require(tidesdb_txn_get(read, cf, reinterpret_cast<const uint8_t *>(key.data()), key.size(), &value, &size) == TDB_SUCCESS,
               "read recovered separated value");
       const bool matches = size == expected.size() && std::memcmp(value, expected.data(), size) == 0;
       tidesdb_free(value);
       require(matches, "verify recovered separated value");
     }
     tidesdb_txn_free(read);
-    std::fprintf(stderr, "Recovered %llu segments and verified both boundary records\n",
-                 static_cast<unsigned long long>(stats.vlog_segment_count));
+    std::fprintf(stderr, "Recovered %llu segments and verified all %u records\n",
+                 static_cast<unsigned long long>(stats.vlog_segment_count), descriptorFixtureValues);
     require(tidesdb_close(db) == TDB_SUCCESS, "close recovered descriptor fixture");
   });
 }

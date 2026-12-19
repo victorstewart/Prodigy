@@ -4913,7 +4913,7 @@ static inline bool prodigyStatefulServicePrefixesDerived(const StatefulDeploymen
 
 // A successor pairs with its live predecessor through these roles, so both
 // must name each role by the same service.  A predecessor admitted under an
-// older numbering (Truth once used slot 3 for seeding and 4 for cousins)
+// older numbering (one store once used slot 3 for seeding and 4 for cousins)
 // would pair the successor's seeding with its cousins.  Sharding is compared
 // only when both deployments have it: neverShard leaves it unset.
 static inline bool prodigyStatefulServicePrefixesCompatible(const StatefulDeploymentPlan& active,
@@ -6966,7 +6966,7 @@ class ProdigyStatefulStoreSeedAuthority {
 public:
   static constexpr uint32_t version = 3;
   static constexpr uint32_t sourceCutVersion = 4;
-  // 5 carried the retired three-site Nametag seed-fault qualification. It is
+  // 5 carried the retired three-site seed-fault qualification. It is
   // never reused: decoding it fails closed.
   static constexpr uint32_t retiredQualificationSeedFaultVersion = 5;
   static constexpr uint32_t localSourceCutVersion = 6;
@@ -6991,7 +6991,7 @@ public:
   uint64_t seedGeneration = 0;
   String fixtureSHA256;
   String expectedCatchupWatermarkSHA256;
-  // v3 appends the exact native EWR source boundary. These fields are not a
+  // v3 appends the exact native source boundary. These fields are not a
   // caller fixture and must be echoed by the target's native receipt.
   String sourceContentWatermarkSHA256;
   String sourceCatchupWatermarkSHA256;
@@ -7274,219 +7274,6 @@ static inline bool prodigyStatefulStoreProofRecoveryValid(const ProdigyStatefulS
       prodigyStatefulStoreReceiptMatchesSourceCutAuthority(value.expected, value.authority);
 }
 
-// This is a single-site source-population control operation. The probe
-// namespace is derived from the operation and immutable manifest digest; the
-// caller never supplies one.
-enum class ProdigyStatefulStoreSourceBaselineAction : uint8_t { execute = 1, query = 2 };
-class ProdigyStatefulStoreSourceBaselineCommand {
-public:
-  static constexpr uint32_t version = 1;
-  static constexpr uint32_t singleShardVersion = 2;
-  uint32_t protocolVersion = version;
-  constexpr uint32_t hotColdShardGroups() const { return protocolVersion == singleShardVersion ? 1u : 3u; }
-  ProdigyStatefulStoreSourceBaselineAction action = ProdigyStatefulStoreSourceBaselineAction::execute;
-  uint128_t operationUUID = 0, ewrClusterUUID = 0;
-  // The entire EWR input tuple is carried through the probe operation.  This
-  // is deliberately independent of the later all-masters record: source
-  // population is the prerequisite that creates its source data.
-  uint64_t probeDeploymentID = 0, hotDeploymentID = 0, coldDeploymentID = 0;
-  uint64_t radarDeploymentID = 0, pulseDeploymentID = 0, truthDeploymentID = 0;
-  String fixtureManifestSHA256;
-  int64_t deadlineAtMilliseconds = 0;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineCommand& value)
-{ serializer.value4b(value.protocolVersion); serializer.value1b(value.action); serializer.value16b(value.operationUUID);
-  serializer.value16b(value.ewrClusterUUID); serializer.value8b(value.probeDeploymentID);
-  serializer.value8b(value.hotDeploymentID); serializer.value8b(value.coldDeploymentID); serializer.value8b(value.radarDeploymentID);
-  serializer.value8b(value.pulseDeploymentID); serializer.value8b(value.truthDeploymentID);
-  serializer.text1b(value.fixtureManifestSHA256, 64); serializer.value8b(value.deadlineAtMilliseconds); }
-
-// Resolve this command's fixed roles from the selected manifest. Other
-// products may omit these applications without losing the shared codec.
-struct ProdigySourceBaselineApplications {
-  // Neither the platform resolver nor the probe can supply a store proof.
-  // Keep this restriction local to the baseline operation.
-  static std::optional<uint16_t> storeID(const String& name)
-  {
-    const auto id = MeshRegistry::presetApplicationID(name);
-    if (id == MeshRegistry::DNS::applicationID || id == MeshRegistry::sourceBaselineProbeID) return std::nullopt;
-    return id;
-  }
-
-  // Older manifests supply only mesh rows or site policy. Inherit the
-  // compatibility names in that case, never the compatibility IDs.
-  // Repeated application names or repeated command fields fail to compile.
-#define PRODIGY_MESH_APPLICATION(app, id)
-#define PRODIGY_MESH_ROLE(app, role)
-#define PRODIGY_BASELINE_APPLICATION(role, app) \
-  struct Bound##app {}; \
-  static constexpr auto role##Name = #app ""_ctv;
-#ifdef PRODIGY_MESH_PRESET_MANIFEST
-#include PRODIGY_MESH_PRESET_MANIFEST
-#endif
-#ifndef PRODIGY_BASELINE_APPLICATIONS_PRESENT
-#include <services/mesh.presets.compat.inc>
-#endif
-#undef PRODIGY_BASELINE_APPLICATIONS_PRESENT
-#undef PRODIGY_BASELINE_APPLICATION
-#undef PRODIGY_MESH_ROLE
-#undef PRODIGY_MESH_APPLICATION
-
-  std::optional<uint16_t> hot = storeID(hotName);
-  std::optional<uint16_t> cold = storeID(coldName);
-  std::optional<uint16_t> radar = storeID(radarName);
-  std::optional<uint16_t> pulse = storeID(pulseName);
-  std::optional<uint16_t> truth = storeID(truthName);
-};
-
-static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyStatefulStoreSourceBaselineCommand& value)
-{
-  const ProdigySourceBaselineApplications apps = {};
-  return (value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::version ||
-          value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) &&
-      (value.action == ProdigyStatefulStoreSourceBaselineAction::execute || value.action == ProdigyStatefulStoreSourceBaselineAction::query) &&
-      value.operationUUID != 0 && value.ewrClusterUUID != 0 && value.probeDeploymentID != 0 &&
-      value.hotDeploymentID != 0 && value.coldDeploymentID != 0 && value.radarDeploymentID != 0 &&
-      value.pulseDeploymentID != 0 && value.truthDeploymentID != 0 &&
-      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == MeshRegistry::sourceBaselineProbeID &&
-      ApplicationConfig::extractApplicationID(value.hotDeploymentID) == apps.hot &&
-      ApplicationConfig::extractApplicationID(value.coldDeploymentID) == apps.cold &&
-      ApplicationConfig::extractApplicationID(value.radarDeploymentID) == apps.radar &&
-      ApplicationConfig::extractApplicationID(value.pulseDeploymentID) == apps.pulse &&
-      ApplicationConfig::extractApplicationID(value.truthDeploymentID) == apps.truth &&
-      prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && value.deadlineAtMilliseconds > 0;
-}
-
-class ProdigyStatefulStoreSourceBaselineStoreDigest {
-public:
-  uint16_t applicationID = 0;
-  uint32_t shardGroup = UINT32_MAX;
-  String digest;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineStoreDigest& value)
-{ serializer.value2b(value.applicationID); serializer.value4b(value.shardGroup); serializer.text1b(value.digest, 64); }
-static inline bool prodigyStatefulStoreSourceBaselineStoreDigestsValid(
-    const Vector<ProdigyStatefulStoreSourceBaselineStoreDigest>& values, uint32_t protocolVersion)
-{
-  if (protocolVersion != ProdigyStatefulStoreSourceBaselineCommand::version &&
-      protocolVersion != ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) return false;
-  const uint32_t groups = protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion ? 1u : 3u;
-  if (values.size() != 3 + 2 * groups) return false;
-  const ProdigySourceBaselineApplications apps = {};
-  for (const auto& value : values) {
-    const bool expected =
-        ((value.applicationID == apps.hot || value.applicationID == apps.cold) && value.shardGroup < groups) ||
-        ((value.applicationID == apps.pulse || value.applicationID == apps.radar ||
-          value.applicationID == apps.truth) && value.shardGroup == 0);
-    if (!expected || !prodigyIsSHA256HexDigest(value.digest)) return false;
-    for (const auto& prior : values)
-      if (&prior != &value && prior.applicationID == value.applicationID && prior.shardGroup == value.shardGroup) return false;
-  }
-  return true;
-}
-class ProdigyStatefulStoreSourceBaselineReceipt {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version;
-  uint128_t operationUUID = 0, ewrClusterUUID = 0, localContainerUUID = 0;
-  uint64_t probeDeploymentID = 0;
-  String fixtureManifestSHA256, canonicalReadbackDigest;
-  int64_t deadlineAtMilliseconds = 0, observedAtMilliseconds = 0;
-  Vector<ProdigyStatefulStoreSourceBaselineStoreDigest> storeDigests;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineReceipt& value)
-{ serializer.value4b(value.protocolVersion); serializer.value16b(value.operationUUID); serializer.value16b(value.ewrClusterUUID);
-  serializer.value16b(value.localContainerUUID); serializer.value8b(value.probeDeploymentID);
-  serializer.text1b(value.fixtureManifestSHA256, 64); serializer.text1b(value.canonicalReadbackDigest, 64);
-  serializer.value8b(value.deadlineAtMilliseconds); serializer.value8b(value.observedAtMilliseconds);
-  serializer.container(value.storeDigests, 9); }
-static inline bool prodigyStatefulStoreSourceBaselineReceiptValid(const ProdigyStatefulStoreSourceBaselineReceipt& value)
-{ return value.operationUUID != 0 &&
-      value.ewrClusterUUID != 0 && value.localContainerUUID != 0 && value.probeDeploymentID != 0 &&
-      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == MeshRegistry::sourceBaselineProbeID &&
-      prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && prodigyIsSHA256HexDigest(value.canonicalReadbackDigest) &&
-      value.deadlineAtMilliseconds > 0 && value.observedAtMilliseconds > 0 &&
-      value.observedAtMilliseconds <= value.deadlineAtMilliseconds &&
-      prodigyStatefulStoreSourceBaselineStoreDigestsValid(value.storeDigests, value.protocolVersion); }
-
-static inline bool prodigyStatefulStoreSourceBaselineReceiptMatches(const ProdigyStatefulStoreSourceBaselineCommand& command,
-    const ProdigyStatefulStoreSourceBaselineReceipt& receipt)
-{
-  return prodigyStatefulStoreSourceBaselineReceiptValid(receipt) && receipt.protocolVersion == command.protocolVersion &&
-      receipt.operationUUID == command.operationUUID && receipt.ewrClusterUUID == command.ewrClusterUUID &&
-      receipt.probeDeploymentID == command.probeDeploymentID &&
-      receipt.fixtureManifestSHA256 == command.fixtureManifestSHA256 &&
-      receipt.deadlineAtMilliseconds == command.deadlineAtMilliseconds;
-}
-
-static inline bool prodigyStatefulStoreSourceBaselineReceiptEmpty(const ProdigyStatefulStoreSourceBaselineReceipt& value)
-{
-  return value.operationUUID == 0 && value.ewrClusterUUID == 0 && value.localContainerUUID == 0 &&
-      value.probeDeploymentID == 0 && value.fixtureManifestSHA256.empty() && value.canonicalReadbackDigest.empty() &&
-      value.deadlineAtMilliseconds == 0 && value.observedAtMilliseconds == 0 && value.storeDigests.empty();
-}
-
-// Retries supply the same input before admission assigns an absolute deadline.
-// Execute and query carry the same input regardless of their direction.
-static inline bool prodigyStatefulStoreSourceBaselineCommandSameInput(
-    const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
-{
-  return left.protocolVersion == right.protocolVersion && left.operationUUID == right.operationUUID &&
-      left.ewrClusterUUID == right.ewrClusterUUID && left.probeDeploymentID == right.probeDeploymentID &&
-      left.hotDeploymentID == right.hotDeploymentID && left.coldDeploymentID == right.coldDeploymentID &&
-      left.radarDeploymentID == right.radarDeploymentID && left.pulseDeploymentID == right.pulseDeploymentID &&
-      left.truthDeploymentID == right.truthDeploymentID && left.fixtureManifestSHA256 == right.fixtureManifestSHA256;
-}
-
-// Once admitted, every replay and cache lookup must also match the frozen deadline.
-static inline bool prodigyStatefulStoreSourceBaselineCommandSameOperation(
-    const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
-{
-  return prodigyStatefulStoreSourceBaselineCommandSameInput(left, right) &&
-      left.deadlineAtMilliseconds == right.deadlineAtMilliseconds;
-}
-
-// One topic and one payload serve both directions.  Direction is the role;
-// splitting command and receipt topics would create a second control plane.
-enum class ProdigyStatefulStoreSourceBaselineDirection : uint8_t { execute = 1, query = 2, receipt = 3 };
-class ProdigyStatefulStoreSourceBaselineEnvelope {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version;
-  ProdigyStatefulStoreSourceBaselineDirection direction = ProdigyStatefulStoreSourceBaselineDirection::execute;
-  ProdigyStatefulStoreSourceBaselineCommand command;
-  ProdigyStatefulStoreSourceBaselineReceipt receipt;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineEnvelope& value)
-{ serializer.value4b(value.protocolVersion); serializer.value1b(value.direction); serializer.object(value.command); serializer.object(value.receipt); }
-static inline bool prodigyStatefulStoreSourceBaselineEnvelopeValid(const ProdigyStatefulStoreSourceBaselineEnvelope& value)
-{
-  if (value.protocolVersion != ProdigyStatefulStoreSourceBaselineEnvelope::version) return false;
-  if (value.direction == ProdigyStatefulStoreSourceBaselineDirection::execute)
-    return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
-        value.command.action == ProdigyStatefulStoreSourceBaselineAction::execute &&
-        prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
-  if (value.direction == ProdigyStatefulStoreSourceBaselineDirection::query)
-    return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
-        value.command.action == ProdigyStatefulStoreSourceBaselineAction::query &&
-        prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
-  return value.direction == ProdigyStatefulStoreSourceBaselineDirection::receipt &&
-      prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
-      prodigyStatefulStoreSourceBaselineReceiptMatches(value.command, value.receipt);
-}
-
-// Source compatibility for existing baseline callers. The aliases use the
-// same types, serializers and operation comparison as the native protocol.
-using ProdigyNametagSourceBaselineAction = ProdigyStatefulStoreSourceBaselineAction;
-using ProdigyNametagSourceBaselineDirection = ProdigyStatefulStoreSourceBaselineDirection;
-using ProdigyNametagSourceBaselineEnvelope = ProdigyStatefulStoreSourceBaselineEnvelope;
-[[maybe_unused]] static constexpr auto& prodigyNametagSourceBaselineCommandSameOperation =
-    prodigyStatefulStoreSourceBaselineCommandSameOperation;
-
 // A bounded, live projection of one stateful member.  This deliberately
 // references existing seed and catch-up evidence rather than creating an
 // admission/claim record for an observation endpoint.
@@ -7590,7 +7377,7 @@ public:
   bool statefulRuntimeCohortConverged = false;
 };
 
-// Version 8 is v7 without the retired cross-cluster app6 Truth mesh receipt
+// Version 8 is v7 without the retired cross-cluster single-writer mesh receipt
 // container. Versions 3-7 keep that container's position and must carry it
 // empty (one zero count byte); a report with receipts fails to decode.
 inline constexpr uint32_t ProdigyDeploymentIdentityReportCurrentVersion = 8;
@@ -7648,7 +7435,7 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
     serializer.value1b(report.statefulRuntimeCohortConverged);
     if (report.version < 8)
     {
-      // Retired app6 Truth mesh receipts: canonical empty container only.
+      // Retired single-writer mesh receipts: canonical empty container only.
       uint8_t retiredReceiptCount = 0;
       serializer.value1b(retiredReceiptCount);
       if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
@@ -14751,6 +14538,13 @@ public:
 //          retained-source profile with one writer and one egress whitehole;
 //   truth: a one-group single writer with no egress, which owns its own
 //          global writer election.
+// The kind follows from shape alone, so any application's stateful plan gets
+// one. A kv store may take the retained-runtime rollover, the stateful
+// preparation and all-masters seed bootstrap cohorts, member reseeds and
+// source cuts; a graph store may take source cuts, and a canonical graph
+// plan recovers a retained member only as one settled group-zero cohort.
+// Prodigy itself acts on truth only by reporting it. Each protocol runs only
+// when the store or an operator asks for it.
 static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind(const DeploymentPlan& plan)
 {
   if (!plan.isStateful) return DeploymentIdentityStoreKind::unknown;
@@ -15302,7 +15096,6 @@ static void serialize(S&& serializer, ProdigyPairingFrame& frame)
   serializer.value2b(frame.port);
   serializer.value16b(frame.secret);
   serializer.value16b(frame.address);
-  serializer.value8b(frame.pairingToken);
   serializer.value1b(frame.nameLength);
   if constexpr (reader)
   {

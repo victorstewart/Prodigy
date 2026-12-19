@@ -215,7 +215,7 @@ static void expectValidStateful(void)
 }
 
 // topologyBridge is never told to a container: recovery takes the generated
-// roles, and a told pairing whose role differs from its token is refused.
+// roles and refuses any pairing outside the declared application roles.
 static void expectDormantBridgeRecovery()
 {
   const DeploymentPlan plan = deployment(true);
@@ -232,22 +232,79 @@ static void expectDormantBridgeRecovery()
   assert(bootstrap.plan.statefulMeshRoles.topologyBridge == 0);
   assert(bootstrap.plan.applicationName.equals("Inventory"_ctv));
 
-  ProdigyPairingFrame disguised = {};
-  disguised.role = uint8_t(ProdigySDK::ServiceRole::clients);
-  disguised.serviceShardGroup = 0;
-  disguised.peerShardGroup = ProdigySDK::NoShardGroup;
-  disguised.secret = 1;
-  disguised.address = 2;
-  disguised.pairingToken = bridge;
-  (void)disguised.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Gateway"), 7);
-  parameters.advertisementPairings.push_back(disguised);
-  assert(!recover());
-  parameters.advertisementPairings.clear();
-  disguised.port = 1234;
-  parameters.subscriptionPairings.push_back(disguised);
-  assert(!recover());
-  parameters.subscriptionPairings.clear();
   parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+  assert(!recover());
+}
+
+static void expectNamedPairingRecovery()
+{
+  ProdigyPersistentMasterAuthorityPackage authority = {};
+  const auto reserve = [&](uint16_t id, const String& name) {
+    authority.reservedApplicationNamesByID.emplace(id, name);
+    authority.reservedApplicationIDsByName.emplace(name, id);
+  };
+  auto plan = deployment(true);
+  reserve(plan.config.applicationID, "Inventory"_ctv);
+  reserve(201, "Catalog"_ctv);
+  reserve(202, "Catalog-East"_ctv);
+  const auto prefix = MeshServices::generateStatefulService(202, MeshStatefulRole::clients);
+  for (const auto service : {MeshServices::generateStatefulService(201, MeshStatefulRole::clients), prefix})
+    plan.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  auto parameters = parametersFor(plan);
+  const auto subscribed = MeshServices::constrainPrefixToGroup(prefix, 7);
+  const auto advertised = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).client;
+  ProdigyPairingFrame frame = {};
+  assert(ProdigyWire::containerPairingFrameFor(subscribed, 7, 4242, 11, 12, "Catalog-East"_ctv, true, frame));
+  parameters.subscriptionPairings.push_back(frame);
+  assert(ProdigyWire::containerPairingFrameFor(advertised, 7, 12003, 13, 14, "Catalog-East"_ctv, true, frame));
+  parameters.advertisementPairings.push_back(frame);
+  NeuronContainerBootstrap bootstrap = {};
+  String failure = {};
+  const auto recover = [&] {
+    return prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure, &authority);
+  };
+  assert(recover());
+  const auto& subscriptions = bootstrap.plan.subscriptionPairings.entriesFor(subscribed);
+  assert(subscriptions.size() == 1 && subscriptions[0].service == subscribed && subscriptions[0].port == 4242 &&
+      subscriptions[0].secret == 11 && subscriptions[0].address == 12 && subscriptions[0].peerShardGroup == 7 &&
+      subscriptions[0].peerApplicationName.equals("Catalog-East"_ctv));
+  const auto& advertisements = bootstrap.plan.advertisementPairings.entriesFor(advertised);
+  assert(advertisements.size() == 1 && advertisements[0].service == advertised && advertisements[0].peerShardGroup == 7 &&
+      advertisements[0].secret == 13 && advertisements[0].address == 14 &&
+      advertisements[0].peerApplicationName.equals("Catalog-East"_ctv));
+
+  ++parameters.advertisementPairings[0].port;
+  assert(!recover());
+  parameters.advertisementPairings[0] = frame;
+  parameters.subscriptionPairings[0].peerShardGroup = 8;
+  assert(!recover());
+  parameters.subscriptionPairings[0].peerShardGroup = 7;
+  parameters.advertisementPairings[0].serviceShardGroup = 7;
+  assert(!recover());
+  parameters.advertisementPairings[0] = frame;
+  parameters.advertisementPairings[0].role = uint8_t(ProdigySDK::ServiceRole::cousins);
+  assert(!recover());
+  parameters.advertisementPairings[0] = frame;
+  assert(parameters.advertisementPairings[0].setPeerApplicationName(reinterpret_cast<const uint8_t *>("Unknown"), 7));
+  assert(!recover());
+  parameters.advertisementPairings[0] = frame;
+  parameters.subscriptionPairings[0].role = uint8_t(ProdigySDK::ServiceRole::siblings);
+  assert(!recover());
+  parameters.subscriptionPairings[0].role = uint8_t(ProdigySDK::ServiceRole::clients);
+  parameters.subscriptionPairings[0].serviceShardGroup = maxStatefulShardGroups;
+  assert(!recover());
+  parameters.subscriptionPairings[0].serviceShardGroup = 7;
+  // An explicit subscription overlapping the prefix gives the same key.
+  // A different key with the same visible name, role and group is ambiguous.
+  plan.subscriptions.emplace_back(subscribed, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  assert(recover());
+  plan.subscriptions.back().service |= uint64_t(1) << 16;
+  assert(!recover());
+  plan.subscriptions.pop_back();
+  assert(!prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
+      observedCreatedAtMs, bootstrap, &failure));
+  authority.reservedApplicationNamesByID.insert_or_assign(202, "Catalog"_ctv);
   assert(!recover());
 }
 
@@ -439,7 +496,7 @@ static void expectLegacyGraphWriterEgressRecovery()
 
 // Mothership assigns application IDs, so the graph recovery rules must follow
 // the plan's declared shape (neverShard, writerMode, the egress whitehole),
-// never the IDs one cluster happened to give Radar and Pulse.
+// never the IDs one cluster happened to give its graph stores.
 static void expectGraphRulesFollowThePlanNotTheApplicationID()
 {
   for (uint16_t app : {uint16_t(41), uint16_t(900)}) {
@@ -477,7 +534,7 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(failure == "graph recovery requires its exact resolved IPv6 egress binding"_ctv);
   }
 
-  // A shardable kv store that happens to hold Pulse's or Radar's ID is not a
+  // A shardable kv store that happens to hold a graph store's ID is not a
   // graph and recovers through the ordinary stateful rules.
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
@@ -624,8 +681,10 @@ static void expectContainerReportFileReadIsBounded(void)
   std::filesystem::remove_all(root);
 }
 
-int main()
+int main(int argc, char **argv)
 {
+  expectNamedPairingRecovery();
+  if (argc == 2 && std::strcmp(argv[1], "--named-pairings-only") == 0) return 0;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   expectContainerReportFileReadIsBounded();
   expectGraphReplicaRecovery();

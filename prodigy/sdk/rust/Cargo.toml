@@ -1,6 +1,6 @@
 [package]
 name = "prodigy-sdk"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "Transport-neutral Prodigy neuron/container protocol SDK for Rust"
 license = "Apache-2.0"

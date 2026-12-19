@@ -1125,9 +1125,9 @@ int main(void)
     MothershipDeployWait wait = MothershipDeployWait::submitOnly;
     uint32_t waitSeconds = 7;
     suite.expect(mothershipParseDeployWait(3, plain, wait, waitSeconds) && wait == MothershipDeployWait::targetDefault &&
-                     waitSeconds == 0 && mothershipDeployReturnsAfterInitialSpinOkay(true, wait) &&
+                     waitSeconds == 1800 && mothershipDeployReturnsAfterInitialSpinOkay(true, wait) &&
                      mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
-                 "deploy_without_a_flag_keeps_the_target_default");
+                 "deploy_default_bounds_outcome_wait_and_preserves_test_cluster_acceptance");
     suite.expect(mothershipParseDeployWait(4, waiting, wait, waitSeconds) && wait == MothershipDeployWait::outcome &&
                      mothershipDeployReturnsAfterInitialSpinOkay(true, wait) == false &&
                      mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
@@ -1142,7 +1142,7 @@ int main(void)
                      mothershipParseDeployWait(4, huge, wait, waitSeconds) == false,
                  "deploy_wait_rejects_an_unbounded_or_malformed_bound");
     suite.expect(mothershipParseDeployWait(4, submitOnly, wait, waitSeconds) && wait == MothershipDeployWait::submitOnly &&
-                     mothershipDeployReturnsAfterInitialSpinOkay(false, wait),
+                     waitSeconds == 0 && mothershipDeployReturnsAfterInitialSpinOkay(false, wait),
                  "deploy_submit_only_returns_on_acceptance");
     suite.expect(mothershipParseDeployWait(4, unknown, wait, waitSeconds) == false &&
                      mothershipParseDeployWait(5, both, wait, waitSeconds) == false,

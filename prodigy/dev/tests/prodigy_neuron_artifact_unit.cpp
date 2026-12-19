@@ -10,6 +10,7 @@
 #include <prodigy/dev/tests/test_selector.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -26,6 +27,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#include <cstring>
+#include <prodigy/dev/tests/test_scratch.h>
 
 class TestSuite {
 public:
@@ -1013,6 +1018,360 @@ static void testFailedContainerArtifactGCRunsOnWorker(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+// A live isolated-core defrag (opt-in; a disposable guest's cgroup root, in a
+// private mount namespace):
+// real cpuset partitions, busy pinned threads, moves on the artifact worker.
+// Two requesters queue on one defrag; one owner is destroyed while its move
+// runs and another is deleted outright. Every core must end booked to exactly
+// one live owner, every moved partition must hold its new range with each
+// thread on its core, and the Ring must keep turning throughout.
+class IsolatedCoreRequest final {
+public:
+  bool completed = false;
+  bool result = false;
+  void start(Container *container)
+  {
+    result = co_await ContainerManager::allocateCores(container);
+    completed = true;
+  }
+};
+
+namespace IsolatedDefragLive {
+
+std::string readText(const std::string& path)
+{
+  std::ifstream file(path);
+  std::string value((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  while (!value.empty() && (value.back() == '\n' || value.back() == ' ')) value.pop_back();
+  return value;
+}
+
+bool writeText(const std::string& path, const std::string& value)
+{
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool ok = ::write(fd, value.data(), value.size()) == ssize_t(value.size());
+  ::close(fd);
+  return ok;
+}
+
+std::string range(uint16_t low, uint16_t count)
+{
+  return count == 1 ? std::to_string(low) : std::to_string(low) + "-" + std::to_string(low + count - 1);
+}
+
+struct Owner {
+  std::string name;
+  uint16_t low = 0, count = 0;
+  Container *container = nullptr;
+  pid_t pid = -1;
+  int quit = -1;
+  std::string slice;
+};
+
+// A container process in leaf: one busy thread pinned to each of its cores.
+bool spawn(Owner& owner)
+{
+  int pipeFDs[2];
+  if (::pipe2(pipeFDs, O_CLOEXEC) != 0) return false;
+  const pid_t pid = ::fork();
+  if (pid < 0) return false;
+  if (pid == 0)
+  {
+    ::close(pipeFDs[1]);
+    if (!writeText(owner.slice + "/leaf/cgroup.procs", "0")) _exit(3);
+    static std::atomic<bool> stop {false};
+    for (uint16_t index = 0; index < owner.count; ++index)
+    {
+      pthread_t thread;
+      static uint16_t cores[256];
+      cores[index] = uint16_t(owner.low + index);
+      if (pthread_create(&thread, nullptr, [](void *argument) -> void * {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(*static_cast<uint16_t *>(argument), &set);
+            (void)sched_setaffinity(0, sizeof(set), &set);
+            while (!stop.load(std::memory_order_relaxed)) { for (volatile int spin = 0; spin < 10'000; ++spin) {} }
+            return nullptr;
+          }, &cores[index]) != 0) _exit(4);
+    }
+    char byte;
+    (void)::read(pipeFDs[0], &byte, 1);
+    _exit(0);
+  }
+  ::close(pipeFDs[0]);
+  owner.pid = pid;
+  owner.quit = pipeFDs[1];
+  return true;
+}
+
+// The threads of the process pinned to one core each, as a sorted core list.
+std::vector<int> pinnedCores(pid_t pid)
+{
+  std::vector<int> cores;
+  std::error_code error;
+  for (const auto& task : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/task", error))
+  {
+    // The main thread is not pinned; in a one-core cpuset it still reads as one core.
+    const pid_t tid = pid_t(std::atoi(task.path().filename().c_str()));
+    if (tid == pid) continue;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0) continue;
+    if (CPU_COUNT(&set) != 1) continue;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+      if (CPU_ISSET(cpu, &set)) cores.push_back(cpu);
+  }
+  std::sort(cores.begin(), cores.end());
+  return cores;
+}
+
+void stop(Owner& owner)
+{
+  if (owner.quit >= 0) { ::close(owner.quit); owner.quit = -1; }
+  if (owner.pid > 1)
+  {
+    // Later children inherited this pipe's write end, so the close alone
+    // need not wake it; the process is this test's own child.
+    (void)prodigyTestKill(owner.pid, SIGKILL);
+    int status = 0;
+    (void)::waitpid(owner.pid, &status, 0);
+    owner.pid = -1;
+  }
+  (void)::rmdir((owner.slice + "/leaf").c_str());
+  (void)writeText(owner.slice + "/cpuset.cpus.partition", "member");
+  (void)::rmdir(owner.slice.c_str());
+}
+
+class RingPulse final : public TimeoutDispatcher {
+public:
+  TimeoutPacket packet = {};
+  int64_t lastNs = 0, longestGapNs = 0;
+  uint64_t pulses = 0;
+  std::function<void()> onPulse;
+  static int64_t now()
+  {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+  }
+  void arm()
+  {
+    packet.dispatcher = this;
+    packet.clear();
+    packet.setTimeoutMs(1);
+    Ring::queueTimeout(&packet);
+  }
+  void dispatchTimeout(TimeoutPacket *) override
+  {
+    const int64_t at = now();
+    if (lastNs) longestGapNs = std::max(longestGapNs, at - lastNs);
+    lastNs = at;
+    ++pulses;
+    if (onPulse) onPulse();
+    arm();
+  }
+};
+
+} // namespace IsolatedDefragLive
+
+static int testIsolatedCoreDefragLive(TestSuite& suite)
+{
+  using namespace IsolatedDefragLive;
+  if (const char *enabled = std::getenv("PRODIGY_ISOLATED_DEFRAG_LIVE"); !enabled || std::strcmp(enabled, "1") != 0)
+  {
+    std::puts("SKIP: set PRODIGY_ISOLATED_DEFRAG_LIVE=1 as the only user of a disposable guest's cgroup root");
+    return 77;
+  }
+  const std::string base = "/sys/fs/cgroup";
+  prodigyTestRequireCgroupBoundary(base.c_str());
+  if (readText(base + "/cpuset.cpus.effective") != "0-13")
+  {
+    std::fprintf(stderr, "FAIL: needs a 14-CPU guest root\n");
+    return EXIT_FAILURE;
+  }
+  // systemd may have turned the root's cpuset off; enable it for the test
+  // and put it back as found.
+  const bool cpusetWasEnabled = readText(base + "/cgroup.subtree_control").find("cpuset") != std::string::npos;
+  const std::string runner = base + "/defrag-live-runner", pool = base + "/defrag-live-pool";
+  const bool built = (cpusetWasEnabled || writeText(base + "/cgroup.subtree_control", "+cpuset")) &&
+                     ::mkdir(runner.c_str(), 0755) == 0 && writeText(runner + "/cgroup.procs", "0") &&
+                     ::mkdir(pool.c_str(), 0755) == 0 && writeText(pool + "/cpuset.cpus", "2-13") &&
+                     writeText(pool + "/cpuset.cpus.partition", "root") && writeText(pool + "/cgroup.subtree_control", "+cpuset");
+  suite.expect(built && readText(pool + "/cpuset.cpus.partition") == "root", "defrag_live_builds_a_root_partition_pool");
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(pool.c_str()));
+
+  // Cores 0-1 reserved. B 3-4, C 5-6, F 8-9, G 11; free 2, 7, 10, 12, 13:
+  // no three contiguous.
+  Owner owners[4] = {{"defragB", 3, 2}, {"defragC", 5, 2}, {"defragF", 8, 2}, {"defragG", 11, 1}};
+  Owner &ownerB = owners[0], &ownerC = owners[1], &ownerF = owners[2], &ownerG = owners[3];
+  bool spawned = built;
+  for (Owner& owner : owners)
+  {
+    owner.slice = pool + "/" + owner.name + ".slice";
+    spawned = spawned && ::mkdir(owner.slice.c_str(), 0755) == 0 && writeText(owner.slice + "/cpuset.cpus", range(owner.low, owner.count)) &&
+              writeText(owner.slice + "/cpuset.cpus.partition", "root") && ::mkdir((owner.slice + "/leaf").c_str(), 0755) == 0 &&
+              spawn(owner);
+  }
+  suite.expect(spawned, "defrag_live_starts_pinned_containers_in_partitions");
+  usleep(200'000);
+  for (Owner& owner : owners)
+  {
+    std::vector<int> want;
+    for (uint16_t index = 0; index < owner.count; ++index) want.push_back(owner.low + index);
+    suite.expect(spawned && pinnedCores(owner.pid) == want, "defrag_live_threads_start_pinned");
+  }
+
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = spawned && store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "defrag_live_starts_artifact_worker");
+  neuron.lcoreCount = 14;
+  std::memset(neuron.lcores, 0, sizeof(neuron.lcores));
+  uint128_t uuid = 0xdef0;
+  auto makeContainer = [&](const char *name, uint16_t count) {
+    Container *container = new Container();
+    container->plan.uuid = ++uuid;
+    container->plan.config.nLogicalCores = count;
+    container->name.assign(name);
+    neuron.containers.insert_or_assign(container->plan.uuid, container);
+    return container;
+  };
+  for (Owner& owner : owners)
+  {
+    owner.container = makeContainer(owner.name.c_str(), owner.count);
+    for (uint16_t index = 0; index < owner.count; ++index)
+    {
+      owner.container->lcores[index] = uint16_t(owner.low + index);
+      neuron.lcores[owner.low + index] = owner.count;
+    }
+    owner.container->isolatedCoresHeld = true;
+  }
+  Container *requesterD = makeContainer("defragD", 3), *requesterE = makeContainer("defragE", 3);
+
+  // Each move waits behind a gate on the worker, so every step is observed
+  // on the Ring before it runs: C is destroyed (its cores released) while
+  // its move is queued, G is deleted outright while its move is queued.
+  ProdigyArtifactIO *io = started ? neuron.containerArtifactIO() : nullptr;
+  std::shared_ptr<std::atomic<bool>> gate;
+  auto closeGate = [&] {
+    auto next = std::make_shared<std::atomic<bool>>(false);
+    const bool submitted = io && io->submit(0, [next] {
+      const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+      while (!next->load() && std::chrono::steady_clock::now() < cap) usleep(200);
+    }, [] {}, [](std::exception_ptr) {});
+    if (gate) gate->store(true);
+    gate = next;
+    return submitted;
+  };
+  suite.expect(closeGate(), "defrag_live_gates_the_worker");
+
+  std::vector<std::string> movesSeen;
+  bool releasedC = false, deletedG = false;
+  Container *lastMoving = nullptr;
+  RingPulse pulse;
+  pulse.onPulse = [&] {
+    Container *moving = nullptr;
+    for (const auto& [id, container] : neuron.containers)
+      if (container->isolatedCoresMoving) moving = container;
+    if (moving == nullptr || moving == lastMoving) return;
+    lastMoving = moving;
+    movesSeen.push_back(std::string(reinterpret_cast<const char *>(moving->name.data()), moving->name.size()));
+    if (moving == ownerC.container && !releasedC)
+    {
+      ContainerManager::releaseIsolatedCores(moving);
+      releasedC = true;
+    }
+    if (moving == ownerF.container && ownerC.pid > 0)
+    {
+      // C's destroy finishes before the next move onto its old cores, as
+      // the Neuron's cgroup removal would; not counted as a Ring gap.
+      stop(ownerC);
+      pulse.lastNs = RingPulse::now();
+    }
+    if (moving == ownerG.container && !deletedG)
+    {
+      neuron.containers.erase(moving->plan.uuid);
+      delete moving;
+      ownerG.container = nullptr;
+      deletedG = true;
+      lastMoving = nullptr;
+    }
+    (void)closeGate();
+  };
+
+  IsolatedCoreRequest requestD, requestE;
+  if (started)
+  {
+    requestD.start(requesterD);
+    requestE.start(requesterE);
+    suite.expect(!requestD.completed && !requestE.completed, "defrag_live_both_requesters_wait_on_one_defrag");
+    pulse.arm();
+    runRingUntil(ring, [&] { return requestD.completed && requestE.completed; });
+  }
+  if (gate) gate->store(true);
+  std::string order;
+  for (const std::string& name : movesSeen) order += name + " ";
+  std::fprintf(stderr, "defrag live: moves=%s pulses=%llu longest Ring gap=%.3f ms D=%s E=%s\n", order.c_str(),
+               (unsigned long long)pulse.pulses, double(pulse.longestGapNs) / 1e6,
+               range(requesterD->lcores[0], 3).c_str(), range(requesterE->lcores[0], 3).c_str());
+  suite.expect(ring.timedOut == false && requestD.result && requestE.result, "defrag_live_both_requesters_get_cores");
+  suite.expect(releasedC && deletedG, "defrag_live_destroys_and_deletes_owners_mid_move");
+  suite.expect(pulse.longestGapNs < 50'000'000, "defrag_live_ring_never_blocks_for_50ms");
+
+  // Every booked core belongs to exactly one live holder, and the requesters
+  // do not overlap.
+  uint16_t holders[256] = {};
+  bool consistent = true;
+  for (const auto& [id, container] : neuron.containers)
+  {
+    if (!container->isolatedCoresHeld) continue;
+    for (uint32_t index = 0; index < container->plan.logicalCores(); ++index)
+    {
+      const uint16_t core = container->lcores[index];
+      consistent = consistent && neuron.lcores[core] == container->plan.logicalCores() && holders[core]++ == 0 &&
+                   (index == 0 || core == container->lcores[index - 1] + 1);
+    }
+  }
+  for (uint16_t core = 0; core < 14; ++core) consistent = consistent && ((neuron.lcores[core] != 0) == (holders[core] != 0));
+  suite.expect(consistent, "defrag_live_every_booked_core_has_exactly_one_live_holder");
+  suite.expect(!ownerC.container->isolatedCoresHeld && !ownerC.container->isolatedCoresMoving,
+               "defrag_live_a_destroy_during_the_move_releases_the_cores_after_it");
+
+  // The kernel agrees for the owners still held: each partition holds its
+  // booked range and each thread sits on its core.
+  for (Owner* owner : {&ownerB, &ownerF})
+  {
+    const uint16_t low = owner->container->lcores[0];
+    std::vector<int> want;
+    for (uint16_t index = 0; index < owner->count; ++index) want.push_back(low + index);
+    suite.expect(readText(owner->slice + "/cpuset.cpus.effective") == range(low, owner->count) &&
+                     readText(owner->slice + "/cpuset.cpus.partition") == "root" && readText(owner->slice + "/cgroup.freeze") == "0" &&
+                     pinnedCores(owner->pid) == want,
+                 "defrag_live_a_moved_owner_holds_its_booked_range_and_pins");
+    suite.expect(low < owner->low, "defrag_live_owner_moved_left");
+  }
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  for (const auto& [id, container] : neuron.containers) delete container;
+  neuron.containers.clear();
+  thisNeuron = savedNeuron;
+  for (Owner& owner : owners) stop(owner);
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+  (void)writeText(pool + "/cpuset.cpus.partition", "member");
+  (void)writeText(base + "/cgroup.procs", "0");
+  bool cleaned = ::rmdir(pool.c_str()) == 0 && ::rmdir(runner.c_str()) == 0;
+  if (!cpusetWasEnabled) cleaned = writeText(base + "/cgroup.subtree_control", "-cpuset") && cleaned;
+  suite.expect(cleaned, "defrag_live_removes_its_cgroups");
+  std::fprintf(stderr, "ISOLATED_DEFRAG_LIVE passed=%d failed=%d\n", suite.passed, suite.failed);
+  return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 // Destroying a container whose killed processes have not all exited yet
 // must not hold the Neuron's Ring: the cgroup tree is removed by a Ring timer
 // once it empties.
@@ -1378,7 +1737,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
 
   const char *archive = std::getenv("PRODIGY_TEST_WORKER_EXEC_ARCHIVE");
   String runningExecutable;
-  char parentDirectory[] = "/tmp/prodigy-worker-exec-test.XXXXXX";
+  std::string parentDirectoryTemplate = prodigyTestScratchTemplate("prodigy-worker-exec-test.XXXXXX");
+  char *parentDirectory = parentDirectoryTemplate.data();
   char *directory = archive && prodigyResolveCurrentExecutablePath(runningExecutable)
       ? ::mkdtemp(parentDirectory) : nullptr;
   if (!directory)
@@ -1632,7 +1992,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
                    "v1|late-revocation|0x7123|0x7122|7|0x7120|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
                    0x7123, 0x7122, 7, faultBinding, fault),
                "worker_exec_fault_descriptor_rejects_wrong_operation");
-  char faultPath[] = "/tmp/prodigy-worker-exec-fault.XXXXXX";
+  std::string faultPathTemplate = prodigyTestScratchTemplate("prodigy-worker-exec-fault.XXXXXX");
+  char *faultPath = faultPathTemplate.data();
   const int faultFD = ::mkstemp(faultPath);
   const bool faultPrepared = faultFD >= 0 && ::fchmod(faultFD, 0600) == 0 &&
       ::write(faultFD, exactFault.data(), exactFault.size()) == ssize_t(exactFault.size()) && ::close(faultFD) == 0;
@@ -1676,7 +2037,8 @@ static void testPostExecDigestFault(TestSuite& suite)
                        "v1|post-exec-digest-mismatch|0x7123|2|aaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
                        0x7123, 2, targetBundle, reported),
                "post_exec_digest_fault_rejects_malformed_or_degenerate_descriptors");
-  char digestFaultPath[] = "/tmp/prodigy-post-exec-digest-fault.XXXXXX";
+  std::string digestFaultPathTemplate = prodigyTestScratchTemplate("prodigy-post-exec-digest-fault.XXXXXX");
+  char *digestFaultPath = digestFaultPathTemplate.data();
   const int digestFaultFD = ::mkstemp(digestFaultPath);
   const bool digestFaultPrepared = digestFaultFD >= 0 && ::fchmod(digestFaultFD, 0600) == 0 &&
       ::write(digestFaultFD, digestFault.data(), digestFault.size()) == ssize_t(digestFault.size()) &&
@@ -2641,7 +3003,8 @@ static void testBoundedStorageCommands(TestSuite& suite)
                  "external_storage_command_is_killed_and_reaped_at_its_deadline");
   }
 
-  char directory[] = "/tmp/prodigy-receive-bounds-XXXXXX";
+  std::string directoryTemplate = prodigyTestScratchTemplate("prodigy-receive-bounds-XXXXXX");
+  char *directory = directoryTemplate.data();
   if (!suite.require(::mkdtemp(directory) != nullptr, "receive_bounds_tempdir")) return;
   const std::string bin = directory;
   auto script = [&](const char *name, const char *body) {
@@ -2695,10 +3058,16 @@ int main()
         "container-materialization-async",
         "container-start-ring",
         "hardware-inventory-retry",
+        "isolated-core-defrag-live",
         "post-exec-digest-fault",
         "storage-telemetry",
         "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "isolated-core-defrag-live") == 0)
+  {
+    TestSuite suite = {};
+    return testIsolatedCoreDefragLive(suite);
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "container-start-ring") == 0)
   {
     TestSuite suite = {};

@@ -572,7 +572,10 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
   suite.expect(iaas.spinCalls == 1 && iaas.purchasePermits == 1 && iaas.sawPendingOperationDuringSpin,
                "async_addmachines_provider_spins_only_after_durable_initial_journal");
 
-  suite.expect(brain.asyncQueuedMachines.empty() && brain.pendingRuntimePersistence.size() == 2,
+  // The provisioned-identity revision queues behind the accepted-identity
+  // write.
+  suite.expect(brain.asyncQueuedMachines.empty() && brain.pendingRuntimePersistence.size() == 1 &&
+                   brain.masterAuthorityCommitQueue.size() == 1,
                "async_addmachines_incremental_identity_holds_bootstrap_before_receipts");
   suite.expect(iaas.acceptedCallbacks == 1 && iaas.provisionedCallbacks == 1 &&
                    directPurchaseSlots(brain, slots),

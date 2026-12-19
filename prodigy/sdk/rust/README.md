@@ -2,9 +2,9 @@
 
 Rust SDK for the Prodigy neuron/container control protocol and paired-service Aegis helpers.
 
-- SDK version: `1.0.0`
-- Wire series: `WIRE_V2`
-- Wire protocol version: `5`
+- SDK version: `2.0.0`
+- Wire series: `WIRE_V3`
+- Wire protocol version: `6`
 
 The crate keeps transport ownership with the caller by default. Borrowed-fd integration is the primary model; blocking helpers remain optional convenience paths.
 
@@ -18,9 +18,10 @@ The crate surface is split into:
 Pairings and identity:
 
 - Each pairing arrives as one `Pairing` record (`AdvertisementPairing` and `SubscriptionPairing` are aliases) carrying the peer's `peer_application_name`, the paired service's `role` (`ServiceRole::Clients`, `Siblings`, `Cousins`, `Seeding` or `Sharding`), `service_shard_group`, `peer_shard_group` (`NO_SHARD_GROUP` when stateless), `port`, `secret` and `address`.
+- A subscription names the advertiser and its service. An advertisement names the subscriber and the receiving member’s own service. The peer group belongs to the peer in either direction.
 - Key pairing tables by `(peer_application_name, role, service_shard_group)`, or by `secret` for one specific pairing. The DNS resolver is the peer named `"DNS"` with role `Clients`.
-- `pairing_token` is transitional and opaque: applications must not read it. Only the Aegis pairing hash uses it.
-- `ContainerParameters` (startup magic `PRDPAR03`) carries this member's own `application_name`, `own_roles` bitmask (`holds_role(...)`), `shard_group`, `shard_groups` and `own_services`, plus the startup pairing arrays.
+- Live pairings use version 2 (47 bytes plus the peer name). Startup pairings use 45 bytes plus the name. The eight-byte Aegis hash uses gxhash64 over the 16 secret bytes alone.
+- `ContainerParameters` (startup magic `PRDPAR04`) carries this member's own `application_name`, `own_roles` bitmask (`holds_role(...)`), `shard_group`, `shard_groups` and `own_services`, plus the startup pairing arrays.
 - `Dispatch::single_holder(hub, role, shard_group, generation, is_holder)` reports single-holder status; `NeuronHub::single_holder_state(role, shard_group)` returns the latest.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an `io::Error`.
 

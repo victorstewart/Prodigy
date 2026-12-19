@@ -14,6 +14,12 @@ constexpr static size_t endpointsPerTransportFamily = 2;
 constexpr static char upstreamServers[] =
     "1.1.1.1,1.0.0.1,2606:4700:4700::1111,2606:4700:4700::1001";
 
+inline bool resolverService(uint8_t role, uint32_t serviceShardGroup)
+{
+   return role == uint8_t(ProdigySDK::ServiceRole::clients) &&
+          serviceShardGroup == ProdigySDK::NoShardGroup;
+}
+
 struct RuntimeConfig
 {
    uint64_t service = 0;
@@ -22,6 +28,15 @@ struct RuntimeConfig
    IPAddress listenAddress;
    AsyncDnsResolver::Config resolver;
    RingAsyncDnsResolver::BackendConfig backend;
+
+   bool acceptsAdvertisement(const ProdigyPairingFrame& pairing) const
+   {
+      // DNS owns the service. The named peer is its subscriber and can
+      // belong to a shard group even though the resolver does not.
+      return prodigyPairingFrameEncodable(pairing) &&
+             resolverService(pairing.role, pairing.serviceShardGroup) &&
+             pairing.port == listenPort && pairing.secret != 0 && pairing.address != 0;
+   }
 };
 
 inline bool addWhiteholeEndpoint(LocalSocketBindSet& endpoints,
@@ -83,15 +98,14 @@ inline bool configure(const ContainerParameters& parameters,
    }
 
    // The resolver is ("DNS", clients): its one advertisement is that role,
-   // without a shard group.  The service number is Prodigy's own constant.
+   // without a shard group. The DNS session challenge keeps its own IDs.
    const ContainerOwnService& advertisement = parameters.ownServices[0];
    config.service = MeshRegistry::DNS::resolver;
    config.applicationID = MeshRegistry::DNS::applicationID;
    config.listenPort = advertisement.port;
    config.listenAddress = parameters.private6.network;
    if (parameters.applicationName.equals("DNS"_ctv) == false ||
-       advertisement.role != prodigyPairingServiceRole(config.service) ||
-       advertisement.shardGroup != prodigyPairingServiceShardGroup(config.service) ||
+       !resolverService(advertisement.role, advertisement.shardGroup) ||
        config.listenPort == 0)
    {
       return fail("DNS resolver advertisement is invalid"_ctv);

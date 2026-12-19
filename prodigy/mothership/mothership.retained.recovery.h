@@ -438,7 +438,7 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
       if (prodigyBuildRetainedContainerBootstrap(
               existing->second, parameters, machine.machineFragment,
               snapshot.brainConfig.datacenterFragment, machine.observedCreatedAtMs[index],
-              bootstrap, &bootstrapFailure) == false)
+              bootstrap, &bootstrapFailure, &snapshot.masterAuthority) == false)
       {
         if (failure) failure->assign(bootstrapFailure);
         return false;
@@ -556,7 +556,7 @@ static inline bool mothershipPrepareRuntimeRecoveryStartupAuthority(
           !prodigyBuildRetainedContainerBootstrap(
               plan->second, parameters, machine.machineFragment,
               source.brainConfig.datacenterFragment, machine.observedCreatedAtMs[index],
-              reconstructed, &bootstrapFailure) ||
+              reconstructed, &bootstrapFailure, &source.masterAuthority) ||
           runtime->plan.config.deploymentID() != parameters.deploymentID)
         return reject("live retained container differs from canonical deployment authority");
       observed = reconstructed;

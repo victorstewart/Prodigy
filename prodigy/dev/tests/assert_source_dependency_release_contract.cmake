@@ -19,9 +19,10 @@ foreach(_prodigy_release_depofile IN LISTS _prodigy_release_depofiles)
 endforeach()
 file(READ "${PRODIGY_ROOT}/depofiles/tidesdb.DepoFile" _prodigy_tidesdb_depofile)
 foreach(_prodigy_tidesdb_release_contract IN ITEMS
-   [[VERSION 10.2.1.20261105.213722]]
-   [[SOURCE URL https://github.com/tidesdb/tidesdb/archive/3f2ca62fa943c444f206cb5b151f4e2090ba1c2f.tar.gz]]
-   [[SHA256 b53c39e852901a6724034a692bfd204b56437f310c24da43037d3074a63398ab]]
+   [[VERSION 10.3.0.20261217.175807]]
+   [[SOURCE URL https://github.com/victorstewart/tidesdb/archive/c958a26b6a979df0695d1efa60f8c040c028c23b.tar.gz]]
+   [[SHA256 f879a6bf8ae461b9251607e4bd06297f0be49e6ae214fc03d93dd04b3348658b]]
+   [[CMAKE_DEFINE TIDESDB_ALLOW_ROOT=ON]]
 )
    string(FIND "${_prodigy_tidesdb_depofile}" "${_prodigy_tidesdb_release_contract}"
       _prodigy_tidesdb_release_contract_index)
@@ -33,9 +34,9 @@ endforeach()
 file(READ "${PRODIGY_ROOT}/depos.project.cmake" _prodigy_depos_project)
 foreach(_prodigy_basics_release_contract IN ITEMS
    [[PRODIGY_BASICS_RELEASE_VERSION
-  "0.4.14-rc.8"]]
-   [[https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.8/basics.DepoFile]]
-   [[661915c6a71bfe9d7ad69d25268610482c1c0d6333bb74f75d48f355dd8b3125]]
+  "0.4.14-rc.10"]]
+   [[https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.10/basics.DepoFile]]
+   [[a80de689e9b71666fc4a3d46524c1153aaa76fbfde95ee2a2a96fc29ad9deb7c]]
 )
    string(FIND "${_prodigy_depos_project}" "${_prodigy_basics_release_contract}"
       _prodigy_basics_release_contract_index)
@@ -60,7 +61,7 @@ foreach(_prodigy_pinned_basics_cache_contract IN ITEMS
    endif()
 endforeach()
 if (NOT _prodigy_depos_project MATCHES
-   "PRODIGY_BASICS_TIDESDB_DEPENDENCY_VERSION[ \t\r\n]+\"10\\.2\\.1\\.20261105\\.213722\"")
+   "PRODIGY_BASICS_TIDESDB_DEPENDENCY_VERSION[ \t\r\n]+\"10\\.3\\.0\\.20261217\\.175807\"")
    message(FATAL_ERROR "The derived Basics package must depend on the published TidesDB foundation.")
 endif()
 
@@ -91,8 +92,8 @@ if (NOT _prodigy_source_dependency_script MATCHES
    message(FATAL_ERROR "The source-dependency release producer must declare its Basics dependency.")
 endif()
 if (NOT _prodigy_source_dependency_script MATCHES
-   "basics_version=\"0\\.4\\.14-rc\\.8\"")
-   message(FATAL_ERROR "The source-dependency release producer must pin Basics 0.4.14-rc.8.")
+   "basics_version=\"0\\.4\\.14-rc\\.10\"")
+   message(FATAL_ERROR "The source-dependency release producer must pin Basics 0.4.14-rc.10.")
 endif()
 if (NOT _prodigy_source_dependency_script MATCHES
    "basics_package=\"basics\"")

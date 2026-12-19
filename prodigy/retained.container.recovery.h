@@ -6,6 +6,7 @@
 // are only the launch snapshot; normal mesh re-attachment reconciles them.
 
 #include <cstring>
+#include <type_traits>
 #include <ebpf/common/structs.h>
 #include <prodigy/wire.h>
 
@@ -225,17 +226,28 @@ static inline uint8_t prodigyRetainedOwnRoleBits(const StatefulMeshRoles& roles)
   return bits;
 }
 
-static inline bool prodigyRetainedPairingTokenMatches(const ProdigyPairingFrame& pairing)
+// Resolve the service from the same generated declarations used for launch.
+// Subscription prefixes pair on the concrete advertiser's shard, not the
+// subscriber's own group. Preserve the full declared key, including aliases.
+template <typename Declaration>
+static inline uint64_t prodigyRetainedPairingService(const Vector<Declaration>& declarations,
+    uint16_t advertiser, const ProdigyPairingFrame& pairing)
 {
-  return prodigyPairingServiceRole(pairing.pairingToken) == pairing.role &&
-      prodigyPairingServiceShardGroup(pairing.pairingToken) == pairing.serviceShardGroup;
-}
-
-static inline String prodigyRetainedPeerName(const ProdigyPairingFrame& pairing)
-{
-  String name = {};
-  name.assign(pairing.peerApplicationName.data(), pairing.nameLength);
-  return name;
+  uint64_t resolved = 0;
+  for (const auto& declaration : declarations)
+  {
+    uint64_t service = declaration.service;
+    if (uint16_t(service >> 48) != advertiser || prodigyPairingServiceRole(service) != pairing.role) continue;
+    if constexpr (std::is_same_v<Declaration, Subscription>)
+    {
+      if (MeshServices::isPrefix(service) && pairing.serviceShardGroup != ProdigySDK::NoShardGroup)
+        service = MeshServices::constrainPrefixToGroup(service, pairing.serviceShardGroup);
+    }
+    if (!service || prodigyPairingServiceShardGroup(service) != pairing.serviceShardGroup) continue;
+    if (resolved && resolved != service) return 0;
+    resolved = service;
+  }
+  return resolved;
 }
 
 // The caller establishes canonical base membership and binds parameters to the
@@ -248,7 +260,8 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     uint8_t expectedDatacenterFragment,
     int64_t observedCreatedAtMs,
     NeuronContainerBootstrap& bootstrap,
-    String *failure)
+    String *failure,
+    const ProdigyPersistentMasterAuthorityPackage *authority = nullptr)
 {
   if (failure) failure->clear();
   bootstrap = {};
@@ -274,6 +287,9 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery IPv6 does not prove the selected machine and container fragment");
   }
+  const bool hasPairings = !parameters.subscriptionPairings.empty() || !parameters.advertisementPairings.empty();
+  if (hasPairings && (!authority || !prodigyContainerParametersIdentityValid(parameters)))
+    return prodigyRetainedRecoveryFail(failure, "retained recovery pairing identity is missing or invalid");
   const ApplicationConfig config = deployment.config;
   if (parameters.memoryMB != config.memoryMB || parameters.storageMB != config.storageMB ||
       parameters.nLogicalCores != uint16_t(applicationSharedCPUCoreHint(config)) ||
@@ -353,23 +369,47 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     return prodigyRetainedRecoveryFail(failure, "retained recovery parameters contain an unknown advertised service");
   }
 
-  // The launch snapshot's pairings; mesh re-attachment reconciles them.
-  // pairingToken is the internal service each was delivered for.
-  for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
+  // The sealed Brain reservations bind names to this cluster. The peer is
+  // the advertiser only for a subscription. In the other direction its
+  // name identifies the subscriber, never the owner of the service.
+  if (hasPairings)
   {
-    if (!prodigyRetainedPairingTokenMatches(pairing))
-      return prodigyRetainedRecoveryFail(failure, "retained recovery subscription pairing role differs from its service");
-    plan.subscriptionPairings.insert(pairing.pairingToken,
-        SubscriptionPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.port, pairing.peerShardGroup,
-                            prodigyRetainedPeerName(pairing)));
-  }
-  for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings)
-  {
-    if (!prodigyRetainedPairingTokenMatches(pairing))
-      return prodigyRetainedRecoveryFail(failure, "retained recovery advertisement pairing role differs from its service");
-    plan.advertisementPairings.insert(pairing.pairingToken,
-        AdvertisementPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.peerShardGroup,
-                             prodigyRetainedPeerName(pairing)));
+    const auto& byName = authority->reservedApplicationIDsByName;
+    const auto& byID = authority->reservedApplicationNamesByID;
+    const auto own = byName.find(parameters.applicationName);
+    if (own == byName.end() || !own->second || own->second != config.applicationID || byID.size() != byName.size())
+      return prodigyRetainedRecoveryFail(failure, "retained recovery application reservations differ");
+    for (const auto& [id, name] : byID)
+    {
+      const auto entry = byName.find(name);
+      if (!id || entry == byName.end() || entry->second != id)
+        return prodigyRetainedRecoveryFail(failure, "retained recovery application reservation is ambiguous");
+    }
+    const auto restore = [&](const ProdigyPairingFrame& pairing, bool subscription) {
+      String name = {};
+      name.assign(pairing.peerApplicationName.data(), pairing.nameLength);
+      const auto peer = byName.find(name);
+      if (peer == byName.end() ||
+          (pairing.peerShardGroup != ProdigySDK::NoShardGroup && pairing.peerShardGroup >= maxStatefulShardGroups) ||
+          (subscription && pairing.serviceShardGroup != pairing.peerShardGroup)) return false;
+      const uint64_t service = subscription
+          ? prodigyRetainedPairingService(definitions.subscriptions, peer->second, pairing)
+          : prodigyRetainedPairingService(definitions.advertisements, config.applicationID, pairing);
+      if (!service || (!subscription && pairing.port != prodigyRetainedOwnServicePort(parameters, service))) return false;
+      if (subscription)
+        plan.subscriptionPairings.insert(service, SubscriptionPairing(
+            pairing.secret, pairing.address, service, pairing.port, pairing.peerShardGroup, name));
+      else
+        plan.advertisementPairings.insert(service, AdvertisementPairing(
+            pairing.secret, pairing.address, service, pairing.peerShardGroup, name));
+      return true;
+    };
+    for (const auto& pairing : parameters.subscriptionPairings)
+      if (!restore(pairing, true))
+        return prodigyRetainedRecoveryFail(failure, "retained recovery subscription pairing is unknown or ambiguous");
+    for (const auto& pairing : parameters.advertisementPairings)
+      if (!restore(pairing, false))
+        return prodigyRetainedRecoveryFail(failure, "retained recovery advertisement pairing is unknown or ambiguous");
   }
   plan.applicationName = parameters.applicationName;
   plan.restartOnFailure = true;

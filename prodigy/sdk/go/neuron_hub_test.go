@@ -86,10 +86,7 @@ func TestFixtureCredentialDeltaDecode(t *testing.T) {
 }
 
 // The canonical fixture values every SDK asserts.
-const (
-	canonicalPairingToken = uint64(0x0003010000000003)
-	canonicalDeploymentID = uint64(0x0005000000000009)
-)
+const canonicalDeploymentID = uint64(0x0005000000000009)
 
 func ascending(first byte) U128 {
 	var value U128
@@ -108,7 +105,6 @@ func canonicalSubscription() SubscriptionPairing {
 		Port:                3210,
 		Secret:              ascending(0x00),
 		Address:             ascending(0x20),
-		PairingToken:        canonicalPairingToken,
 		PeerApplicationName: "Inventory",
 	}
 }
@@ -122,7 +118,6 @@ func canonicalAdvertisement() AdvertisementPairing {
 		Port:                3210,
 		Secret:              ascending(0x00),
 		Address:             ascending(0x20),
-		PairingToken:        canonicalPairingToken,
 		PeerApplicationName: "Gateway",
 	}
 }
@@ -142,7 +137,7 @@ func appendU64(out []byte, value uint64) []byte {
 // specPairingPayload writes the pairing body field by field from the spec,
 // apart from the encoder under test.
 func specPairingPayload(activate byte, serviceShardGroup uint32, peerShardGroup uint32, name []byte) []byte {
-	out := []byte{1, activate, 1, 0}
+	out := []byte{2, activate, 1, 0}
 	out = appendU32(out, serviceShardGroup)
 	out = appendU32(out, peerShardGroup)
 	out = appendU16(out, 3210)
@@ -150,14 +145,13 @@ func specPairingPayload(activate byte, serviceShardGroup uint32, peerShardGroup 
 	address := ascending(0x20)
 	out = append(out, secret[:]...)
 	out = append(out, address[:]...)
-	out = appendU64(out, canonicalPairingToken)
 	out = append(out, byte(len(name)))
 	return append(out, name...)
 }
 
-// specContainerParameters writes PRDPAR03 field by field from the spec.
+// specContainerParameters writes PRDPAR04 field by field from the spec.
 func specContainerParameters(bundle []byte) []byte {
-	out := []byte("PRDPAR03")
+	out := []byte("PRDPAR04")
 	uuid := ascending(0x80)
 	out = append(out, uuid[:]...)
 	out = appendU32(out, 512)
@@ -366,8 +360,8 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 		rejects = append(rejects, append([]byte(nil), valid[:length]...))
 	}
 	rejects = append(rejects, append(append([]byte(nil), valid...), 'x'))
-	// version 0 and 2, activate 2, role 0/6/255, reserved 1.
-	rejects = append(rejects, mutated(0, 0), mutated(0, 2), mutated(1, 2))
+	// version 0 and 1, activate 2, role 0/6/255, reserved 1.
+	rejects = append(rejects, mutated(0, 0), mutated(0, 1), mutated(1, 2))
 	rejects = append(rejects, mutated(2, 0), mutated(2, 6), mutated(2, 255), mutated(3, 1))
 	// Name length 0, name bytes outside the alphabet, a name length that
 	// disagrees with the bytes present, and a 97-byte name.
@@ -376,8 +370,8 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 		specPairingPayload(1, 2, 2, []byte("Inven tory")),
 		specPairingPayload(1, 2, 2, []byte("Inven/tory")),
 		specPairingPayload(1, 2, 2, []byte{'I', 0xC3, 0xA9}),
-		mutated(54, 10),
-		mutated(54, 8),
+		mutated(46, 10),
+		mutated(46, 8),
 		specPairingPayload(1, 2, 2, bytes.Repeat([]byte{'x'}, 97)))
 	if _, err := DecodePairingPayload(specPairingPayload(1, 2, 2, bytes.Repeat([]byte{'x'}, 96))); err != nil {
 		t.Fatalf("96-byte name rejected: %v", err)
@@ -419,15 +413,15 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 }
 
 func TestCompactStartupMagic(t *testing.T) {
-	if SDKVersion != "1.0.0" || WireSeries != "WIRE_V2" || WireProtocolVersion != 5 {
+	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 6 {
 		t.Fatal("unexpected startup version")
 	}
 	spec := specContainerParameters(nil)
 	params, err := DecodeContainerParameters(spec)
 	if err != nil || params.ApplicationName != "Inventory" || params.TaskAttemptNumber != 1 {
-		t.Fatalf("PRDPAR03 decode: %v", err)
+		t.Fatalf("PRDPAR04 decode: %v", err)
 	}
-	for _, magic := range []string{"PRDPAR01", "PRDPAR02", "PRDPBF02", "PRDPBF03"} {
+	for _, magic := range []string{"PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF02", "PRDPBF03", "PRDPBF04"} {
 		copy(spec, magic)
 		if _, err := DecodeContainerParameters(spec); err == nil {
 			t.Fatalf("accepted startup magic %q", magic)
