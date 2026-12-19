@@ -155,8 +155,22 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
     ProdigyRuntimeBPFDelta delta = {};
     suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(source, same, delta, &failure) && delta.empty(),
                  "runtime_bpf_delta_identical_inventory_is_empty");
-    suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(source, changed, delta, &failure) == false,
-                 "runtime_bpf_delta_nonprimary_change_is_rejected");
+    // Missing capability or incompatible transport must reject the change
+    // before opening the synthetic program bytes as a BPF object.
+    auto rejectedByContract = [&] {
+      return !prodigyClassifySameClusterRuntimeBPFDelta(source, changed, delta, &failure) && delta.empty() &&
+             std::strstr(failure.c_str(), "requires runtime BPF handoff support");
+    };
+    source.contract.primaryBalancerHandoffVersion = changed.contract.primaryBalancerHandoffVersion = 1;
+    changed.contract.compatibility.dataPlane = MothershipUpgradeCompatibilityState::compatible;
+    changed.contract.runtimeBPFHandoffVersion = 1;
+    suite.expect(rejectedByContract(), "runtime_bpf_delta_requires_source_capability");
+    source.contract.runtimeBPFHandoffVersion = 1;
+    changed.contract.runtimeBPFHandoffVersion = 0;
+    suite.expect(rejectedByContract(), "runtime_bpf_delta_requires_target_capability");
+    changed.contract.runtimeBPFHandoffVersion = 1;
+    changed.contract.compatibility.dataPlane = MothershipUpgradeCompatibilityState::incompatible;
+    suite.expect(rejectedByContract(), "runtime_bpf_delta_requires_compatible_data_plane");
     suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(primarySource, primaryTarget, delta, &failure) &&
                      delta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
                      prodigyIsSHA256HexDigest(delta.sourceSHA256) && prodigyIsSHA256HexDigest(delta.targetSHA256) &&
@@ -226,6 +240,20 @@ static void testPrimaryRuntimeBPFOperationBindingCoversIdentity(UpgradeContractS
                    prodigyIsSHA256HexDigest(binding) && binding != prefixOnly && binding != otherCluster &&
                    binding != otherOperation && binding != otherTarget,
                "primary_runtime_bpf_operation_binding_covers_cluster_operation_and_digests");
+
+  request.runtimeBPFDelta.kind = ProdigyRuntimeBPFDeltaClass::runtimeObjects;
+  String runtimeBinding = {}, retryBinding = {}, frame = {};
+  ProdigyAdmittedUpdateRequest decoded = {};
+  suite.expect(prodigyPrimaryRuntimeBPFOperationBinding(request, 2, 1, runtimeBinding) &&
+                   runtimeBinding != binding,
+               "runtime_object_binding_cannot_replay_primary_balancer_authority");
+  request.version = 5;
+  request.retainedPrivateWorkloadSHA256 = digestOf('f');
+  suite.expect(BitseryEngine::serialize(frame, request) && BitseryEngine::deserializeSafe(frame, decoded) &&
+                   decoded.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects &&
+                   prodigyPrimaryRuntimeBPFOperationBinding(decoded, 2, 1, retryBinding) &&
+                   retryBinding == runtimeBinding,
+               "private_retained_runtime_object_request_preserves_operation_binding");
 }
 
 int main(void)
@@ -276,6 +304,21 @@ int main(void)
     suite.expect(accepted == (sample.expected >= 0) &&
                      (!accepted || reader.containerRetirementJournalVersion == uint32_t(sample.expected)),
                  "retirement_reader_capability_accepts_future_versions_within_wire_range");
+  }
+  suite.expect(!contract.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects),
+               "missing_runtime_bpf_capability_is_unsupported");
+  for (const auto& sample : readerCases)
+  {
+    std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
+    modified.insert(modified.rfind('}'), std::string(",\"runtimeBPFHandoffVersion\":") + sample.jsonValue);
+    String declared = {}; declared.assign(modified.data(), modified.size());
+    MothershipUpgradeContract reader = {};
+    const bool accepted = mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure);
+    suite.expect(accepted == (sample.expected == 0 || sample.expected == 1) &&
+                     (!accepted || (reader.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects) ==
+                                    (sample.expected == 1) &&
+                                    !reader.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::primaryBalancer))),
+                 "runtime_bpf_capability_is_explicit_versioned_and_independent");
   }
   MothershipUpgradeEnvelope wrong = envelope; wrong.contractSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
   suite.expect(!mothershipParseUpgradeContract(json, wrong, contract, &failure), "reject_envelope_contract_digest_mismatch");

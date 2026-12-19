@@ -5,6 +5,7 @@
 #include <networking/includes.h>
 #include <simdjson.h>
 #include <prodigy/container.retirement.version.h>
+#include <prodigy/types.h>
 
 static inline bool prodigyIsSHA256HexDigest(const String& digest);
 static inline bool prodigyComputeSHA256Hex(const String& payload, String& digest, String *failure);
@@ -88,6 +89,7 @@ struct MothershipUpgradeContract {
   uint32_t minimumHealthyBrains = 0;
   uint32_t containerRetirementJournalVersion = 0;
   uint32_t primaryBalancerHandoffVersion = 0;
+  uint32_t runtimeBPFHandoffVersion = 0;
   uint64_t requiredFreeBytes = 0;
   String releaseID = {};
   String contractSHA256 = {};
@@ -103,6 +105,12 @@ struct MothershipUpgradeContract {
   MothershipUpgradeDisposition disposition = MothershipUpgradeDisposition::unsupported;
   MothershipUpgradeCompatibility compatibility = {};
   Vector<MothershipUpgradeIdentity> sources = {};
+
+  bool supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass kind) const
+  {
+    return (kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer && primaryBalancerHandoffVersion == 1) ||
+           (kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects && runtimeBPFHandoffVersion == 1);
+  }
 };
 
 struct MothershipUpgradeWorkloadInput {
@@ -282,16 +290,19 @@ static inline bool mothershipParseUpgradeContract(const String& json,
   contract.minimumHealthyBrains = uint32_t(minimumHealthyBrains);
   contract.requiredFreeBytes = requiredFreeBytes;
   contract.contractSHA256 = envelope.contractSHA256;
-  const auto handoffVersion = document["primaryBalancerHandoffVersion"];
-  if (handoffVersion.error() != simdjson::NO_SUCH_FIELD)
-  {
+  auto handoffVersion = [&](const char *key, uint32_t& version) {
+    const auto field = document[key];
+    if (field.error() == simdjson::NO_SUCH_FIELD) return true;
     uint64_t value = 0;
-    if (handoffVersion.get_uint64().get(value) != simdjson::SUCCESS || value > 1)
-    {
-      if (failure) failure->assign("unsupported primary balancer handoff version"_ctv);
-      return false;
-    }
-    contract.primaryBalancerHandoffVersion = uint32_t(value);
+    if (field.get_uint64().get(value) != simdjson::SUCCESS || value > 1) return false;
+    version = uint32_t(value);
+    return true;
+  };
+  if (!handoffVersion("primaryBalancerHandoffVersion", contract.primaryBalancerHandoffVersion) ||
+      !handoffVersion("runtimeBPFHandoffVersion", contract.runtimeBPFHandoffVersion))
+  {
+    if (failure) failure->assign("unsupported runtime BPF handoff version"_ctv);
+    return false;
   }
   const auto retirementVersion = document["containerRetirementJournalVersion"];
   if (retirementVersion.error() != simdjson::NO_SUCH_FIELD)

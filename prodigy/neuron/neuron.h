@@ -52,6 +52,7 @@
 #include <prodigy/neuron/bgp.runtime.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
+#include <prodigy/neuron/runtime.bpf.upgrade.h>
 #include <prodigy/neuron/worker.bundle.exec.carrier.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/bundle.upgrade.h>
@@ -4722,6 +4723,11 @@ protected:
 
   bool primaryBalancerHandoffReconciled = false;
 
+  uint128_t runtimeBPFCluster() const
+  {
+    return controlTransportCredentials.enabled ? controlTransportCredentials.self.clusterUUID : persistedOwnerClusterUUID();
+  }
+
   bool recoverPrimaryBalancerHandoffOnStart(String& failure)
   {
     using Journal = ProdigyPrimaryBalancerHandoffJournal;
@@ -4734,6 +4740,8 @@ protected:
     if (!prodigySweepOrphanPrimaryBalancerHandoffPins(
             "/sys/fs/bpf"_ctv, state == Journal::LoadResult::valid ? journal.receipt.operationID : 0, failure))
       return false;
+    if (!ProdigyRuntimeBPFUpgrade::recover(runtimeBPFCluster(), state == Journal::LoadResult::valid,
+        [this]() { return ensureSwitchboard(); }, failure)) return false;
     if (state == Journal::LoadResult::absent)
     {
       primaryBalancerHandoffReconciled = true;
@@ -4787,6 +4795,8 @@ protected:
 
   bool retirePrimaryBalancerForNextAdmission(const String& sourceDigest, uint128_t operationID, String& failure) override
   {
+    if (!ProdigyRuntimeBPFUpgrade::retire(runtimeBPFCluster(), readyInstalledBundleDigest(),
+                                         sourceDigest, operationID, failure)) return false;
     using Journal = ProdigyPrimaryBalancerHandoffJournal;
     Journal journal;
     String path = Journal::path();
@@ -4811,13 +4821,23 @@ protected:
     const String *installed = readyInstalledBundleDigest();
     if (!installed || *installed != prepared.sourceBundleSHA256 || !switchboard)
     {
-      failure.assign("primary balancer handoff lacks the running source bundle or Switchboard owner"_ctv);
+      failure.assign("runtime BPF handoff lacks the running source bundle or Switchboard owner"_ctv);
       return false;
     }
     String path = Journal::path();
     Journal journal;
     const auto state = Journal::load(path, journal, failure);
     if (state == Journal::LoadResult::invalid) return false;
+    if (!prepared.objects.empty())
+    {
+      if (state != Journal::LoadResult::absent || !quarantinedContainerNetworks.empty() ||
+          !pendingContainerLaunchPlans.empty() || (runtimeBPFCluster() && runtimeBPFCluster() != prepared.clusterUUID))
+      {
+        failure.assign("runtime BPF handoff requires stable local hook ownership"_ctv);
+        return false;
+      }
+      return ProdigyRuntimeBPFUpgrade::apply(*switchboard, containers, prepared, exchangeNow, failure);
+    }
     if (state == Journal::LoadResult::valid)
     {
       if (journal.receipt.operationID != prepared.operationID ||
@@ -4862,7 +4882,7 @@ protected:
     if (!recoverPrimaryBalancerHandoffOnStart(balancerRecoveryFailure))
     {
       if (failureReport) failureReport->assign(balancerRecoveryFailure);
-      basics_log("primary balancer handoff recovery blocked networking: %s\n", balancerRecoveryFailure.c_str());
+      basics_log("runtime BPF handoff recovery blocked networking: %s\n", balancerRecoveryFailure.c_str());
       return;
     }
     IPPrefix containerSubnet6 = generateAddress(container_network_subnet6, 0, 120);
@@ -8596,7 +8616,7 @@ public:
     if (proof.delta.empty()) return true;
 
     // The authenticated, durable transition binds both complete archives.
-    // Stage approval re-derived the one allowed delta from those exact bytes.
+    // Stage approval derived the authorized inventory from those exact bytes.
     ProdigyAdmittedUpdateRequest request;
     request.version = 5;
     request.operationID.assignItoh(binding.operationID);
@@ -8608,12 +8628,18 @@ public:
     if (!prodigyPrimaryRuntimeBPFOperationBinding(request, binding.clusterUUID,
                                                   binding.operationID, handoff.bindingSHA256))
     {
-      failure.assign("staged worker primary balancer operation does not match the accepted transition"_ctv);
+      failure.assign("staged worker runtime BPF operation does not match the accepted transition"_ctv);
       return false;
     }
+    handoff.clusterUUID = binding.clusterUUID;
     handoff.operationID = binding.operationID;
     handoff.sourceBundleSHA256 = binding.sourceBundleSHA256;
     handoff.targetBundleSHA256 = binding.targetBundleSHA256;
+    if (proof.delta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects)
+    {
+      return prodigyPrepareInstalledRuntimeBPFObjects(proof.delta, workerExecInstall->sourceRoot,
+          workerExecInstall->stageRoot, handoff, failure) && applyApprovedPrimaryBalancerHandoff(handoff, failure, true);
+    }
     handoff.sourceObjectSHA256 = proof.delta.sourceSHA256;
     handoff.targetObjectSHA256 = proof.delta.targetSHA256;
     handoff.ownsObjectPaths = false;
@@ -8807,10 +8833,10 @@ public:
         source.bundleSHA256 != proof.sourceBundleSHA256 ||
         !prodigyClassifySameClusterRuntimeBPFDelta(source, target, proof.delta, &failure)) return false;
     if (!proof.delta.empty() &&
-        (source.contract.primaryBalancerHandoffVersion != 1 || target.contract.primaryBalancerHandoffVersion != 1 ||
+        (!source.contract.supportsRuntimeBPFHandoff(proof.delta.kind) || !target.contract.supportsRuntimeBPFHandoff(proof.delta.kind) ||
          !prodigyUpgradeVersionAtLeast(target.contract.binaryVersion, ProdigyPrivateRetainedPrimaryBalancerMinimumVersion)))
     {
-      failure.assign("staged private worker pair cannot read the primary balancer handoff"_ctv);
+      failure.assign("staged private worker pair cannot read the runtime BPF handoff"_ctv);
       return false;
     }
     proof.targetContractSHA256 = target.contract.contractSHA256;

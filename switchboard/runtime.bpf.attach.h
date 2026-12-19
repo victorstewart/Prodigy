@@ -45,6 +45,8 @@ public:
     struct bpf_xdp_query_opts query = {};
     query.sz = sizeof(query);
     if (bpf_xdp_query(int(ifindex), 0, &query) != 0) return errno == ENODEV ? 0 : ProdigyRuntimeBPFHookUnreadable;
+    if (unsigned(!!query.drv_prog_id) + unsigned(!!query.skb_prog_id) + unsigned(!!query.hw_prog_id) > 1)
+      return ProdigyRuntimeBPFHookUnreadable;
     if (query.drv_prog_id) return query.drv_prog_id;
     if (query.skb_prog_id) return query.skb_prog_id;
     return query.hw_prog_id;
@@ -63,18 +65,16 @@ public:
     return true;
   }
 
-  // The hook's predecessor or successor if it holds one, else whatever it
-  // holds first; zero when the device is gone (the kernel answers ENODEV).
+  // Recovery must prove the same exclusive ownership as preparation.
+  // Only ENODEV on a container hook can retire a departed device.
   uint32_t attached(const ProdigyRuntimeBPFHandoffHook& hook)
   {
     if (hook.kind == ProdigyRuntimeBPFAttachKind::xdp) return xdpProgramID(hook.ifindex);
     uint32_t programs[64] = {}, links[64] = {}, count = 0;
     if (!queryHook(hook.ifindex, attachType(hook.kind), programs, links, count)) return errno == ENODEV ? 0 : ProdigyRuntimeBPFHookUnreadable;
-    for (uint32_t index = 0; index < count; ++index)
-    {
-      if (programs[index] == hook.predecessorProgramID || programs[index] == hook.successorProgramID) return programs[index];
-    }
-    return count ? programs[0] : ProdigyRuntimeBPFHookUnreadable;
+    const bool tcx = hook.kind == ProdigyRuntimeBPFAttachKind::tcxIngress || hook.kind == ProdigyRuntimeBPFAttachKind::tcxEgress;
+    if (count != 1 || !programs[0] || bool(links[0]) != tcx) return ProdigyRuntimeBPFHookUnreadable;
+    return programs[0];
   }
 
   bool exchange(const ProdigyRuntimeBPFHandoffHook& hook, uint32_t expected, uint32_t replacement)
@@ -95,7 +95,7 @@ public:
       else if (hook.kind == ProdigyRuntimeBPFAttachKind::tcxIngress || hook.kind == ProdigyRuntimeBPFAttachKind::tcxEgress)
       {
         uint32_t programs[64] = {}, links[64] = {}, count = 0;
-        if (queryHook(hook.ifindex, attachType(hook.kind), programs, links, count))
+        if (queryHook(hook.ifindex, attachType(hook.kind), programs, links, count) && count == 1)
         {
           for (uint32_t index = 0; index < count && !exchanged; ++index)
           {

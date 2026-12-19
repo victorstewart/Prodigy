@@ -2709,7 +2709,7 @@ public:
     bool admitted = false;
     MothershipTopic responseTopic = MothershipTopic::updateProdigy;
     ProdigyAdmittedUpdateRequest admittedRequest = {};
-    std::unique_ptr<ProdigyPreparedPrimaryRuntimeBPFHandoff> primaryBalancerHandoff;
+    std::unique_ptr<ProdigyPreparedPrimaryRuntimeBPFHandoff> runtimeBPFHandoff;
     uint128_t admittedClusterUUID = 0;
     uint32_t minimumHealthyBrains = 0;
     uint32_t requiredContainerRetirementJournalVersion = 0;
@@ -54657,9 +54657,12 @@ public:
     if (request.version == 4 || request.version == 5)
       return privateRetainedUpgradeScope() && !request.requiresEmptyWorkloadSet &&
           request.brainConcurrency == ProdigyUpdateSelfMinimumConcurrency &&
-          (request.version == 4 ? request.runtimeBPFDelta.empty() :
+          (request.version == 4 ?
+           (request.runtimeBPFDelta.empty() && request.runtimeBPFDelta.sourceSHA256.empty() &&
+            request.runtimeBPFDelta.targetSHA256.empty()) :
            (ProdigyBinaryVersion >= ProdigyPrivateRetainedPrimaryBalancerMinimumVersion &&
-            request.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer)) &&
+            (request.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer ||
+             request.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects))) &&
           prodigyIsSHA256HexDigest(request.retainedPrivateWorkloadSHA256);
     if (request.version == 3)
     {
@@ -56387,9 +56390,9 @@ public:
           {
             String binding;
             if (!prodigyPrimaryRuntimeBPFOperationBinding(request, brainConfig.clusterUUID, operationID, binding))
-            { reject("invalid admitted primary balancer handoff"); break; }
+            { reject("invalid admitted runtime BPF handoff"); break; }
             if (request.version == 3 && !admittedUpdateConcurrencySupported(request))
-            { reject("primary balancer handoff requires the sole runtime in an empty isolated test cluster"); break; }
+            { reject("runtime BPF handoff requires the sole runtime in an empty isolated test cluster"); break; }
           }
           if (request.version >= 4 && !admittedUpdateConcurrencySupported(request))
           { reject("retained workload admission requires the qualified private serial runtime"); break; }
@@ -56574,10 +56577,10 @@ public:
                         if (pending->admittedRequest.version == 3 || pending->admittedRequest.version == 5)
                         {
                           const auto& request = pending->admittedRequest;
-                          if (source.contract.primaryBalancerHandoffVersion != 1 ||
-                              approved.contract.primaryBalancerHandoffVersion != 1)
+                          if (!source.contract.supportsRuntimeBPFHandoff(request.runtimeBPFDelta.kind) ||
+                              !approved.contract.supportsRuntimeBPFHandoff(request.runtimeBPFDelta.kind))
                           {
-                            pending->failure.assign("approved releases cannot read the primary balancer handoff"_ctv);
+                            pending->failure.assign("approved releases cannot read the requested runtime BPF handoff"_ctv);
                             return;
                           }
                           uint128_t operationID = 0;
@@ -56585,7 +56588,7 @@ public:
                           if (!prodigyParseCanonicalHex128(request.operationID, operationID) ||
                               !prodigyPreparePrimaryRuntimeBPFHandoff(request, pending->admittedClusterUUID, operationID,
                                   source, approved, *handoff, pending->failure)) return;
-                          pending->primaryBalancerHandoff = std::move(handoff);
+                          pending->runtimeBPFHandoff = std::move(handoff);
                         }
                         else if (!prodigySameClusterRuntimeBPFIdentical(source, approved, &pending->failure)) return;
                         pending->minimumHealthyBrains = approved.contract.minimumHealthyBrains;
@@ -56680,7 +56683,7 @@ public:
                 !prodigyPrimaryRuntimeBPFOperationBinding(admittedUpdateRequestForDispatch, pending->admittedClusterUUID,
                     retryID, retryBinding) || retryBinding != originalBinding)
             {
-              sendFailure("admitted update retry changes the primary balancer operation"_ctv);
+              sendFailure("admitted update retry changes the runtime BPF operation"_ctv);
               break;
             }
           }
@@ -56876,11 +56879,11 @@ public:
             // the first transition. The local successor reconciles the journal
             // at startup, after all worker receipts. A worker failure leaves
             // the Brain's predecessor attached.
-            if (!pending->primaryBalancerHandoff || !thisNeuron ||
-                !thisNeuron->applyApprovedPrimaryBalancerHandoff(*pending->primaryBalancerHandoff,
+            if (!pending->runtimeBPFHandoff || !thisNeuron ||
+                !thisNeuron->applyApprovedPrimaryBalancerHandoff(*pending->runtimeBPFHandoff,
                     handoffFailure, pending->admittedRequest.version == 3))
             {
-              if (handoffFailure.empty()) handoffFailure.assign("primary balancer handoff proof is missing"_ctv);
+              if (handoffFailure.empty()) handoffFailure.assign("runtime BPF handoff proof is missing"_ctv);
               rejectPendingMothershipUpdateArtifact(pending, handoffFailure);
               break;
             }

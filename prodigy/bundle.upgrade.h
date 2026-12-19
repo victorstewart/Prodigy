@@ -5,7 +5,7 @@
 #include <array>
 #include <charconv>
 #include <prodigy/bundle.artifact.h>
-#include <prodigy/mothership/mothership.upgrade.contract.h>
+#include <prodigy/runtime.bpf.delta.h>
 
 class ProdigyApprovedUpgradeBundle {
 public:
@@ -99,16 +99,6 @@ static inline bool prodigyExtractFlatBundleEntryEitherPrefix(const String& bundl
   return prodigyExtractFlatBundleEntry(bundlePath, prefixed, path, maximumBytes, failure, stem);
 }
 
-// Warm exec retains these runtime hooks. Test VDCs can use the development
-// ingress object and retain provider-owned boundary and peer hooks as well.
-inline constexpr const char *prodigyRetainedRuntimeObjects[] = {
-  "balancer.ebpf.o", "host.ingress.router.ebpf.o", "host.egress.router.ebpf.o",
-  "container.ingress.router.ebpf.o", "container.ingress.router.declared.ebpf.o",
-  "container.egress.router.ebpf.o", "container.egress.router.declared.ebpf.o",
-  "host.ingress.router.dev.ebpf.o", "fake_ipv4_boundary_nat.ebpf.o",
-  "vdc_peer_pass.ebpf.o"
-};
-
 using ProdigyRuntimeBundleMembers = std::array<String, std::size(prodigyRetainedRuntimeObjects)>;
 
 static inline bool prodigyListRuntimeBundleMembers(const String& bundle,
@@ -145,83 +135,86 @@ static inline bool prodigyListRuntimeBundleMembers(const String& bundle,
   return valid;
 }
 
-static inline bool prodigyRuntimeBundleMemberDigest(const String& bundle, const String& entry,
-                                                    String& digest, String *failure)
-{
-  String path;
-  if (!prodigyExtractFlatBundleEntry(bundle, entry, path, 64ULL * 1024 * 1024, failure)) return false;
-  const bool hashed = prodigyComputeFileSHA256Hex(path, digest, failure);
-  (void)::unlink(path.c_str());
-  return hashed;
-}
+class ProdigyPreparedPrimaryRuntimeBPFHandoff {
+public:
+  uint128_t clusterUUID = 0;
+  uint128_t operationID = 0;
+  String bindingSHA256, sourceBundleSHA256, targetBundleSHA256, sourceObjectSHA256, targetObjectSHA256;
+  String sourceObjectPath, targetObjectPath;
+  std::vector<ProdigyRuntimeBPFObjectDelta> objects;
+  bool ownsObjectPaths = true;
 
-// Classify the complete retained runtime inventory.  A caller must never
-// infer compatibility from a target-only digest: both approved snapshots are
-// read, every unchanged member is proved equal, and any absent/duplicate or
-// unsupported member stays rejected.
+  bool canRetainObjects() const
+  {
+    return ownsObjectPaths && objects.empty() && sourceObjectPath.empty() && targetObjectPath.empty();
+  }
+
+  ProdigyPreparedPrimaryRuntimeBPFHandoff() = default;
+  ProdigyPreparedPrimaryRuntimeBPFHandoff(const ProdigyPreparedPrimaryRuntimeBPFHandoff&) = delete;
+  ProdigyPreparedPrimaryRuntimeBPFHandoff& operator=(const ProdigyPreparedPrimaryRuntimeBPFHandoff&) = delete;
+  ~ProdigyPreparedPrimaryRuntimeBPFHandoff()
+  {
+    if (ownsObjectPaths)
+      for (auto& object : objects) object.removeExtractedFiles();
+    if (ownsObjectPaths && !sourceObjectPath.empty()) (void)::unlink(sourceObjectPath.c_str());
+    if (ownsObjectPaths && !targetObjectPath.empty()) (void)::unlink(targetObjectPath.c_str());
+  }
+};
+
 static inline bool prodigyClassifySameClusterRuntimeBPFDelta(const ProdigyApprovedUpgradeBundle& source,
                                                               const ProdigyApprovedUpgradeBundle& target,
                                                               ProdigyRuntimeBPFDelta& delta,
-                                                              String *failure = nullptr)
+                                                              String *failure = nullptr,
+                                                              ProdigyPreparedPrimaryRuntimeBPFHandoff *retain = nullptr)
 {
   delta = {};
   if (failure) failure->clear();
+  if (retain && !retain->canRetainObjects())
+  {
+    if (failure) failure->assign("runtime BPF handoff already has object paths"_ctv);
+    return false;
+  }
   ProdigyRuntimeBundleMembers before = {}, after = {};
   if (!prodigyListRuntimeBundleMembers(source.retainedSnapshotPath, before, failure) ||
       !prodigyListRuntimeBundleMembers(target.retainedSnapshotPath, after, failure)) return false;
 
-  bool primaryChanged = false;
-  for (size_t i = 0; i < before.size(); ++i)
+  ProdigyPreparedPrimaryRuntimeBPFHandoff scratch;
+  auto extract = [&](size_t i, bool isTarget, String& path) {
+    const String& entry = isTarget ? after[i] : before[i];
+    if (entry.empty()) return true;
+    // libbpf derives global-data map names from the stem before the first dot.
+    std::string stem(prodigyRetainedRuntimeObjects[i]);
+    stem.resize(stem.find('.'));
+    return prodigyExtractFlatBundleEntry(isTarget ? target.retainedSnapshotPath : source.retainedSnapshotPath,
+        entry, path, prodigyRuntimeBPFObjectSizeLimit, failure, stem.c_str()) && ::chmod(path.c_str(), 0400) == 0;
+  };
+  const bool generalized = source.contract.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects) &&
+      target.contract.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects);
+  const bool compatible = generalized && target.contract.compatibility.dataPlane == MothershipUpgradeCompatibilityState::compatible;
+  if (!prodigyClassifyRuntimeBPFObjectDeltas(extract, true, compatible, !generalized, scratch.objects, delta, failure)) return false;
+  if (retain && delta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer)
   {
-    if (before[i].empty() && after[i].empty()) continue;
-    if (before[i].empty() || after[i].empty())
-    {
-      if (failure)
-      {
-        failure->assign("same-cluster runtime BPF member is missing from one bundle: "_ctv);
-        failure->append(prodigyRetainedRuntimeObjects[i]);
-      }
-      return false;
-    }
-    String sourceDigest = {}, targetDigest = {};
-    if (!prodigyRuntimeBundleMemberDigest(source.retainedSnapshotPath, before[i], sourceDigest, failure) ||
-        !prodigyRuntimeBundleMemberDigest(target.retainedSnapshotPath, after[i], targetDigest, failure)) return false;
-    if (sourceDigest == targetDigest) continue;
-    if (i != 0 || primaryChanged)
-    {
-      if (failure)
-      {
-        failure->assign("same-cluster runtime BPF delta is unsupported: "_ctv);
-        failure->append(prodigyRetainedRuntimeObjects[i]);
-      }
-      return false;
-    }
-    primaryChanged = true;
-    delta.kind = ProdigyRuntimeBPFDeltaClass::primaryBalancer;
-    delta.sourceSHA256 = std::move(sourceDigest);
-    delta.targetSHA256 = std::move(targetDigest);
+    retain->sourceObjectPath = std::move(scratch.objects.front().sourcePath);
+    retain->targetObjectPath = std::move(scratch.objects.front().targetPath);
+    scratch.objects.clear();
   }
-  if (primaryChanged &&
-      (!prodigyIsSHA256HexDigest(delta.sourceSHA256) || !prodigyIsSHA256HexDigest(delta.targetSHA256)))
-  {
-    delta = {};
-    if (failure) failure->assign("primary balancer runtime delta digest is invalid"_ctv);
-    return false;
-  }
+  else if (retain) retain->objects.swap(scratch.objects);
   return true;
 }
 
-// The byte-identity guard delegates to the classifier above. There is exactly
-// one archive inventory/digest parser for ordinary and exception paths.
 static inline bool prodigySameClusterRuntimeBPFIdentical(const ProdigyApprovedUpgradeBundle& source,
                                                          const ProdigyApprovedUpgradeBundle& target,
                                                          String *failure = nullptr)
 {
   ProdigyRuntimeBPFDelta delta = {};
-  if (!prodigyClassifySameClusterRuntimeBPFDelta(source, target, delta, failure)) return false;
+  ProdigyPreparedPrimaryRuntimeBPFHandoff prepared;
+  if (!prodigyClassifySameClusterRuntimeBPFDelta(source, target, delta, failure, &prepared)) return false;
   if (delta.empty()) return true;
   if (failure)
-    failure->assign("same-cluster warm upgrade would retain a different runtime BPF object: balancer.ebpf.o; use a fresh cluster deployment"_ctv);
+  {
+    failure->assign("same-cluster warm upgrade would retain a different runtime BPF object: "_ctv);
+    failure->append(prepared.objects.empty() ? "balancer.ebpf.o" : prepared.objects.front().object.c_str());
+  }
   return false;
 }
 
@@ -238,11 +231,14 @@ static inline bool prodigyPrimaryRuntimeBPFOperationBinding(const ProdigyAdmitte
       clusterUUID == 0 || operationID == 0 || canonicalOperationID != request.operationID ||
       !prodigyIsSHA256HexDigest(request.sourceBundleSHA256) || !prodigyIsSHA256HexDigest(request.targetBundleSHA256) ||
       !prodigyIsSHA256HexDigest(request.targetContractSHA256) || request.sourceBundleSHA256 == request.targetBundleSHA256 ||
-      delta.kind != ProdigyRuntimeBPFDeltaClass::primaryBalancer || !prodigyIsSHA256HexDigest(delta.sourceSHA256) ||
+      (delta.kind != ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
+       delta.kind != ProdigyRuntimeBPFDeltaClass::runtimeObjects) || !prodigyIsSHA256HexDigest(delta.sourceSHA256) ||
       !prodigyIsSHA256HexDigest(delta.targetSHA256) || delta.sourceSHA256 == delta.targetSHA256) return false;
 
   String canonical = {};
-  canonical.assign("prodigy.primary-balancer-handoff.v1\n"_ctv);
+  if (delta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects)
+    canonical.assign("prodigy.runtime-objects-handoff.v1\n"_ctv);
+  else canonical.assign("prodigy.primary-balancer-handoff.v1\n"_ctv);
   mothershipUpgradeAppendUUID(canonical, clusterUUID);
   mothershipUpgradeAppendUUID(canonical, operationID);
   mothershipUpgradeAppendField(canonical, request.sourceBundleSHA256);
@@ -253,58 +249,62 @@ static inline bool prodigyPrimaryRuntimeBPFOperationBinding(const ProdigyAdmitte
   return prodigyComputeSHA256Hex(canonical, binding, nullptr);
 }
 
-class ProdigyPreparedPrimaryRuntimeBPFHandoff {
-public:
-  uint128_t operationID = 0;
-  String bindingSHA256, sourceBundleSHA256, targetBundleSHA256, sourceObjectSHA256, targetObjectSHA256;
-  String sourceObjectPath, targetObjectPath;
-  bool ownsObjectPaths = true;
-
-  ProdigyPreparedPrimaryRuntimeBPFHandoff() = default;
-  ProdigyPreparedPrimaryRuntimeBPFHandoff(const ProdigyPreparedPrimaryRuntimeBPFHandoff&) = delete;
-  ProdigyPreparedPrimaryRuntimeBPFHandoff& operator=(const ProdigyPreparedPrimaryRuntimeBPFHandoff&) = delete;
-  ~ProdigyPreparedPrimaryRuntimeBPFHandoff()
-  {
-    if (ownsObjectPaths && !sourceObjectPath.empty()) (void)::unlink(sourceObjectPath.c_str());
-    if (ownsObjectPaths && !targetObjectPath.empty()) (void)::unlink(targetObjectPath.c_str());
-  }
-};
-
 static inline bool prodigyPreparePrimaryRuntimeBPFHandoff(
     const ProdigyAdmittedUpdateRequest& request, uint128_t clusterUUID, uint128_t operationID,
     const ProdigyApprovedUpgradeBundle& source, const ProdigyApprovedUpgradeBundle& target,
     ProdigyPreparedPrimaryRuntimeBPFHandoff& prepared, String& failure)
 {
   ProdigyRuntimeBPFDelta actual = {};
-  if (!prepared.sourceObjectPath.empty() || !prepared.targetObjectPath.empty() ||
-      !prodigyPrimaryRuntimeBPFOperationBinding(request, clusterUUID, operationID, prepared.bindingSHA256) ||
+  if (!prodigyPrimaryRuntimeBPFOperationBinding(request, clusterUUID, operationID, prepared.bindingSHA256) ||
       request.sourceBundleSHA256 != source.bundleSHA256 || request.targetBundleSHA256 != target.bundleSHA256 ||
       request.targetContractSHA256 != target.contract.contractSHA256 ||
       !source.verifyRetainedSnapshot(&failure) || !target.verifyRetainedSnapshot(&failure) ||
-      !prodigyClassifySameClusterRuntimeBPFDelta(source, target, actual, &failure) ||
+      !prodigyClassifySameClusterRuntimeBPFDelta(source, target, actual, &failure, &prepared) ||
       actual.kind != request.runtimeBPFDelta.kind || actual.sourceSHA256 != request.runtimeBPFDelta.sourceSHA256 ||
       actual.targetSHA256 != request.runtimeBPFDelta.targetSHA256)
   {
-    if (failure.empty()) failure.assign("approved primary balancer operation identity differs"_ctv);
+    if (failure.empty()) failure.assign("approved runtime BPF operation identity differs"_ctv);
     return false;
   }
-  auto extract = [&](const ProdigyApprovedUpgradeBundle& bundle, const String& expected, String& path) {
-    String digest;
-    // libbpf derives global-data map names from the basename before the
-    // first dot. Both temporary files must retain the installed "balancer" stem.
-    return prodigyExtractFlatBundleEntryEitherPrefix(bundle.retainedSnapshotPath, "balancer.ebpf.o"_ctv,
-        path, 64ULL * 1024 * 1024, &failure, "balancer") &&
-        prodigyComputeFileSHA256Hex(path, digest, &failure) && digest == expected && ::chmod(path.c_str(), 0400) == 0;
-  };
-  if (!extract(source, actual.sourceSHA256, prepared.sourceObjectPath) ||
-      !extract(target, actual.targetSHA256, prepared.targetObjectPath))
-  {
-    if (failure.empty()) failure.assign("approved primary balancer object could not be retained"_ctv);
-    return false;
-  }
+  prepared.clusterUUID = clusterUUID;
   prepared.operationID = operationID;
   prepared.sourceBundleSHA256 = source.bundleSHA256;
   prepared.targetBundleSHA256 = target.bundleSHA256;
+  prepared.sourceObjectSHA256 = actual.sourceSHA256;
+  prepared.targetObjectSHA256 = actual.targetSHA256;
+  return true;
+}
+
+// The staged proof already checked both contracts. Recompute its inventory
+// against the installed and staged roots before using any borrowed path.
+static inline bool prodigyPrepareInstalledRuntimeBPFObjects(
+    const ProdigyRuntimeBPFDelta& expected, const String& sourceRoot, const String& stageRoot,
+    ProdigyPreparedPrimaryRuntimeBPFHandoff& prepared, String& failure)
+{
+  failure.clear();
+  auto installed = [&](size_t i, bool isTarget, String& path) {
+    path = isTarget ? stageRoot : sourceRoot;
+    path.append('/');
+    path.append(prodigyRetainedRuntimeObjects[i]);
+    struct stat metadata = {};
+    if (::lstat(path.c_str(), &metadata) == 0) return S_ISREG(metadata.st_mode);
+    if (errno != ENOENT) return false;
+    path.clear();
+    return true;
+  };
+  ProdigyRuntimeBPFDelta actual = {};
+  std::vector<ProdigyRuntimeBPFObjectDelta> objects;
+  if (expected.kind != ProdigyRuntimeBPFDeltaClass::runtimeObjects || sourceRoot.empty() || stageRoot.empty() ||
+      !prepared.canRetainObjects() ||
+      !prodigyClassifyRuntimeBPFObjectDeltas(installed, false, true, false, objects, actual, &failure) ||
+      actual.kind != expected.kind || actual.sourceSHA256 != expected.sourceSHA256 ||
+      actual.targetSHA256 != expected.targetSHA256)
+  {
+    if (failure.empty()) failure.assign("installed runtime BPF inventory differs from staged proof"_ctv);
+    return false;
+  }
+  prepared.ownsObjectPaths = false;
+  prepared.objects.swap(objects);
   prepared.sourceObjectSHA256 = actual.sourceSHA256;
   prepared.targetObjectSHA256 = actual.targetSHA256;
   return true;

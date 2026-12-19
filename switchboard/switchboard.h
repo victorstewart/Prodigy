@@ -577,6 +577,7 @@ public:
 
 class Switchboard {
   friend class SwitchboardRingTestAccess;
+  friend struct SwitchboardRuntimeBPFInventory;
 public:
   // Carried only across an authorized exec of the same Neuron.  The successor
   // must re-read every map and binding before it can reuse an owner generation.
@@ -3477,10 +3478,31 @@ public:
     requestRuntimeRoutingReconciliation();
   }
 
+  // This single TCX link shares the primary host ingress program, but has
+  // no egress counterpart. Retain the link itself across exec, just as for
+  // the primary pair. Its program can change through link-update CAS.
+  static String additionalIngressLinkPin(uint32_t ifindex)
+  {
+    String path;
+    path.snprintf<"/sys/fs/bpf/prodigy_additional_ingress_{itoa}"_ctv>(ifindex);
+    return path;
+  }
+
   void detachAdditionalIngress(void)
   {
     if (additionalIngressTCXLink >= 0)
     {
+      String path = additionalIngressLinkPin(additionalIngressIfidx);
+      const int pinned = bpf_obj_get(path.c_str());
+      if (pinned >= 0)
+      {
+        uint32_t ownedID = 0, pinnedID = 0;
+        if (tcxLinkMatches(additionalIngressTCXLink, additionalIngressIfidx, BPF_TCX_INGRESS, additionalIngressTCXProgramID, &ownedID) &&
+            tcxLinkMatches(pinned, additionalIngressIfidx, BPF_TCX_INGRESS, additionalIngressTCXProgramID, &pinnedID) &&
+            ownedID == pinnedID)
+          (void)::unlink(path.c_str());
+        ::close(pinned);
+      }
       (void)bpf_link_detach(additionalIngressTCXLink);
       ::close(additionalIngressTCXLink);
       additionalIngressTCXLink = -1;
@@ -3910,8 +3932,49 @@ public:
       if (failureReport) failureReport->assign("additional ingress routing programs unavailable"_ctv);
       return false;
     }
+    if (additionalIngressEth && (additionalIngressEth != &ingress || additionalIngressIfidx != ingress.ifidx))
+      detachAdditionalIngress();
+    String path = additionalIngressLinkPin(ingress.ifidx);
+    bool adopted = false;
+    if (additionalIngressTCXLink < 0)
+    {
+      const int pinned = bpf_obj_get(path.c_str());
+      if (pinned >= 0)
+      {
+        const uint32_t desired = kernelProgramID(ingressProgram);
+        if (!desired || !tcxLinkMatches(pinned, ingress.ifidx, BPF_TCX_INGRESS, desired))
+        {
+          ::close(pinned);
+          if (failureReport) failureReport->assign("additional ingress retained link identity mismatch"_ctv);
+          return false;
+        }
+        additionalIngressTCXLink = pinned;
+        additionalIngressTCXProgramID = desired;
+        adopted = true;
+      }
+      else if (errno != ENOENT)
+      {
+        if (failureReport) failureReport->assign("cannot inspect additional ingress retained link"_ctv);
+        return false;
+      }
+    }
+    const bool created = additionalIngressTCXLink < 0;
     if (!configureAdditionalIngressHooks(ingress, bpf_router->prog_fd, ingressProgram->prog_fd, failureReport))
+    {
+      if (adopted)
+      {
+        ::close(additionalIngressTCXLink);
+        additionalIngressTCXLink = -1;
+        additionalIngressTCXProgramID = 0;
+      }
       return false;
+    }
+    if (created && bpf_obj_pin(additionalIngressTCXLink, path.c_str()) != 0)
+    {
+      detachAdditionalIngress();
+      if (failureReport) failureReport->assign("cannot retain additional ingress TCX link"_ctv);
+      return false;
+    }
     requestRuntimeRoutingReconciliation();
     return true;
   }

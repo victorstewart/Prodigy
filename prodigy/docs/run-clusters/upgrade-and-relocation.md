@@ -107,6 +107,32 @@ replicate an application, or retire a source. A contract that could only be
 satisfied by moving workloads into a separate cluster is not an executable route:
 Prodigy does not migrate workloads between clusters.
 
+## Retained runtime BPF programs
+
+A warm upgrade can change Neuron-owned programs in two isolated test
+configurations. One is an empty single-machine cluster. The other has one
+Brain and a verified set of private workloads on a serial worker rollout.
+Both exclude the fake public IPv4 boundary. The public serial release gate
+below still requires identical runtime objects.
+
+Both bundles must advertise `runtimeBPFHandoffVersion` 1 for the general
+handoff. The target must declare a compatible data plane. Mothership binds
+the complete source and target runtime inventories to the operation. Brain
+and the staged worker each verify those identities. Older receivers retain
+the existing balancer-only path when both support it.
+
+Neuron inventories the XDP, TCX and netkit attachments, pins each program
+pair, then records the operation in `/var/lib/prodigy/runtime-bpf-handoff.v2`.
+The installed bundle selects the direction of recovery. Each exchange
+requires the expected live program and a successful readback. Leave the
+journal and pins in place after an interrupted operation. The next admission
+retires a verified handoff after checking the active programs.
+
+Unchanged maps retain their kernel identities. New private maps start empty.
+Compatible changes to private maps that programs can only read are copied
+again after a staged userspace writer exits. Changes to shared layouts,
+program-writable map layouts and provider-owned objects are refused.
+
 ## Serial-upgrade release gate
 
 This gate is permanent. Mothership accepts a `same-cluster-rollout` target only
@@ -145,8 +171,8 @@ while running its own operations:
 - `upgradeRolloutReport` observed typed rollout receipts and cluster completion.
 
 At sealing, Mothership observes the provider runtimes and container set again
-and reads each machine's primary balancer handoff journal from its
-provider-owned `/var/lib`.
+and checks each machine's runtime BPF and legacy balancer journals under
+its provider-owned `/var/lib/prodigy`.
 
 The harness schedules these operations and never reads or edits the journals.
 
@@ -178,7 +204,7 @@ A case passes only if all of the following hold:
   time and namespaces, now running the target executable. Only the crashed
   coordinator may restart, inside its namespaces.
 - The original container set is still running, except in `controller-crash`.
-- With an admitted balancer delta, every machine's handoff is `verified` or
+- With an admitted BPF delta, every machine's matching handoff is `verified` or
   `committed` for this operation. Without one, no machine holds this
   operation's handoff or an unfinished one.
 

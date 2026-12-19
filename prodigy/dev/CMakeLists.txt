@@ -1328,6 +1328,12 @@ add_custom_command(OUTPUT "${TCX_HANDOFF_FIXTURE}"
                            ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c -o "${TCX_HANDOFF_FIXTURE}"
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c)
 add_custom_target(tcx_handoff_fixture DEPENDS "${TCX_HANDOFF_FIXTURE}")
+set(TCX_NEXT_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/tcx_handoff_fixture.next.ebpf.o")
+add_custom_command(OUTPUT "${TCX_NEXT_FIXTURE}"
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DHANDOFF_NEXT=1 -c
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c -o "${TCX_NEXT_FIXTURE}"
+                   DEPENDS "${TCX_HANDOFF_FIXTURE}" ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c)
+add_custom_target(tcx_next_fixture DEPENDS "${TCX_NEXT_FIXTURE}")
 add_dependencies(prodigy_switchboard_host_tcx_retention_unit tcx_handoff_fixture)
 
 set(RUNTIME_BPF_LAYOUT_FIXTURES)
@@ -1343,7 +1349,20 @@ endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
 add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
 add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
-add_dependencies(prodigy_runtime_bpf_attach_unit tcx_handoff_fixture runtime_bpf_layout_fixtures)
+# Reproduce a live change in the real ingress program and its debug maps.
+math(EXPR NEXT_INGRESS_DEBUG "1 - ${PRODIGY_DEBUG_VALUE}")
+set(NEXT_INGRESS "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/container.ingress.router.ebpf.o")
+add_custom_command(OUTPUT "${NEXT_INGRESS}"
+                   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS}
+                           -UPRODIGY_DEBUG -DPRODIGY_DEBUG=${NEXT_INGRESS_DEBUG}
+                           -MMD -MF "${NEXT_INGRESS}.d" -c ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c -o "${NEXT_INGRESS}"
+                   DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c
+                   DEPFILE "${NEXT_INGRESS}.d")
+add_custom_target(runtime_bpf_next_ingress DEPENDS "${NEXT_INGRESS}")
+add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_layout_fixtures runtime_bpf_next_ingress
+   balancer_router host_ingress_router host_egress_router host_ingress_router_dev
+   container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 if(PROJECT_ENABLE_TESTS)
    add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
    add_test(NAME prodigy_runtime_bpf_delta_unit COMMAND prodigy_runtime_bpf_delta_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})

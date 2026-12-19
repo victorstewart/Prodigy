@@ -92,11 +92,12 @@ Implemented owners:
   or heartbeat timeout lies on that path, so the successor's rebind delay is
   the only interval with no listening master. The fault cases record their
   interval without this bound.
-- The seal reads each machine's `primary-balancer-handoff.v1` journal from
-  the provider-owned `/var/lib`. With an admitted balancer delta, every
-  machine must be `verified` or `committed` for this operation and target.
-  Without one, no machine may hold this operation's journal or an
-  unfinished handoff.
+- The seal checks `primary-balancer-handoff.v1` and `runtime-bpf-handoff.v2`
+  in each machine's provider-owned `/var/lib/prodigy`. An admitted change
+  requires the matching journal to be `verified` or `committed` for this
+  operation and target on every machine. The public three-Brain case
+  requires identical runtime objects, so an unfinished handoff or a journal
+  for this operation fails qualification.
 - Mixed-version peer observation fails closed. Storage evidence travels only
   in request version 3 (`ProdigyUpgradeAdmissionPeerResponse`). An older peer
   ignores that request, so the observation stays incomplete. A report older

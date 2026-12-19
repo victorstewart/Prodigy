@@ -30,6 +30,10 @@
 #include <linux/if_packet.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <linux/magic.h>
+#include <sys/statfs.h>
+#include <sys/utsname.h>
+#include <string_view>
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +41,39 @@
 #include <memory>
 
 namespace {
+
+// Refuse direct execution in the guest's own namespaces even if all four
+// authorization variables are present. Read the guest view through PID 1.
+bool isolatedAppleGuest()
+{
+  auto matches = [](const char *key, std::string_view expected) {
+    const char *value = std::getenv(key);
+    return value && !expected.empty() && value == expected;
+  };
+  struct utsname system = {};
+  std::error_code error;
+  if (::geteuid() || ::uname(&system) != 0 || std::string_view(system.machine) != "aarch64" ||
+      std::string_view(system.release) != "7.1.3-appledev" ||
+      !matches("PRODIGY_DEV_TEST_BOUNDARY", "apple-container") ||
+      !matches("PRODIGY_DEV_APPLE_CONTAINER_ID", system.nodename) ||
+      !matches("PRODIGY_DEV_ALLOW_BPF_ATTACH", "1") || !matches("PRODIGY_BPF_AUTHORIZATION", "guest-only") ||
+      std::filesystem::read_symlink("/proc/1/exe", error) != "/.cz-init" || error)
+    return false;
+
+  auto distinct = [](const char *local, const char *guest) {
+    struct stat a = {}, b = {};
+    return ::stat(local, &a) == 0 && ::stat(guest, &b) == 0 && a.st_dev == b.st_dev && a.st_ino != b.st_ino;
+  };
+  struct stat local = {}, guest = {};
+  struct statfs filesystem = {};
+  String digest = {};
+  return distinct("/proc/self/ns/net", "/proc/1/ns/net") && distinct("/proc/self/ns/mnt", "/proc/1/ns/mnt") &&
+         ::statfs("/sys/fs/bpf", &filesystem) == 0 && filesystem.f_type == BPF_FS_MAGIC &&
+         ::stat("/sys/fs/bpf", &local) == 0 && ::stat("/proc/1/root/sys/fs/bpf", &guest) == 0 &&
+         local.st_dev != guest.st_dev && std::filesystem::is_empty("/sys/fs/bpf", error) && !error &&
+         prodigyComputeFileSHA256Hex(String("/sys/kernel/notes"), digest) &&
+         digest == "3759f7b906d6948f7f75cb98eb89795d8f253059f3a4fdbc7714e61b9efd55ba"_ctv;
+}
 
 unsigned failures = 0;
 
@@ -270,10 +307,148 @@ void testSuccessorFromLivePredecessor(const char *v0, const char *v1)
   expect(wrong == 0, "every_entry_converts_with_late_writes_and_defaults");
 }
 
+void testPinnedTransaction(const std::filesystem::path& path, const ProdigyRuntimeBPFHandoffJournal& original,
+                           int counter, uint32_t from, uint32_t to)
+{
+  using namespace ProdigyRuntimeBPFUpgrade;
+  Prepared prepared;
+  prepared.ownsObjectPaths = false;
+  prepared.clusterUUID = original.clusterUUID;
+  prepared.operationID = original.operationID;
+  prepared.bindingSHA256 = original.operationBindingSHA256;
+  prepared.sourceBundleSHA256 = original.sourceBundleSHA256;
+  prepared.targetBundleSHA256 = original.targetBundleSHA256;
+  auto& delta = prepared.objects.emplace_back();
+  delta.object = prodigyRetainedRuntimeObjects[1];
+  delta.convertsState = true;
+  delta.sourcePath.assign(path.c_str());
+  delta.targetPath.assign((path.parent_path() / "tcx_handoff_fixture.next.ebpf.o").c_str());
+  BPFProgram owner;
+  auto hook = original.hooks[1];
+  hook.phase = ProdigyRuntimeBPFHookPhase::prepared;
+  hook.successorProgramID = 0;
+  String failure;
+  Journal journal;
+  const bool ready = prodigyComputeFileSHA256Hex(delta.sourcePath, delta.sourceSHA256) &&
+      prodigyComputeFileSHA256Hex(delta.targetPath, delta.targetSHA256) &&
+      owner.loadPreattached(BPF_TCX_INGRESS, int(to), hook.predecessorProgramID, delta.sourcePath) &&
+      prepare(prepared, {{hook, "before", &owner}}, journal, failure) && pinsCurrent(journal, failure);
+  expect(ready, "production_preparation_pins_both_programs_with_a_new_private_map");
+  if (!ready)
+  {
+    std::printf("  %s\n", failure.c_str());
+    return;
+  }
+  const auto orphan = "/sys/fs/bpf/" + directory(0xfeed);
+  expect(::mkdir(orphan.c_str(), 0700) == 0 &&
+             bpf_obj_pin(owner.prog_fd, pinPath(0xfeed, hook.predecessorProgramID).c_str()) == 0 &&
+             sweep(journal.operationID, failure) && !std::filesystem::exists(orphan) && pinsCurrent(journal, failure),
+         "restart_sweeps_only_orphaned_pins");
+  char name[] = "/tmp/runtime-bpf-attach-unit.XXXXXX";
+  int fd = ::mkstemp(name);
+  String record(name);
+  if (fd >= 0) ::close(fd);
+  Kernel kernel;
+  kernel.persistJournal = [&](const Journal& next, String& report) { return Store::persist(record, next, report); };
+  // Model process death between a successful exchange and its journal update.
+  bool found = false;
+  Journal recovered;
+  int policy = -1;
+  owner.openMap("handoff_policy"_ctv, [&](int map) { policy = map; });
+  uint32_t key = 0, value = 5;
+  const uint32_t stagedID = journal.hooks[0].successorProgramID;
+  expect(fd >= 0 && Store::persist(record, journal, failure) &&
+             bpf_map_update_elem(policy, &key, &value, BPF_ANY) == 0 &&
+             Store::load(record, journal, found, failure) && found &&
+             refreshPrepared(journal, [&](uint8_t) { return delta.targetPath; }, failure) &&
+             journal.hooks[0].successorProgramID != stagedID && pinsCurrent(journal, failure),
+         "staged_policy_is_refreshed_after_the_last_writer_stops");
+  const auto& live = journal.hooks[0];
+  journal.phase = Phase::applying;
+  expect(fd >= 0 && Store::persist(record, journal, failure) &&
+             kernel.exchange(live, live.predecessorProgramID, live.successorProgramID) &&
+             Store::load(record, recovered, found, failure) && found && pinsCurrent(recovered, failure) &&
+             prodigyRecoverRuntimeBPFHandoff(recovered, true, kernel, failure) == Outcome::successor &&
+             markedFrameDelta(counter, from, to) == 18,
+         "restart_after_unrecorded_exchange_keeps_the_live_counter");
+  expect(Store::load(record, recovered, found, failure) && found && recovered.phase == Phase::verified &&
+             prodigyRecoverRuntimeBPFHandoff(recovered, false, kernel, failure) == Outcome::predecessor &&
+             markedFrameDelta(counter, from, to) == 16,
+         "durable_rollback_restores_the_prior_program_and_counter");
+  expect(fd >= 0 && Store::remove(record, failure) && sweep(0, failure) &&
+             std::filesystem::is_empty("/sys/fs/bpf"), "retirement_releases_all_program_pins");
+  if (!failure.empty()) std::printf("  %s\n", failure.c_str());
+}
+
+void testRuntimeObjects(const std::filesystem::path& root)
+{
+  constexpr const char *names[] = {"bal_ingress", "host_ingress", "host_egress", "ct_ingress",
+                                   "ct_ingress", "ct_egress", "ct_egress", "host_ingress"};
+  static_assert(std::size(names) == ProdigyRuntimeBPFHandoffMaximumObjects);
+  for (size_t i = 0; i < std::size(names); ++i)
+  {
+    String path((root / prodigyRetainedRuntimeObjects[i]).c_str());
+    std::string reason;
+    std::vector<ProdigyBPFMapLayout> layouts;
+    BPFProgram predecessor;
+    bool ok = prodigyReadBPFObjectMapLayouts(path.c_str(), layouts, reason) && !layouts.empty();
+    String target(path);
+    if (i == 3)
+    {
+      target.assign((root / "test-fixtures" / prodigyRetainedRuntimeObjects[i]).c_str());
+      std::vector<ProdigyRuntimeBPFObjectDelta> changes;
+      ProdigyRuntimeBPFDelta delta;
+      String failure;
+      auto resolve = [&](size_t index, bool successor, String& result) {
+        if (index == i) result = successor ? target : path;
+        return true;
+      };
+      ok = ok && prodigyClassifyRuntimeBPFObjectDeltas(resolve, false, true, false, changes, delta, &failure) &&
+           delta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects && changes.size() == 1 && !changes[0].convertsState;
+      expect(ok, "real_container_ingress_debug_change_is_admitted");
+      if (!ok) std::printf("  %s\n", failure.c_str());
+    }
+    for (const char *entry : {names[i], (i == 5 || i == 6) ? "ct_link_ingress" : nullptr})
+    {
+      if (!entry || !ok) break;
+      SwitchboardRuntimeBPFSuccessor next;
+      ok = predecessor.load(path, String(entry), [](bpf_object *obj, Vector<int>&) {
+             switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+           }) &&
+           switchboardLoadRuntimeBPFSuccessor(target, String(entry), predecessor.prog_fd,
+                                             prodigyRuntimeBPFSharedMaps, next, reason) &&
+           next.converted.empty() && next.programID() != programID(predecessor.prog_fd);
+      if (!ok) break;
+      // Compare only maps the selected predecessor program actually uses.
+      for (int oldFD : next.predecessorMapFDs)
+      {
+        bpf_map_info info = {};
+        __u32 bytes = sizeof(info);
+        if (bpf_map_get_info_by_fd(oldFD, &info, &bytes) != 0) { ok = false; break; }
+        auto *map = bpf_object__find_map_by_name(next.program->obj, info.name);
+        if (!map && i == 3 && (!std::strcmp(info.name, "pkt_counter") || !std::strcmp(info.name, "packet_map"))) continue;
+        if (!map || switchboardKernelMapID(bpf_map__fd(map)) != info.id)
+        {
+          reason = std::string("lost map identity: ") + info.name;
+          ok = false;
+          break;
+        }
+      }
+    }
+    expect(ok, prodigyRetainedRuntimeObjects[i]);
+    if (!ok) std::printf("  %s\n", reason.c_str());
+  }
+}
+
 } // namespace
 
 int main(void)
 {
+  if (!isolatedAppleGuest())
+  {
+    std::fprintf(stderr, "FAIL: run prodigy_runtime_bpf_attach_unit.sh in the verified Apple guest\n");
+    return 1;
+  }
   if (std::system("set -e; ip link set lo up; ip link add rb0 type veth peer name rb1; ip link set rb0 up; ip link set rb1 up; "
                   "ip link add nk0 type netkit peer name nk1; ip link set nk0 up; ip link set nk1 up") != 0)
   {
@@ -310,12 +485,15 @@ int main(void)
   expect(attached, "predecessors_attach_to_every_hook_kind");
 
   ProdigyRuntimeBPFHandoffJournal journal = {};
+  journal.clusterUUID = 0xc1;
   journal.operationID = 0x71;
   journal.operationBindingSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   journal.sourceBundleSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
   journal.targetBundleSHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
   auto hook = [&](uint8_t object, ProdigyRuntimeBPFAttachKind kind, uint32_t ifindex, const char *from, const char *to) {
-    journal.hooks.push_back({object, kind, ifindex, 0, programID(fd(from)), programID(fd(to))});
+    journal.objects.push_back({object, journal.sourceBundleSHA256, journal.targetBundleSHA256});
+    const uint128_t containerUUID = ifindex == netkit ? 0x77 : 0;
+    journal.hooks.push_back({object, kind, ifindex, containerUUID, programID(fd(from)), programID(fd(to))});
   };
   hook(0, ProdigyRuntimeBPFAttachKind::xdp, veth, "xdp_before", "xdp_after");
   hook(1, ProdigyRuntimeBPFAttachKind::tcxIngress, veth, "before", "after");
@@ -362,10 +540,27 @@ int main(void)
   for (const auto& each : journal.hooks) holdsPredecessors = holdsPredecessors && backend.attached(each) == each.predecessorProgramID;
   expect(holdsPredecessors && markedFrameDelta(counterFD, vethPeer, veth) == 11, "predecessors_run_again_after_rollback");
 
+  testPinnedTransaction(path, journal, counterFD, vethPeer, veth);
+
+  // A live device with no program must stop recovery. Only ENODEV
+  // after deleting the pair lets the two container hooks close.
+  expect(bpf_prog_detach_opts(fd("primary_before"), int(netkit), BPF_NETKIT_PRIMARY, nullptr) == 0 &&
+             if_nametoindex("nk0") == netkit && backend.attached(journal.hooks[3]) == ProdigyRuntimeBPFHookUnreadable &&
+             prodigyRecoverRuntimeBPFHandoff(recovered, false, backend, failure) == ProdigyRuntimeBPFHandoffOutcome::failed,
+         "detached_program_on_a_live_device_blocks_recovery");
+  failure.clear();
+  expect(std::system("ip link delete nk0") == 0 && if_nametoindex("nk0") == 0 &&
+             backend.attached(journal.hooks[3]) == 0 && backend.attached(journal.hooks[4]) == 0 &&
+             prodigyRecoverRuntimeBPFHandoff(recovered, false, backend, failure) == ProdigyRuntimeBPFHandoffOutcome::predecessor &&
+             recovered.hooks[3].phase == ProdigyRuntimeBPFHookPhase::closed &&
+             recovered.hooks[4].phase == ProdigyRuntimeBPFHookPhase::closed,
+         "gone_container_device_closes_both_hooks");
+
   bpf_link__destroy(egress);
   bpf_link__destroy(ingress);
 
   const auto fixtures = path.parent_path();
+  testRuntimeObjects(fixtures.parent_path());
   testStateCopyUnderLoad((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),
                          (fixtures / "runtime_bpf_layout_fixture.v1.ebpf.o").c_str());
   testSuccessorFromLivePredecessor((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),

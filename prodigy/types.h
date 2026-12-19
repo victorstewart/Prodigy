@@ -8169,6 +8169,7 @@ static void serialize(S&& serializer, ProdigyUpgradeAdmissionPeerResponse& respo
 enum class ProdigyRuntimeBPFDeltaClass : uint8_t {
   none = 0,
   primaryBalancer = 1,
+  runtimeObjects = 2, // digests cover the complete named inventory on each side
 };
 
 struct ProdigyRuntimeBPFDelta {

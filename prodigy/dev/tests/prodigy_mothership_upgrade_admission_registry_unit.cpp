@@ -124,8 +124,23 @@ int main(void)
   balancerAdmission.runtimeBPFDelta.targetSHA256 = digest('3');
   assert(registry.recordUpgradeAdmission(balancerAdmission, recorded, resumed, &failure) && !resumed);
   assert(registry.loadUpgradeAdmission(balancerAdmission.clusterUUID, balancerAdmission.operationID, loaded, &failure));
-  assert(loaded.primaryBalancerHandoff() && loaded.runtimeBPFDelta.targetSHA256 == digest('3'));
+  assert(loaded.runtimeBPFHandoff() && loaded.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
+         loaded.runtimeBPFDelta.targetSHA256 == digest('3'));
   assert(registry.recordUpgradeAdmission(balancerAdmission, recorded, resumed, &failure) && resumed);
+  auto runtimeAdmission = balancerAdmission;
+  runtimeAdmission.runtimeBPFDelta.kind = ProdigyRuntimeBPFDeltaClass::runtimeObjects;
+  assert(!registry.recordUpgradeAdmission(runtimeAdmission, recorded, resumed, &failure));
+  runtimeAdmission.operationID = uint128_t(0xB26);
+  assert(registry.recordUpgradeAdmission(runtimeAdmission, recorded, resumed, &failure) && !resumed);
+  assert(registry.loadUpgradeAdmission(runtimeAdmission.clusterUUID, runtimeAdmission.operationID, loaded, &failure));
+  assert(loaded.runtimeBPFHandoff() && loaded.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects &&
+         loaded.runtimeBPFDelta.sourceSHA256 == digest('2') && loaded.runtimeBPFDelta.targetSHA256 == digest('3'));
+  assert(registry.recordUpgradeAdmission(runtimeAdmission, recorded, resumed, &failure) && resumed);
+  std::swap(runtimeAdmission.runtimeBPFDelta.sourceSHA256, runtimeAdmission.runtimeBPFDelta.targetSHA256);
+  assert(!registry.recordUpgradeAdmission(runtimeAdmission, recorded, resumed, &failure));
+  runtimeAdmission.operationID = uint128_t(0xB27);
+  runtimeAdmission.runtimeBPFDelta.kind = static_cast<ProdigyRuntimeBPFDeltaClass>(3);
+  assert(!registry.recordUpgradeAdmission(runtimeAdmission, recorded, resumed, &failure));
   balancerAdmission.runtimeBPFDelta.targetSHA256 = digest('4');
   assert(!registry.recordUpgradeAdmission(balancerAdmission, recorded, resumed, &failure));
   balancerAdmission.version = 4;

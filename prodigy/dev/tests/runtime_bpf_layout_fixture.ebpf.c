@@ -49,6 +49,7 @@ struct {
 #else
   __uint(type, BPF_MAP_TYPE_HASH);
 #endif
+  __uint(map_flags, BPF_F_RDONLY_PROG);
   __type(key, struct fixture_key);
   __type(value, struct fixture_flow);
 #if LAYOUT_VARIANT == 1

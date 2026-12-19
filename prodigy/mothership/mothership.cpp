@@ -45,6 +45,7 @@
 #include <prodigy/upgrade.qualification.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/containerstore.h>
+#include <prodigy/neuron/runtime.bpf.journal.h>
 #include <prodigy/dns.providers.h>
 #include <prodigy/iaas/runtime/runtime.h>
 #include <prodigy/ingress.validation.h>
@@ -13990,7 +13991,7 @@ private:
         report, admission, cluster, machineUUID, completed, minimumReceiptVersion, &failure);
   }
 
-  static bool primaryBalancerHandoffMachine(const MothershipUpgradePlannerInput& input,
+  static bool runtimeBPFHandoffMachine(const MothershipUpgradePlannerInput& input,
                                               const MothershipUpgradeAdmissionReport& report,
                                               const MothershipProdigyCluster *cluster)
   {
@@ -13998,7 +13999,7 @@ private:
         cluster->test.machineCount == 1 && report.peers.size() == 1;
   }
 
-  static bool privateRetainedPrimaryBalancerHandoff(const MothershipUpgradePlannerInput& input,
+  static bool privateRetainedRuntimeBPFHandoff(const MothershipUpgradePlannerInput& input,
       const MothershipUpgradeAdmissionReport& report, const MothershipUpgradeContract& target)
   {
     return !input.retainedPrivateWorkloadSHA256.empty() &&
@@ -14157,7 +14158,7 @@ private:
     MothershipProdigyCluster upgradeCluster = {};
     const bool hasUpgradeCluster = tryLoadStoredClusterTarget(argv[0], upgradeCluster);
     MothershipUpgradeWorkloadEvidence workloadEvidence = {};
-    if (!acceptActiveWorkloadInterruption) collectUpgradeWorkloadEvidence(report, warmRollout, workloadEvidence);
+    if (!acceptActiveWorkloadInterruption) collectUpgradeWorkloadEvidence(report, warmRollout && bpfDelta.empty(), workloadEvidence);
     buildUpgradePlannerInput(targetBundle, sourceIdentity, report, observedTargetArchitecture,
                              hasUpgradeCluster ? &upgradeCluster : nullptr, input, failure,
                              acceptActiveWorkloadInterruption, &workloadEvidence);
@@ -14171,11 +14172,11 @@ private:
           break;
         }
     if (failure.empty() && !bpfDelta.empty() &&
-        ((!primaryBalancerHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) &&
-          !privateRetainedPrimaryBalancerHandoff(input, report, targetBundle.contract)) ||
-         sourceBundle.contract.primaryBalancerHandoffVersion != 1 ||
-         targetBundle.contract.primaryBalancerHandoffVersion != 1))
-      failure.assign("primary balancer handoff requires compatible receivers in an admitted private runtime"_ctv);
+        ((!runtimeBPFHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) &&
+          !privateRetainedRuntimeBPFHandoff(input, report, targetBundle.contract)) ||
+         !sourceBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind) ||
+         !targetBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind)))
+      failure.assign("runtime BPF handoff requires compatible receivers in an admitted private runtime"_ctv);
     MothershipUpgradePlan plan = mothershipPlanUpgrade(targetBundle.contract, input);
     if (!failure.empty())
     {
@@ -14544,6 +14545,46 @@ private:
         : ProdigyUpgradeQualificationHandoffState::invalid;
   }
 
+  // Check the runtime-object journal independently. A primary-balancer receipt
+  // cannot satisfy a runtime-object admission, even for the same bundle pair.
+  static bool verifyRuntimeBPFQualification(const MothershipProdigyCluster& cluster, uint32_t machineIndex,
+                                            const MothershipUpgradeAdmissionRecord& admission, String& failure)
+  {
+    String path = {};
+    path.snprintf<"{}/machines/{itoa}/var/lib/{}"_ctv>(cluster.test.workspaceRoot, uint64_t(machineIndex),
+                                                       String(ProdigyRuntimeBPFHandoffJournalVarLibPath));
+    ProdigyRuntimeBPFHandoffJournal journal = {};
+    bool found = false;
+    if (!ProdigyRuntimeBPFJournalStore::load(path, journal, found, failure)) return false;
+    using Phase = ProdigyRuntimeBPFHandoffPhase;
+    const bool complete = journal.phase == Phase::verified || journal.phase == Phase::committed;
+    if (admission.runtimeBPFDelta.kind != ProdigyRuntimeBPFDeltaClass::runtimeObjects)
+    {
+      if (!found || (journal.operationID != admission.operationID && complete)) return true;
+      failure.assign("machine holds an unadmitted runtime BPF handoff"_ctv);
+      return false;
+    }
+
+    ProdigyAdmittedUpdateRequest request = {};
+    request.version = 3; // Versions 3 and 5 share the immutable operation binding.
+    request.operationID.assignItoh(admission.operationID);
+    request.sourceBundleSHA256 = admission.sourceBundleSHA256;
+    request.targetBundleSHA256 = admission.targetBundleSHA256;
+    request.targetContractSHA256 = admission.targetContractSHA256;
+    request.runtimeBPFDelta = admission.runtimeBPFDelta;
+    String binding = {};
+    if (!found || !complete || journal.clusterUUID != cluster.clusterUUID ||
+        journal.operationID != admission.operationID || journal.sourceBundleSHA256 != admission.sourceBundleSHA256 ||
+        journal.targetBundleSHA256 != admission.targetBundleSHA256 ||
+        !prodigyPrimaryRuntimeBPFOperationBinding(request, cluster.clusterUUID, admission.operationID, binding) ||
+        journal.operationBindingSHA256 != binding)
+    {
+      failure.assign("machine did not verify the admitted runtime BPF handoff"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   static bool readUpgradeQualificationJournal(const MothershipProdigyCluster& cluster, const char *journal, String& text)
   {
     String path = {};
@@ -14663,10 +14704,11 @@ private:
     if (!observeUpgradeQualificationRuntimes(cluster, input.runtimeFinal, failure)) reject(failure.c_str());
     upgradeQualificationContainerSet(finalReport, input.containersFinal);
     input.operationID = operationID;
-    input.primaryBalancerDelta = admission.primaryBalancerHandoff();
+    input.primaryBalancerDelta = admission.runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer;
     for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
     {
       ProdigyUpgradeQualificationMachineHandoff handoff = {};
+      if (!verifyRuntimeBPFQualification(cluster, index, admission, failure)) reject(failure.c_str());
       readUpgradeQualificationHandoff(cluster, index, handoff);
       input.handoffs.push_back(std::move(handoff));
     }
@@ -30434,7 +30476,7 @@ LOCAL_RUNTIME
         exit(EXIT_FAILURE);
       }
     }
-    if (admission.version < 4 || (!admission.runtimeBPFInventoryIdentical && !admission.primaryBalancerHandoff()))
+    if (admission.version < 4 || (!admission.runtimeBPFInventoryIdentical && !admission.runtimeBPFHandoff()))
     {
       basics_log("updateProdigy rejected by upgrade admission: rerun planUpgrade to verify retained runtime BPF objects for these bundles\n");
       exit(EXIT_FAILURE);
@@ -30513,24 +30555,25 @@ LOCAL_RUNTIME
     if (!input.retainedPrivateWorkloadSHA256.empty())
     {
       if (brainConcurrency > ProdigyUpdateSelfMinimumConcurrency ||
-          (admission.primaryBalancerHandoff() &&
-           (!privateRetainedPrimaryBalancerHandoff(input, report, approvedBundle.contract) ||
-            approvedBundle.contract.primaryBalancerHandoffVersion != 1)))
+          (admission.runtimeBPFHandoff() &&
+           (!privateRetainedRuntimeBPFHandoff(input, report, approvedBundle.contract) ||
+            !approvedBundle.contract.supportsRuntimeBPFHandoff(admission.runtimeBPFDelta.kind))))
       {
         basics_log("updateProdigy rejected: retained private workload rollout scope changed after admission\n");
         exit(EXIT_FAILURE);
       }
-      request.version = admission.primaryBalancerHandoff() ? 5 : 4;
+      request.version = admission.runtimeBPFHandoff() ? 5 : 4;
       request.brainConcurrency = ProdigyUpdateSelfMinimumConcurrency;
       request.retainedPrivateWorkloadSHA256 = input.retainedPrivateWorkloadSHA256;
-      if (admission.primaryBalancerHandoff()) request.runtimeBPFDelta = admission.runtimeBPFDelta;
+      if (admission.runtimeBPFHandoff()) request.runtimeBPFDelta = admission.runtimeBPFDelta;
     }
-    else if (admission.primaryBalancerHandoff())
+    else if (admission.runtimeBPFHandoff())
     {
-      if (!primaryBalancerHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) ||
-          brainConcurrency > ProdigyUpdateSelfMinimumConcurrency || approvedBundle.contract.primaryBalancerHandoffVersion != 1)
+      if (!runtimeBPFHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) ||
+          brainConcurrency > ProdigyUpdateSelfMinimumConcurrency ||
+          !approvedBundle.contract.supportsRuntimeBPFHandoff(admission.runtimeBPFDelta.kind))
       {
-        basics_log("updateProdigy rejected: primary balancer receiver scope changed after admission\n");
+        basics_log("updateProdigy rejected: runtime BPF receiver scope changed after admission\n");
         exit(EXIT_FAILURE);
       }
       request.version = 3;

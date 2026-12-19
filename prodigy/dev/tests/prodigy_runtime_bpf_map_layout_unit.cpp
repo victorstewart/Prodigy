@@ -95,6 +95,63 @@ int main(int argc, char **argv)
              reason.find("map type") != std::string::npos,
          "a_changed_map_type_is_a_named_refusal");
 
+  // Switchboard's flow_key uses several anonymous unions. Equal offsets
+  // within one union are intentional, but each union is a separate field.
+  struct btf *types = btf__new_empty();
+  if (types && !libbpf_get_error(types))
+  {
+    const int word = btf__add_int(types, "u32", 4, 0);
+    const int address = btf__add_union(types, nullptr, 4);
+    const bool member = btf__add_field(types, "address", word, 0, 0) == 0;
+    const int pair = btf__add_struct(types, "flow_pair", 8);
+    ProdigyBPFRecordLayout record;
+    const bool described = word > 0 && address > 0 && member && pair > 0 &&
+        btf__add_field(types, nullptr, address, 0, 0) == 0 &&
+        btf__add_field(types, nullptr, address, 32, 0) == 0 &&
+        ProdigyBPFLayoutDetail::describe(types, {}, pair, 8, record, reason);
+    ProdigyBPFRecordConversion same;
+    expect(described && record.fields.size() == 2 && record.fields[0].name != record.fields[1].name &&
+               prodigyPlanBPFRecordConversion(record, record, "key", same, reason) && same.identity,
+           "anonymous_flow_key_unions_keep_distinct_offsets");
+    btf__free(types);
+  }
+  else expect(false, "allocate_flow_key_btf");
+
+  auto changed = *v0;
+  changed.flags &= ~BPF_F_RDONLY_PROG;
+  expect(prodigyRuntimeBPFCanStageConversion(*v0) && !prodigyRuntimeBPFCanStageConversion(changed),
+         "only_program_read_only_state_can_be_refreshed_after_exec");
+  changed = *v0;
+  changed.value.described = false;
+  expect(prodigyPlanBPFMapConversion(*v0, changed, conversion, reason) == ProdigyBPFMapChange::refused,
+         "missing_live_btf_cannot_prove_same_size_layout");
+  changed = *v0;
+  changed.extra = v0->extra + 1;
+  expect(prodigyPlanBPFMapConversion(*v0, changed, conversion, reason) == ProdigyBPFMapChange::refused &&
+             reason.find("map_extra") != std::string::npos,
+         "map_extra_is_part_of_map_identity");
+  changed = *v0;
+  changed.key.fields.pop_back();
+  expect(prodigyPlanBPFMapConversion(*v0, changed, conversion, reason) == ProdigyBPFMapChange::refused &&
+             reason.find("key layout") != std::string::npos,
+         "dropping_key_bytes_cannot_merge_distinct_entries");
+  changed = *v0;
+  changed.value.fields.front().shape = "different";
+  expect(prodigyPlanBPFMapConversion(*v0, changed, conversion, reason) == ProdigyBPFMapChange::refused,
+         "a_same_size_type_change_is_not_reuse");
+  auto padded = *v0;
+  padded.key.fields.pop_back();
+  changed = padded;
+  ++changed.maxEntries;
+  uint8_t key[] = {1, 2, 3, 4, 5, 6, 7, 8}, copied[sizeof(key)] = {};
+  if (prodigyPlanBPFMapConversion(padded, changed, conversion, reason) == ProdigyBPFMapChange::convertible &&
+      conversion.key.dstSize == sizeof(key))
+    prodigyConvertBPFRecord(conversion.key, key, copied);
+  expect(std::memcmp(key, copied, sizeof(key)) == 0, "identity_copy_preserves_implicit_key_padding");
+  padded.type = changed.type = BPF_MAP_TYPE_ARRAY_OF_MAPS;
+  expect(prodigyPlanBPFMapConversion(padded, changed, conversion, reason) == ProdigyBPFMapChange::refused,
+         "map_ids_cannot_be_copied_as_inner_map_descriptors");
+
   // Object level: a private map converts; the same change to a shared map
   // is refused in phase 1.
   ProdigyRuntimeBPFObjectChange change;

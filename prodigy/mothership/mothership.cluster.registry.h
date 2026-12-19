@@ -227,13 +227,14 @@ public:
   // Version 4 binds the exact retained source/target runtime BPF inventories
   // before warm dispatch may re-adopt live TCX programs.
   bool runtimeBPFInventoryIdentical = false;
-  // A v5 admission binds the one object the installed receiver can replace.
+  // A v5 admission binds a legacy balancer or the full runtime inventory.
   ProdigyRuntimeBPFDelta runtimeBPFDelta = {};
 
-  bool primaryBalancerHandoff() const
+  bool runtimeBPFHandoff() const
   {
     return version == 5 && !runtimeBPFInventoryIdentical &&
-        runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
+        (runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer ||
+         runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::runtimeObjects) &&
         prodigyIsSHA256HexDigest(runtimeBPFDelta.sourceSHA256) &&
         prodigyIsSHA256HexDigest(runtimeBPFDelta.targetSHA256) &&
         runtimeBPFDelta.sourceSHA256 != runtimeBPFDelta.targetSHA256;
@@ -3393,7 +3394,8 @@ public:
                                                      const MothershipUpgradeAdmissionRecord& rhs)
   {
     return ((lhs.version >= 3 && lhs.version <= 4 && rhs.version == 4) ||
-            (lhs.primaryBalancerHandoff() && rhs.primaryBalancerHandoff() &&
+            (lhs.runtimeBPFHandoff() && rhs.runtimeBPFHandoff() &&
+             lhs.runtimeBPFDelta.kind == rhs.runtimeBPFDelta.kind &&
              lhs.runtimeBPFDelta.sourceSHA256 == rhs.runtimeBPFDelta.sourceSHA256 &&
              lhs.runtimeBPFDelta.targetSHA256 == rhs.runtimeBPFDelta.targetSHA256)) &&
            lhs.clusterUUID == rhs.clusterUUID &&
@@ -3411,12 +3413,12 @@ public:
     auto section = db.section();
     resumed = false;
     recorded = {};
-    if ((requested.version != 4 && !requested.primaryBalancerHandoff()) ||
+    if ((requested.version != 4 && !requested.runtimeBPFHandoff()) ||
         (requested.version == 4 && (!requested.runtimeBPFDelta.empty() ||
           !requested.runtimeBPFDelta.sourceSHA256.empty() || !requested.runtimeBPFDelta.targetSHA256.empty())) ||
         requested.clusterUUID == 0 || requested.operationID == 0 ||
         (requested.eligible && requested.approvedPath == uint8_t(MothershipUpgradePath::sameLogicalRollout) &&
-         !requested.runtimeBPFInventoryIdentical && !requested.primaryBalancerHandoff()) ||
+         !requested.runtimeBPFInventoryIdentical && !requested.runtimeBPFHandoff()) ||
         requested.authorityGeneration == 0 || requested.masterUUID == 0 || requested.masterBootNs <= 0 ||
         requested.observationReceiptVersion == 0 || requested.sourceReleaseID.empty() ||
         !prodigyIsSHA256HexDigest(requested.sourceBundleSHA256) ||
@@ -3503,7 +3505,7 @@ public:
     clusterKey.assignItoh(clusterUUID); operationKey.assignItoh(operationID);
     key.append(clusterKey); key.append('/'); key.append(operationKey);
     if (!db.read(upgradeAdmissionsColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, record) || (record.version != 3 && record.version != 4 && !record.primaryBalancerHandoff()) ||
+    if (!BitseryEngine::deserializeSafe(encoded, record) || (record.version != 3 && record.version != 4 && !record.runtimeBPFHandoff()) ||
         record.clusterUUID != clusterUUID || record.operationID != operationID)
     {
       record = {};

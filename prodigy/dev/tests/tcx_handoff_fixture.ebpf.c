@@ -24,7 +24,43 @@ static __always_inline int count_marker(struct __sk_buff *packet, __u32 incremen
   return TCX_NEXT;
 }
 
-SEC("tcx/ingress") int before(struct __sk_buff *packet) { return count_marker(packet, 1); }
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __uint(map_flags, BPF_F_RDONLY_PROG);
+  __type(key, __u32);
+#ifdef HANDOFF_NEXT
+  __type(value, __u64);
+#else
+  __type(value, __u32);
+#endif
+} handoff_policy SEC(".maps");
+
+static __always_inline __u32 policy_increment(void)
+{
+  __u32 key = 0;
+  typeof(*handoff_policy.value) *value = bpf_map_lookup_elem(&handoff_policy, &key);
+  return value ? *value : 0;
+}
+
+#ifdef HANDOFF_NEXT
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u32);
+} generation_hits SEC(".maps");
+
+SEC("tcx/ingress") int before(struct __sk_buff *packet)
+{
+  __u32 key = 0;
+  __u32 *hits = bpf_map_lookup_elem(&generation_hits, &key);
+  if (hits) __sync_fetch_and_add(hits, 1);
+  return count_marker(packet, 3 + policy_increment());
+}
+#else
+SEC("tcx/ingress") int before(struct __sk_buff *packet) { return count_marker(packet, 1 + policy_increment()); }
+#endif
 SEC("tcx/ingress") int after(struct __sk_buff *packet) { return count_marker(packet, 2); }
 SEC("tcx/egress") int egress_before(struct __sk_buff *packet) { return count_marker(packet, 100); }
 SEC("tcx/egress") int egress_after(struct __sk_buff *packet) { return count_marker(packet, 200); }

@@ -35,6 +35,14 @@ struct SwitchboardRuntimeBPFSuccessor {
       if (fd >= 0) ::close(fd);
   }
 
+  // Borrowed for the lifetime of this object. Programs in one loaded ELF
+  // share maps. Hooks originally loaded separately need separate successors.
+  int programFD(const char *name) const
+  {
+    auto *entry = name && program && program->obj ? bpf_object__find_program_by_name(program->obj, name) : nullptr;
+    return entry ? bpf_program__fd(entry) : -1;
+  }
+
   uint32_t programID(void) const
   {
     bpf_prog_info info = {};
@@ -61,17 +69,26 @@ struct SwitchboardRuntimeBPFSuccessor {
 
 namespace SwitchboardRuntimeBPFSuccessorDetail {
 
-inline bool globalData(const std::string& name)
+inline bool mapIDsForProgram(int fd, std::vector<__u32>& mapIDs, std::string& failure)
 {
-  return name.find(".rodata") != std::string::npos || name.find(".data") != std::string::npos ||
-         name.find(".bss") != std::string::npos || name.find(".kconfig") != std::string::npos;
-}
-
-// Kernel map names are truncated to BPF_OBJ_NAME_LEN - 1 characters.
-inline bool sameMapName(const std::string& kernelName, const std::string& objectName)
-{
-  const size_t limit = BPF_OBJ_NAME_LEN - 1;
-  return kernelName == objectName.substr(0, std::min(objectName.size(), limit));
+  struct bpf_prog_info info = {};
+  __u32 length = sizeof(info);
+  if (fd < 0 || bpf_prog_get_info_by_fd(fd, &info, &length) != 0)
+  {
+    failure = "cannot read BPF program";
+    return false;
+  }
+  mapIDs.resize(info.nr_map_ids);
+  info = {};
+  info.nr_map_ids = __u32(mapIDs.size());
+  info.map_ids = uint64_t(uintptr_t(mapIDs.data()));
+  length = sizeof(info);
+  if (!mapIDs.empty() && (bpf_prog_get_info_by_fd(fd, &info, &length) != 0 || info.nr_map_ids != mapIDs.size()))
+  {
+    failure = "cannot list BPF program maps";
+    return false;
+  }
+  return true;
 }
 
 } // namespace SwitchboardRuntimeBPFSuccessorDetail
@@ -82,27 +99,14 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
                                                SwitchboardRuntimeBPFSuccessor& successor, std::string& failure)
 {
   using namespace SwitchboardRuntimeBPFSuccessorDetail;
-  std::vector<ProdigyBPFMapLayout> target;
-  if (!prodigyReadBPFObjectMapLayouts(objectPath.c_str(), target, failure)) return false;
-
-  // The predecessor's maps, from its program.
-  struct bpf_prog_info info = {};
-  __u32 length = sizeof(info);
-  if (predecessorProgramFD < 0 || bpf_prog_get_info_by_fd(predecessorProgramFD, &info, &length) != 0)
+  failure.clear();
+  if (!successor.predecessorMapFDs.empty() || successor.program->prog_fd >= 0)
   {
-    failure = "cannot read the predecessor program";
+    failure = "successor already prepared";
     return false;
   }
-  std::vector<__u32> mapIDs(info.nr_map_ids);
-  info = {};
-  info.nr_map_ids = __u32(mapIDs.size());
-  info.map_ids = uint64_t(uintptr_t(mapIDs.data()));
-  length = sizeof(info);
-  if (!mapIDs.empty() && bpf_prog_get_info_by_fd(predecessorProgramFD, &info, &length) != 0)
-  {
-    failure = "cannot list the predecessor's maps";
-    return false;
-  }
+  std::vector<__u32> mapIDs;
+  if (!mapIDsForProgram(predecessorProgramFD, mapIDs, failure)) return false;
   std::vector<ProdigyBPFMapLayout> source;
   for (__u32 id : mapIDs)
   {
@@ -114,69 +118,82 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
       if (failure.empty()) failure = "cannot open a predecessor map";
       return false;
     }
+    if (layout.name.find('.') != std::string::npos)
+    {
+      ::close(fd);
+      continue;
+    }
+    if (std::any_of(source.begin(), source.end(), [&](const auto& old) { return old.name == layout.name; }))
+    {
+      ::close(fd);
+      failure = "ambiguous predecessor map " + layout.name;
+      return false;
+    }
     successor.predecessorMapFDs.push_back(fd);
     source.push_back(std::move(layout));
   }
 
-  // Map by map: reuse, convert, or start empty.
-  struct Plan {
-    std::string name;
-    int reuseFD = -1;
-  };
-  std::vector<Plan> plans;
-  for (const ProdigyBPFMapLayout& to : target)
+  // Plan against the object libbpf will actually load, after applying
+  // exactly the same bounded development allocations as cold startup.
+  auto candidate = std::make_unique<BPFProgram>();
+  ProdigyRuntimeBPFObjectChange change;
+  std::vector<ProdigyBPFMapLayout> target;
+  const bool loaded = candidate->load(objectPath, programName, [&](struct bpf_object *object, Vector<int>&) {
+    switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+    if (!prodigyDescribeBPFObjectMaps(object, target, failure) ||
+        !prodigyClassifyRuntimeBPFObjectChange(source, target, shared, change, failure)) return;
+    for (size_t i = 0; i < change.maps.size(); ++i)
+    {
+      const auto& plan = change.maps[i];
+      if (plan.added) continue;
+      const auto from = std::find_if(source.begin(), source.end(), [&](const auto& old) { return old.name == plan.name; });
+      const int fd = successor.predecessorMapFDs[from - source.begin()];
+      if (plan.change == ProdigyBPFMapChange::convertible)
+      {
+        successor.converted.push_back({plan.name, fd, *from, target[i], plan.conversion, {}});
+        continue;
+      }
+      auto *map = bpf_object__find_map_by_name(object, plan.name.c_str());
+      if (!map || bpf_map__reuse_fd(map, fd) != 0)
+      {
+        failure = "cannot reuse predecessor map " + plan.name;
+        return;
+      }
+    }
+  });
+  if (!failure.empty()) return false;
+  if (!loaded || !candidate->prog || std::strcmp(bpf_program__name(candidate->prog), programName.c_str()) != 0)
   {
-    if (globalData(to.name)) continue;
-    size_t index = 0;
-    while (index < source.size() && !sameMapName(source[index].name, to.name)) ++index;
-    if (index == source.size()) continue; // new: starts empty
-    ProdigyBPFMapLayout from = source[index];
-    from.name = to.name;
-    ProdigyBPFMapConversion conversion;
-    std::string reason;
-    const ProdigyBPFMapChange change = prodigyPlanBPFMapConversion(from, to, conversion, reason);
-    const bool isShared = std::find_if(std::begin(shared), std::end(shared), [&](const char *name) { return to.name == name; }) != std::end(shared);
-    if (change == ProdigyBPFMapChange::refused)
-    {
-      failure = reason;
-      return false;
-    }
-    if (change == ProdigyBPFMapChange::identical)
-    {
-      plans.push_back({to.name, successor.predecessorMapFDs[index]});
-      continue;
-    }
-    if (isShared)
-    {
-      failure = "shared map " + to.name + " changed layout; every hook sharing it would need to change at once";
-      return false;
-    }
-    successor.converted.push_back({to.name, successor.predecessorMapFDs[index], from, to, conversion, {}});
+    failure = "cannot load successor " + std::string(programName.c_str()) + " with the predecessor's maps";
+    return false;
   }
 
-  bool reused = true;
-  if (!successor.program->load(objectPath, programName, [&](struct bpf_object *object, Vector<int>&) {
-        for (const Plan& plan : plans)
-        {
-          struct bpf_map *map = bpf_object__find_map_by_name(object, plan.name.c_str());
-          reused = reused && map && bpf_map__reuse_fd(map, plan.reuseFD) == 0;
-        }
-      }) || !reused)
+  // A multi-program ELF can declare maps unused by this hook. Only a
+  // newly referenced shared map would silently fork pinned state.
+  if (!mapIDsForProgram(candidate->prog_fd, mapIDs, failure)) return false;
+  for (const auto& plan : change.maps)
   {
-    failure = "successor " + std::string(reinterpret_cast<const char *>(programName.data()), programName.size()) + " could not be loaded with the predecessor's maps";
-    return false;
+    if (!plan.added || std::find(std::begin(shared), std::end(shared), plan.name) == std::end(shared)) continue;
+    auto *map = bpf_object__find_map_by_name(candidate->obj, plan.name.c_str());
+    const uint32_t id = map ? switchboardKernelMapID(bpf_map__fd(map)) : 0;
+    if (!id || std::find(mapIDs.begin(), mapIDs.end(), id) != mapIDs.end())
+    {
+      failure = "shared map " + plan.name + " has no predecessor identity";
+      return false;
+    }
   }
 
   // Pass 1 of each conversion while the predecessor still runs.
   for (auto& map : successor.converted)
   {
     int successorFD = -1;
-    successor.program->openMap(String(map.name.c_str()), [&](int fd) { successorFD = fd; });
+    candidate->openMap(String(map.name.c_str()), [&](int fd) { successorFD = fd; });
     if (successorFD < 0 || !prodigyCopyBPFMap(map.predecessorFD, map.from, successorFD, map.to, map.conversion, map.copy, failure))
     {
       if (failure.empty()) failure = "successor map " + map.name + " is unavailable";
       return false;
     }
   }
+  successor.program = std::move(candidate);
   return true;
 }
