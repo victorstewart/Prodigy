@@ -10435,13 +10435,33 @@ public:
     nHealthySurge = actualHealthySurge;
   }
 
+  // Promotion can index a durable first plan before every peer has its
+  // artifact. A recovered runtime or a prior serving decision already owns
+  // its lifecycle, even when its current inventory is empty.
+  bool recoveredFirstLaunchNeedsReplication(const BrainBase& brain) const
+  {
+    // A stale suspension or queued placement is not evidence that a member
+    // was launched. Late inventory or an active scheduler owns recovery.
+    return previous == nullptr && state == DeploymentState::none &&
+           plan.config.type != ApplicationType::task && containers.empty() &&
+           waitingOnContainers.empty() && currentlyExecutingWork == nullptr &&
+           schedulingStack.execution == nullptr && retiredSchedulingExecution == nullptr &&
+           schedulingStack.waiters.empty() && canaryStack == nullptr &&
+           !waitingOnCompactions && !consumingSchedulingExecution &&
+           !brain.deploymentMayHaveServed(plan.config.deploymentID()) &&
+           !brain.statefulServingDecisionExists(plan.config.deploymentID()) &&
+           brain.deploymentIsIndexedApplicationChainMember(this);
+  }
+
   // Reconcile pending work and close target deficits after master/brain recovery.
   void recoverAfterReboot(void)
   {
     // Every path that leaves recovery unfinished still re-awaits the launches
     // this master must judge and arms their timer: none waits for a later
     // recheck that may never come.
-    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID()))
+    // Machine readiness can also enter here directly, outside the inventory sweep.
+    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
+        (recoveredFirstLaunchNeedsReplication(*thisBrain) && !thisBrain->ensureDeploymentReplication(this)))
     {
       restoreLateLaunchHealthWaiters();
       return;

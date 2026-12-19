@@ -5506,6 +5506,140 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   brain.machines.erase(&activeMachine);
   delete active;
   delete successor;
+  brain.deploymentReplicationMaxAttempts = 4;
+  brain.servedDeploymentHistoryKnown = true;
+
+  // The application index can point at an already queued successor. Its
+  // first predecessor still needs the same artifact gate on promotion.
+  ApplicationDeployment hiddenFirst = {};
+  ApplicationDeployment queued = {};
+  seedDeployRequestPlan(hiddenFirst.plan, 62'034);
+  hiddenFirst.plan.canaryCount = 0;
+  queued.plan = hiddenFirst.plan;
+  queued.plan.config.versionID = 2;
+  queued.state = DeploymentState::waitingToDeploy;
+  hiddenFirst.next = &queued;
+  queued.previous = &hiddenFirst;
+  const uint64_t hiddenID = hiddenFirst.plan.config.deploymentID();
+  const uint64_t queuedID = queued.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(hiddenID, &hiddenFirst);
+  brain.deployments.insert_or_assign(queuedID, &queued);
+  brain.deploymentsByApp.insert_or_assign(hiddenFirst.plan.config.applicationID, &queued);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(hiddenFirst.brainReplicationWaitStartedMs > 0 &&
+                   !hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 0 &&
+                   queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_cannot_hide_first_plan_receipt_gate");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  suite.expect(hiddenFirst.brainBlobEchoPeerKeys.size() == 2 &&
+                   hiddenFirst.brainReplicationWaitStartedMs == 0 &&
+                   hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 1 &&
+                   brain.deploymentsByApp[hiddenFirst.plan.config.applicationID] == &queued &&
+                   queued.previous == &hiddenFirst && queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_final_receipt_releases_first_predecessor");
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+
+  // A promoted Brain can index a never-served first plan while another
+  // authoritative Brain still lacks the artifact. Recovery and the final
+  // receipt must use the same placement owner as an ordinary new master.
+  DeploymentPlan firstPlan = {};
+  seedDeployRequestPlan(firstPlan, 62'033);
+  firstPlan.canaryCount = 0;
+  firstPlan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  ApplicationDeployment *first = new ApplicationDeployment();
+  first->plan = firstPlan;
+  const uint64_t firstID = firstPlan.config.deploymentID();
+  brain.deployments.insert_or_assign(firstID, first);
+  brain.deploymentsByApp.insert_or_assign(firstPlan.config.applicationID, first);
+
+  brain.recoverDeploymentsAfterNeuronState();
+  const int64_t firstWaitStarted = first->brainReplicationWaitStartedMs;
+  suite.expect(firstWaitStarted > 0 && first->state == DeploymentState::none &&
+                   first->containers.empty() && !first->recoveredCountersRebuilt && first->nTargetBase == 0,
+               "recovered_first_head_waits_for_every_artifact_receipt");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainReplicationWaitStartedMs == firstWaitStarted &&
+                   first->brainBlobEchoPeerKeys.contains(followerAUUID) && first->containers.empty(),
+               "recovered_first_head_one_receipt_keeps_same_wait");
+
+  Rack firstRack = {};
+  firstRack.uuid = 0x6203301;
+  Machine firstMachine = {};
+  firstMachine.uuid = 0x6203302;
+  firstMachine.private4 = 0x0a002100;
+  firstMachine.slug.assign("recovered-first"_ctv);
+  firstMachine.rack = &firstRack;
+  firstMachine.state = MachineState::healthy;
+  firstMachine.lifetime = MachineLifetime::owned;
+  firstMachine.nLogicalCores_available = 8;
+  firstMachine.memoryMB_available = 8192;
+  firstMachine.storageMB_available = 4096;
+  firstMachine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+  seedPlacementInventory(firstMachine, 2048, 2048);
+  firstRack.machines.insert(&firstMachine);
+  brain.racks.insert_or_assign(firstRack.uuid, &firstRack);
+  brain.machines.insert(&firstMachine);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(first->containers.empty() && first->state == DeploymentState::none,
+               "recovered_first_head_ready_machine_cannot_bypass_receipt");
+
+  RoutableResourceLease firstDNSLease = {};
+  firstDNSLease.kind = RoutableResourceLeaseKind::dnsRecord;
+  firstDNSLease.owner.deploymentID = firstID;
+  firstDNSLease.dnsDeletePending = true;
+  brain.routableResourceLeaseRuntimeState.push_back(firstDNSLease);
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   first->containers.empty() && first->nTargetBase == 0 &&
+                   brain.deploymentsWaitingForDNS.contains(firstID),
+               "recovered_first_head_final_receipt_waits_for_dns");
+  brain.routableResourceLeaseRuntimeState.clear();
+  brain.resumeDNSReadyDeployments();
+  const size_t placed = first->containers.size();
+  const uint32_t deployed = first->nDeployed();
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   !first->brainReplicationWaitStartedMs && first->nTargetBase == 1 &&
+                   placed == 1 && deployed == 1,
+               "recovered_first_head_final_receipt_places_one_member");
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->containers.size() == placed && first->nDeployed() == deployed,
+               "recovered_first_head_reentry_does_not_place_duplicate");
+  if (placed == 1)
+  {
+    ContainerView *member = *first->containers.begin();
+    first->containerIsHealthy(member);
+    first->containerIsRuntimeReady(member);
+    suite.expect(first->schedulingStack.execution == nullptr && first->nSuspended == 0 &&
+                     first->waitingOnContainers.empty(),
+                 "recovered_first_head_health_completes_scheduler_before_cleanup");
+  }
+
+  Vector<ContainerView *> placedMembers = {};
+  for (ContainerView *member : first->containers) placedMembers.push_back(member);
+  first->waitingOnContainers.clear();
+  first->toSchedule.clear();
+  for (ContainerView *member : placedMembers)
+  {
+    first->containers.erase(member);
+    if (member->machine) member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    if (brain.mesh)
+    {
+      brain.mesh->stopAllSubscriptions(member);
+      brain.mesh->stopAllAdvertisments(member);
+    }
+    delete member;
+  }
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  brain.machines.erase(&firstMachine);
+  brain.racks.erase(firstRack.uuid);
+  firstRack.machines.erase(&firstMachine);
+  delete first;
+
   thisBrain = previousBrain;
   thisNeuron = previousNeuron;
 }

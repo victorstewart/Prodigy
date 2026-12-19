@@ -21322,8 +21322,8 @@ public:
     Vector<uint64_t> waitingDeploymentIDs = {};
     for (const auto& [deploymentID, deployment] : deployments)
     {
-      if (deployment != nullptr && deployment->state == DeploymentState::none &&
-          deployment->brainReplicationWaitStartedMs > 0 && deploymentAdmissionPending(deploymentID) == false)
+      if (deployment != nullptr && deployment->brainReplicationWaitStartedMs > 0 &&
+          !deploymentAdmissionPending(deploymentID))
       {
         waitingDeploymentIDs.push_back(deploymentID);
       }
@@ -21333,14 +21333,17 @@ public:
     for (uint64_t deploymentID : waitingDeploymentIDs)
     {
       auto it = deployments.find(deploymentID);
-      if (it == deployments.end() || it->second == nullptr || it->second->state != DeploymentState::none)
+      if (it == deployments.end() || it->second == nullptr || it->second->brainReplicationWaitStartedMs == 0)
       {
         continue;
       }
       ApplicationDeployment *deployment = it->second;
-      // A later inventory upload can materialize an indexed successor
-      // while its replication wait is armed. Never fail a live owner.
-      if ((deployment->previous && !deployment->lifecycleIsUnmaterialized()) ||
+      // Late inventory can materialize an indexed plan or resume it while
+      // the wait is armed. Only an unstarted deployment can time out.
+      if (deployment->state != DeploymentState::none ||
+          (deployment->previous && !deployment->lifecycleIsUnmaterialized()) ||
+          (!deployment->previous && deploymentIsIndexedApplicationChainMember(deployment) &&
+           !deployment->recoveredFirstLaunchNeedsReplication(*this)) ||
           deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
       {
         // The remaining DNS or chain gates have their own owners.
@@ -21437,7 +21440,7 @@ public:
     }
   }
 
-  bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const
+  bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const override
   {
     if (deployment == nullptr)
     {
@@ -21704,9 +21707,9 @@ public:
         });
   }
 
-  // A restored successor is already indexed, so it cannot use the normal
-  // starter. Both paths need the same bounded wait for a lost receipt.
-  bool ensureDeploymentReplication(ApplicationDeployment *deployment)
+  // Indexed plans cannot use the normal starter. Recovery and initial
+  // admission need the same bounded wait for a lost receipt.
+  bool ensureDeploymentReplication(ApplicationDeployment *deployment) override
   {
     if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment) == false)
     {
@@ -24443,6 +24446,14 @@ public:
         }
       }
       if (heldByOperatorCancellation)
+      {
+        continue;
+      }
+      // A queued successor may hide an unstarted first plan behind the app
+      // index. Apply its artifact gate before recovery can place that plan.
+      if (head->recoveredFirstLaunchNeedsReplication(*this) &&
+          (deploymentAdmissionPending(head->plan.config.deploymentID()) ||
+           !ensureDeploymentReplication(head)))
       {
         continue;
       }
@@ -48514,12 +48525,13 @@ public:
               {
                 deploymentsWaitingForDNS.erase(deployment->plan.config.deploymentID());
               }
-              else if (deploymentIsIndexedApplicationChainMember(deployment) &&
-                       deployment->previous != nullptr && deployment->state == DeploymentState::none &&
-                       deployment->lifecycleIsUnmaterialized())
+              else if ((deployment->recoveredFirstLaunchNeedsReplication(*this) &&
+                        deploymentReplicationAcknowledgedByAuthoritativePeers(deployment)) ||
+                       (deployment->previous && deployment->state == DeploymentState::none &&
+                        deployment->lifecycleIsUnmaterialized() && deploymentIsIndexedApplicationChainMember(deployment)))
               {
-                // A restored successor is already indexed, so only the
-                // inventory recovery owner can restore its queued handoff.
+                // Indexed heads resume through inventory recovery, including
+                // the first launch and the queued successor handoff.
                 recoverDeploymentsAfterNeuronState();
               }
               if (attaching) observeAuthorityCommits();
