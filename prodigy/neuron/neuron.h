@@ -4467,8 +4467,16 @@ protected:
         container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment) return {};
     if (isBrain)
     {
-      if (brain->transportEncryptionEnabled() && (!brain->isTransportNegotiated() ||
-          !brain->tlsPeerVerified || brain->tlsPeerUUID != uuid)) return {};
+      if (brain->transportEncryptionEnabled())
+      {
+        if (!brain->isTransportNegotiated() || !brain->tlsPeerVerified) return {};
+        // A follower can host a retained endpoint. Its control peer is the
+        // elected master, so require the same bound reset and live process
+        // that authorize adoption of this machine's exec snapshot.
+        if (brain->tlsPeerUUID != uuid &&
+            (!currentWorkerBundleResetEvidence() ||
+             !inheritedEndpointProcessStillMatches(container->plan.uuid, observation))) return {};
+      }
     }
     else if (!inheritedEndpointProcessStillMatches(container->plan.uuid, observation) ||
         !transportPeerProjectionControlCurrent(brain, brain->ioGeneration, brain->tlsPeerUUID) ||

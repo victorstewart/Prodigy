@@ -5506,6 +5506,140 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
   brain.machines.erase(&activeMachine);
   delete active;
   delete successor;
+  brain.deploymentReplicationMaxAttempts = 4;
+  brain.servedDeploymentHistoryKnown = true;
+
+  // The application index can point at an already queued successor. Its
+  // first predecessor still needs the same artifact gate on promotion.
+  ApplicationDeployment hiddenFirst = {};
+  ApplicationDeployment queued = {};
+  seedDeployRequestPlan(hiddenFirst.plan, 62'034);
+  hiddenFirst.plan.canaryCount = 0;
+  queued.plan = hiddenFirst.plan;
+  queued.plan.config.versionID = 2;
+  queued.state = DeploymentState::waitingToDeploy;
+  hiddenFirst.next = &queued;
+  queued.previous = &hiddenFirst;
+  const uint64_t hiddenID = hiddenFirst.plan.config.deploymentID();
+  const uint64_t queuedID = queued.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(hiddenID, &hiddenFirst);
+  brain.deployments.insert_or_assign(queuedID, &queued);
+  brain.deploymentsByApp.insert_or_assign(hiddenFirst.plan.config.applicationID, &queued);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(hiddenFirst.brainReplicationWaitStartedMs > 0 &&
+                   !hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 0 &&
+                   queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_cannot_hide_first_plan_receipt_gate");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, hiddenID));
+  suite.expect(hiddenFirst.brainBlobEchoPeerKeys.size() == 2 &&
+                   hiddenFirst.brainReplicationWaitStartedMs == 0 &&
+                   hiddenFirst.recoveredCountersRebuilt && hiddenFirst.nTargetBase == 1 &&
+                   brain.deploymentsByApp[hiddenFirst.plan.config.applicationID] == &queued &&
+                   queued.previous == &hiddenFirst && queued.state == DeploymentState::waitingToDeploy,
+               "recovered_queued_successor_final_receipt_releases_first_predecessor");
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+
+  // A promoted Brain can index a never-served first plan while another
+  // authoritative Brain still lacks the artifact. Recovery and the final
+  // receipt must use the same placement owner as an ordinary new master.
+  DeploymentPlan firstPlan = {};
+  seedDeployRequestPlan(firstPlan, 62'033);
+  firstPlan.canaryCount = 0;
+  firstPlan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  ApplicationDeployment *first = new ApplicationDeployment();
+  first->plan = firstPlan;
+  const uint64_t firstID = firstPlan.config.deploymentID();
+  brain.deployments.insert_or_assign(firstID, first);
+  brain.deploymentsByApp.insert_or_assign(firstPlan.config.applicationID, first);
+
+  brain.recoverDeploymentsAfterNeuronState();
+  const int64_t firstWaitStarted = first->brainReplicationWaitStartedMs;
+  suite.expect(firstWaitStarted > 0 && first->state == DeploymentState::none &&
+                   first->containers.empty() && !first->recoveredCountersRebuilt && first->nTargetBase == 0,
+               "recovered_first_head_waits_for_every_artifact_receipt");
+  brain.brainHandler(&followerA, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainReplicationWaitStartedMs == firstWaitStarted &&
+                   first->brainBlobEchoPeerKeys.contains(followerAUUID) && first->containers.empty(),
+               "recovered_first_head_one_receipt_keeps_same_wait");
+
+  Rack firstRack = {};
+  firstRack.uuid = 0x6203301;
+  Machine firstMachine = {};
+  firstMachine.uuid = 0x6203302;
+  firstMachine.private4 = 0x0a002100;
+  firstMachine.slug.assign("recovered-first"_ctv);
+  firstMachine.rack = &firstRack;
+  firstMachine.state = MachineState::healthy;
+  firstMachine.lifetime = MachineLifetime::owned;
+  firstMachine.nLogicalCores_available = 8;
+  firstMachine.memoryMB_available = 8192;
+  firstMachine.storageMB_available = 4096;
+  firstMachine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+  seedPlacementInventory(firstMachine, 2048, 2048);
+  firstRack.machines.insert(&firstMachine);
+  brain.racks.insert_or_assign(firstRack.uuid, &firstRack);
+  brain.machines.insert(&firstMachine);
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(first->containers.empty() && first->state == DeploymentState::none,
+               "recovered_first_head_ready_machine_cannot_bypass_receipt");
+
+  RoutableResourceLease firstDNSLease = {};
+  firstDNSLease.kind = RoutableResourceLeaseKind::dnsRecord;
+  firstDNSLease.owner.deploymentID = firstID;
+  firstDNSLease.dnsDeletePending = true;
+  brain.routableResourceLeaseRuntimeState.push_back(firstDNSLease);
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   first->containers.empty() && first->nTargetBase == 0 &&
+                   brain.deploymentsWaitingForDNS.contains(firstID),
+               "recovered_first_head_final_receipt_waits_for_dns");
+  brain.routableResourceLeaseRuntimeState.clear();
+  brain.resumeDNSReadyDeployments();
+  const size_t placed = first->containers.size();
+  const uint32_t deployed = first->nDeployed();
+  suite.expect(first->brainBlobEchoPeerKeys.contains(followerBUUID) &&
+                   !first->brainReplicationWaitStartedMs && first->nTargetBase == 1 &&
+                   placed == 1 && deployed == 1,
+               "recovered_first_head_final_receipt_places_one_member");
+  brain.recoverDeploymentsAfterNeuronState();
+  brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, firstID));
+  suite.expect(first->containers.size() == placed && first->nDeployed() == deployed,
+               "recovered_first_head_reentry_does_not_place_duplicate");
+  if (placed == 1)
+  {
+    ContainerView *member = *first->containers.begin();
+    first->containerIsHealthy(member);
+    first->containerIsRuntimeReady(member);
+    suite.expect(first->schedulingStack.execution == nullptr && first->nSuspended == 0 &&
+                     first->waitingOnContainers.empty(),
+                 "recovered_first_head_health_completes_scheduler_before_cleanup");
+  }
+
+  Vector<ContainerView *> placedMembers = {};
+  for (ContainerView *member : first->containers) placedMembers.push_back(member);
+  first->waitingOnContainers.clear();
+  first->toSchedule.clear();
+  for (ContainerView *member : placedMembers)
+  {
+    first->containers.erase(member);
+    if (member->machine) member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    if (brain.mesh)
+    {
+      brain.mesh->stopAllSubscriptions(member);
+      brain.mesh->stopAllAdvertisments(member);
+    }
+    delete member;
+  }
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  brain.machines.erase(&firstMachine);
+  brain.racks.erase(firstRack.uuid);
+  firstRack.machines.erase(&firstMachine);
+  delete first;
+
   thisBrain = previousBrain;
   thisNeuron = previousNeuron;
 }
@@ -43799,6 +43933,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   peer.ioGeneration = 2;
   peer.transportEpoch = 3;
   peer.registrationFresh = true;
+  peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   peer.existingMasterUUID = self.uuid;
   Machine peerMachine = {};
   peerMachine.uuid = peer.uuid;
@@ -43814,6 +43949,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   secondPeer.ioGeneration = 4;
   secondPeer.transportEpoch = 5;
   secondPeer.registrationFresh = true;
+  secondPeer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   secondPeer.existingMasterUUID = self.uuid;
   Machine secondPeerMachine = {};
   secondPeerMachine.uuid = secondPeer.uuid;
@@ -43824,6 +43960,9 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   brain.persistedMachineInventoryUploaded.insert(secondPeerMachine.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(peer.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(secondPeer.uuid);
+  suite.require(brain.peerCanReceiveMasterAuthorityState(&peer) &&
+                    brain.peerCanReceiveMasterAuthorityState(&secondPeer),
+                "update_self_recovery_witness_both_peers_can_receive_authority");
   auto serializeState = [&](const ProdigyMasterAuthorityRuntimeState& authority, String& digest) {
     String serialized = {};
     serializeMasterAuthorityTransition(serialized, authority, brain.brainConfig);
@@ -44789,10 +44928,16 @@ static void testFollowerBrainMachineCarrierLifecycle(TestSuite& suite)
                "follower_with_an_unretired_carrier_has_not_recovered");
   String proof = {};
   bool applied = false, suppressed = false;
-  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed) &&
-                   !applied && !suppressed &&
+  follower.switchboardStateSyncPending = true;
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration - 1;
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(transitionMarkers().empty(), "heartbeat_ignores_stale_follower_sync_generation");
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration;
+  brain.driveBrainMachineCarrierResets();
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(follower.switchboardStateSyncPending &&
                    transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::solicitWorkerBundleResetReceipt},
-               "follower_reset_is_solicited_never_suppressed");
+               "heartbeat_solicits_the_follower_reset_once");
   suite.expect(deliverToFollower() == 1 && returnReceipts() == 1 &&
                    follower.neuron.workerBundleResetReadyOperation == operationID,
                "follower_neuron_answers_for_its_carrier");
@@ -45543,6 +45688,64 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
   suite.expect(brain.racks.contains(rackUUID) == false, "brain_neuron_hardware_failure_removes_empty_rack");
 }
 
+static void testTerminalMachineRetirementRetriesAfterJournalBusy(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.nBrains = 1;
+  brain.holdRuntimePersistence = true;
+
+  Rack *rack = new Rack();
+  rack->uuid = uint128_t(0x62028);
+  brain.racks.insert_or_assign(rack->uuid, rack);
+  Machine *machine = new Machine();
+  machine->uuid = uint128_t(0x5216);
+  machine->cloudID.assign("cloud-5216"_ctv);
+  machine->state = MachineState::hardwareFailure;
+  machine->rack = rack;
+  machine->neuron.machine = machine;
+  rack->machines.insert(machine);
+  brain.machines.insert(machine);
+  brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+  brain.neurons.insert(&machine->neuron);
+  ClusterMachine topologyMachine = {};
+  topologyMachine.uuid = machine->uuid;
+  topologyMachine.source = ClusterMachineSource::created;
+  topologyMachine.backing = ClusterMachineBacking::cloud;
+  topologyMachine.hasCloud = true;
+  topologyMachine.cloud.cloudID.assign("cloud-5216"_ctv);
+  brain.authoritativeTopology.machines.push_back(std::move(topologyMachine));
+
+  // A previous machine's journal write can still own the persistence slot
+  // when a second machine reaches its terminal failure bound.
+  brain.machineRetirementPersistencePending = true;
+  brain.decommissionMachine(machine);
+  suite.expect(!brain.machineIdentityIsRetiring(*machine) && brain.machineRetirementRecheckArmed,
+               "terminal_machine_retirement_retries_busy_journal");
+  brain.machineRetirementPersistencePending = false;
+  brain.reapRetiringMachines();
+  suite.expect(brain.machineIdentityIsRetiring(*machine) &&
+                   brain.machineRetirementPersistencePending && brain.pendingRuntimePersistence.size() == 1,
+               "terminal_machine_retirement_admits_after_prior_receipt");
+
+  if (brain.machineIdentityIsRetiring(*machine))
+  {
+    brain.finishRuntimePersistence(true);
+    brain.finishRuntimePersistence(true);
+    brain.closeHandler(&machine->neuron);
+    for (uint32_t receipts = 0; receipts < 8 && brain.findMachineByUUIDForTest(uint128_t(0x5216)) != nullptr; ++receipts)
+    {
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+    suite.expect(brain.findMachineByUUIDForTest(uint128_t(0x5216)) == nullptr,
+                 "terminal_machine_retirement_finishes_after_busy_journal");
+  }
+}
+
 static void testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45695,7 +45898,8 @@ static void testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(TestSuite&
   brain.machines.erase(&machine);
 }
 
-static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite)
+static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(TestSuite& suite,
+                                                                                   bool alreadyFailed = false)
 {
   ScopedRing scopedRing = {};
 
@@ -45716,7 +45920,7 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   Machine *machine = new Machine();
   machine->uuid = machineUUID;
   machine->cloudID.assign("cloud-5215"_ctv);
-  machine->state = MachineState::hardRebooting;
+  machine->state = alreadyFailed ? MachineState::hardwareFailure : MachineState::hardRebooting;
   machine->rack = rack;
   machine->neuron.machine = machine;
 
@@ -45745,7 +45949,19 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(iaas.lastReportedHardwareFailureUUID == machineUUID, "cluster_health_hard_reboot_timeout_preserves_failure_uuid");
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
-               "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+               alreadyFailed ? "cluster_health_existing_failure_waits_for_retirement_journal_receipt" :
+                   "cluster_health_hard_reboot_timeout_waits_for_retirement_journal_receipt");
+  if (alreadyFailed && !brain.machineRetirementPersistencePending)
+  {
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machineUUID);
+    brain.machines.erase(machine);
+    rack->machines.erase(machine);
+    brain.racks.erase(rackUUID);
+    delete machine;
+    delete rack;
+    return;
+  }
   brain.finishRuntimePersistence(true);
   suite.expect(iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending &&
                    brain.pendingRuntimePersistence.size() == 1,
@@ -56035,6 +56251,8 @@ int main(void)
   {
     testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
     testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+    testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
+    testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
@@ -57169,10 +57387,12 @@ int main(void)
   testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
+  testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
   testBrainHealthyRecoveryCancelsStaleSshRemediation(suite);
   testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(suite);
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+  testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);

@@ -21322,8 +21322,8 @@ public:
     Vector<uint64_t> waitingDeploymentIDs = {};
     for (const auto& [deploymentID, deployment] : deployments)
     {
-      if (deployment != nullptr && deployment->state == DeploymentState::none &&
-          deployment->brainReplicationWaitStartedMs > 0 && deploymentAdmissionPending(deploymentID) == false)
+      if (deployment != nullptr && deployment->brainReplicationWaitStartedMs > 0 &&
+          !deploymentAdmissionPending(deploymentID))
       {
         waitingDeploymentIDs.push_back(deploymentID);
       }
@@ -21333,14 +21333,17 @@ public:
     for (uint64_t deploymentID : waitingDeploymentIDs)
     {
       auto it = deployments.find(deploymentID);
-      if (it == deployments.end() || it->second == nullptr || it->second->state != DeploymentState::none)
+      if (it == deployments.end() || it->second == nullptr || it->second->brainReplicationWaitStartedMs == 0)
       {
         continue;
       }
       ApplicationDeployment *deployment = it->second;
-      // A later inventory upload can materialize an indexed successor
-      // while its replication wait is armed. Never fail a live owner.
-      if ((deployment->previous && !deployment->lifecycleIsUnmaterialized()) ||
+      // Late inventory can materialize an indexed plan or resume it while
+      // the wait is armed. Only an unstarted deployment can time out.
+      if (deployment->state != DeploymentState::none ||
+          (deployment->previous && !deployment->lifecycleIsUnmaterialized()) ||
+          (!deployment->previous && deploymentIsIndexedApplicationChainMember(deployment) &&
+           !deployment->recoveredFirstLaunchNeedsReplication(*this)) ||
           deploymentReplicationAcknowledgedByAuthoritativePeers(deployment))
       {
         // The remaining DNS or chain gates have their own owners.
@@ -21437,7 +21440,7 @@ public:
     }
   }
 
-  bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const
+  bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *deployment) const override
   {
     if (deployment == nullptr)
     {
@@ -21704,9 +21707,9 @@ public:
         });
   }
 
-  // A restored successor is already indexed, so it cannot use the normal
-  // starter. Both paths need the same bounded wait for a lost receipt.
-  bool ensureDeploymentReplication(ApplicationDeployment *deployment)
+  // Indexed plans cannot use the normal starter. Recovery and initial
+  // admission need the same bounded wait for a lost receipt.
+  bool ensureDeploymentReplication(ApplicationDeployment *deployment) override
   {
     if (deploymentReplicationAcknowledgedByAuthoritativePeers(deployment) == false)
     {
@@ -24446,6 +24449,14 @@ public:
       {
         continue;
       }
+      // A queued successor may hide an unstarted first plan behind the app
+      // index. Apply its artifact gate before recovery can place that plan.
+      if (head->recoveredFirstLaunchNeedsReplication(*this) &&
+          (deploymentAdmissionPending(head->plan.config.deploymentID()) ||
+           !ensureDeploymentReplication(head)))
+      {
+        continue;
+      }
       if (deploymentDNSReady(head->plan.config.deploymentID()) == false)
       {
         deploymentsWaitingForDNS.insert(head->plan.config.deploymentID());
@@ -26483,6 +26494,7 @@ public:
     if (updateSelfState == UpdateSelfState::waitingForFollowerReboots)
     {
       rearmUnacknowledgedUpdateSelfFollowerTransitions();
+      driveBrainMachineCarrierResets();
       expireBrainMachineCarrierDeadlines();
       driveUpdateSelfFollowerTransitions();
       maybeRelinquishMasterForUpdateSelf();
@@ -35519,11 +35531,21 @@ public:
     Ring::queueTimeout(&deploymentRecoveryRecheck);
   }
 
+  bool terminalMachineRetirementPending(void) const
+  {
+    if (isActiveMaster() == false) return false;
+    for (Machine *machine : machines)
+      if (machine != nullptr &&
+          (machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning) &&
+          machineIdentityIsRetiring(*machine) == false) return true;
+    return false;
+  }
+
   void armMachineRetirementRecheck(void)
   {
     if (machineRetirementRecheckArmed ||
         (retiringMachinesByNeuron.empty() && retiringMachineSSHs.empty() &&
-         retiredMachineIdentities.empty() &&
+         retiredMachineIdentities.empty() && terminalMachineRetirementPending() == false &&
          std::none_of(sshs.begin(), sshs.end(), [](const MachineSSH *ssh) {
            return ssh != nullptr && ssh->remediationCanceled;
          })))
@@ -35806,6 +35828,25 @@ public:
       armMachineRetirementRecheck();
       return;
     }
+    // A second terminal failure can arrive while the first retirement owns
+    // the journal write. The rejected machine remains terminal; admit it once
+    // that write releases the slot, before progressing the earlier journal.
+    if (terminalMachineRetirementPending())
+    {
+      for (Machine *machine : machines)
+      {
+        if (machine == nullptr ||
+            (machine->state != MachineState::hardwareFailure && machine->state != MachineState::decommissioning) ||
+            machineIdentityIsRetiring(*machine)) continue;
+        decommissionMachine(machine);
+        if (machineRetirementPersistencePending) break;
+      }
+      if (machineRetirementPersistencePending)
+      {
+        armMachineRetirementRecheck();
+        return;
+      }
+    }
     reconcileRetiredMachineAuthoritativeTopology();
     if (machineRetirementPersistencePending)
     {
@@ -35924,7 +35965,7 @@ public:
       }
     }
     if (retiringMachinesByNeuron.empty() == false || retiringMachineSSHs.empty() == false ||
-        retiredMachineIdentities.empty() == false ||
+        retiredMachineIdentities.empty() == false || terminalMachineRetirementPending() ||
         std::any_of(sshs.begin(), sshs.end(), [](const MachineSSH *ssh) {
           return ssh != nullptr && ssh->remediationCanceled;
         }))
@@ -36231,6 +36272,7 @@ public:
       basics_log("decommissionMachine rejected uuid=%llu cloudID=%s reason=retirement-journal\n",
                  (unsigned long long)machine->uuid,
                  machine->cloudID.c_str());
+      armMachineRetirementRecheck();
       return;
     }
     PRODIGY_DEBUG_LOG(
@@ -38079,8 +38121,8 @@ public:
             if (machine->state != MachineState::hardwareFailure && machine->state != MachineState::decommissioning)
             {
               handleMachineStateChange(machine, MachineState::hardwareFailure);
-              decommissionMachine(machine);
             }
+            decommissionMachine(machine);
           }
 
           RingDispatcher::eraseMultiplexee(packet);
@@ -45090,6 +45132,19 @@ public:
     return true;
   }
 
+  // Registration can defer the retaining reset until the follower is on
+  // the target bundle and the current authority is durable. Neither change
+  // necessarily delivers another inventory. Retry only an owed sync on
+  // the same control generation.
+  void driveBrainMachineCarrierResets(void)
+  {
+    for (const auto& [uuid, carrier] : brainMachineBundleCarriers)
+    {
+      if (carrier.phase == BrainMachineBundleCarrier::Phase::stored)
+        driveDeferredNeuronSwitchboardStateSync(findMachineByUUID(uuid));
+    }
+  }
+
   // Heartbeat: bound every wait on a follower's Neuron. A follower whose
   // Neuron never stores, or never answers for, this master's binding holds
   // no carrier this master can reset; it continues unbound.
@@ -48514,12 +48569,13 @@ public:
               {
                 deploymentsWaitingForDNS.erase(deployment->plan.config.deploymentID());
               }
-              else if (deploymentIsIndexedApplicationChainMember(deployment) &&
-                       deployment->previous != nullptr && deployment->state == DeploymentState::none &&
-                       deployment->lifecycleIsUnmaterialized())
+              else if ((deployment->recoveredFirstLaunchNeedsReplication(*this) &&
+                        deploymentReplicationAcknowledgedByAuthoritativePeers(deployment)) ||
+                       (deployment->previous && deployment->state == DeploymentState::none &&
+                        deployment->lifecycleIsUnmaterialized() && deploymentIsIndexedApplicationChainMember(deployment)))
               {
-                // A restored successor is already indexed, so only the
-                // inventory recovery owner can restore its queued handoff.
+                // Indexed heads resume through inventory recovery, including
+                // the first launch and the queued successor handoff.
                 recoverDeploymentsAfterNeuronState();
               }
               if (attaching) observeAuthorityCommits();

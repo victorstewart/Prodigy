@@ -1018,7 +1018,8 @@ static void testFaultDatacenterBindsResetTicketToKilledPID(TestSuite& suite)
   // mocked. This verifies its ticket is atomically derived before the kill.
   std::string script = "set -euo pipefail\n" + text.substr(helpersBegin, end - helpersBegin) + R"TEST(
 workspace="$PWD/workspace"
-mkdir -p "$workspace"
+mkdir -p "$workspace/boot"
+touch "$workspace/boot/1.json"
 printf '44\n' > "$workspace/virtual-datacenter.pid"
 printf '777\n' > "$workspace/virtual-datacenter.runtime"
 valid_workspace() { [[ "$1" == "$workspace" ]]; }
@@ -1028,6 +1029,10 @@ validate_machine_indices() { [[ "$1" == 1 && "$2" == 1 ]]; }
 # The fake machine 1 is runtime pid 777; the issuer must prove it before the kill.
 provider_machine_process() { [[ "$1" == 777 && "$2" == 1 ]]; }
 command() { return 0; }
+retain_machine_namespaces() {
+  [[ "$*" == "44 44 1 777" && ! -e "$workspace/kills" ]] || return 1
+  printf '%s\n' "$4" > "$workspace/pinned"
+}
 kill() {
   if [[ "$1" == -0 && "$2" == 888 && "$#" == 2 ]]; then return 0; fi
   if [[ "$1" == -KILL && "$2" == -- && "$3" == -777 && "$#" == 3 ]]; then
@@ -1041,6 +1046,8 @@ kill() {
 sleep_milliseconds() { printf '888\n' > "$workspace/virtual-datacenter.runtime"; }
 fault_uptime_ms() { printf '1000\n'; }
 fault_datacenter "$workspace" crash 1 1 0 0 0
+[[ "$(<"$workspace/pinned")" == 777 ]]
+rm "$workspace/pinned"
 [[ "$(<"$workspace/kills")" == $'-KILL -- -777\n-KILL 777' ]]
 # The issuer binds the timed fault to the killed PID and its own deadline;
 # it never writes the reset ticket itself, so interrupting it cannot strand
@@ -1059,6 +1066,7 @@ expire_timed_machine_fault 1
 rm -f "$workspace/fault-machine-reset-1" "$workspace/kills"
 printf '777\n' > "$workspace/virtual-datacenter.runtime"
 fault_datacenter "$workspace" crash 1 0 0 0 0
+[[ ! -e "$workspace/pinned" ]]
 [[ "$(<"$workspace/fault-machine-1")" == 777 ]]
 fault_uptime_ms() { printf '999999999\n'; }
 ! expire_timed_machine_fault 1
@@ -1462,7 +1470,7 @@ static void testMachineOSUpdateContract(TestSuite& suite)
   // machine launch's own env unset list with a host TMPDIR set and require
   // that the machine process starts without one and is never handed another.
   {
-    const size_t launch = machine.find("exec ip netns exec \"${child_ns}\" env ");
+    const size_t launch = machine.find("exec \"${enter[@]}\" env ");
     const size_t launchEnd = launch == std::string::npos ? std::string::npos : machine.find("\"${environment[@]}\"", launch);
     std::vector<std::string> unsets = {};
     if (launchEnd != std::string::npos)
@@ -1848,7 +1856,16 @@ done
 
 int main(void)
 {
-  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"legacy-recovery-v6-codec"}) == false) return 2;
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"legacy-recovery-v6-codec", "timed-machine-restart"}) == false) return 2;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && std::strcmp(only, "timed-machine-restart") == 0)
+  {
+    TestSuite suite = {};
+    testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(suite);
+    testFaultDatacenterBindsResetTicketToKilledPID(suite);
+    testMachineOSUpdateContract(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "legacy-recovery-v6-codec") == 0)
   {

@@ -702,6 +702,7 @@ add_executable(prodigy_mesh_presets_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodi
 add_executable(prodigy_mesh_presets_empty_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_presets_unit.cpp)
 add_executable(prodigy_mesh_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_unit.cpp)
 add_executable(prodigy_deployments_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_deployments_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
+add_executable(prodigy_initial_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_initial_replication_unit.cpp)
 add_executable(prodigy_brain_config_ssh_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_config_ssh_replication_unit.cpp)
 add_executable(prodigy_brain_replication_credentials_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_replication_credentials_unit.cpp)
 add_executable(prodigy_brain_spot_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_spot_async_unit.cpp)
@@ -850,6 +851,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mesh_presets_unit
    prodigy_mesh_presets_empty_unit
    prodigy_deployments_unit
+   prodigy_initial_replication_unit
    prodigy_brain_config_ssh_replication_unit
    prodigy_brain_replication_credentials_unit
    prodigy_brain_spot_async_unit
@@ -1192,6 +1194,7 @@ target_compile_options(prodigy_sdk_c_selftest PUBLIC -O2)
 target_compile_options(prodigy_sdk_cpp_unit PUBLIC -O2)
 target_compile_options(prodigy_mesh_unit PUBLIC -O2)
 target_compile_options(prodigy_deployments_unit PUBLIC -O2)
+target_compile_options(prodigy_initial_replication_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_config_ssh_replication_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_replication_credentials_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_spot_async_unit PUBLIC -O2)
@@ -2802,6 +2805,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_async_persistence_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_async_persistence_unit
    )
+   add_test(NAME prodigy_initial_replication_unit COMMAND prodigy_initial_replication_unit)
    add_test(NAME prodigy_brain_retirement_authority_ack_unit
       COMMAND $<TARGET_FILE:prodigy_brain_retirement_authority_ack_unit>)
    set_tests_properties(prodigy_brain_retirement_authority_ack_unit PROPERTIES TIMEOUT 30)

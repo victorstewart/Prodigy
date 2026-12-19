@@ -1012,6 +1012,9 @@ public:
     return false;
   }
 
+  virtual bool ensureDeploymentReplication(ApplicationDeployment *) { return brains.empty(); }
+  virtual bool deploymentIsIndexedApplicationChainMember(const ApplicationDeployment *) const { return false; }
+
   virtual bool workerBundleUpgradeTransitionPending(const Machine *machine) const
   {
     (void)machine;
