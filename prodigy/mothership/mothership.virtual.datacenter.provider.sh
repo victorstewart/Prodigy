@@ -1956,6 +1956,12 @@ stop_datacenter_locked()
    then
       rmdir -- "${control_socket_path%/*}" 2>/dev/null || cleanup_receipt_ok=0
    fi
+   # Preserve the provider identity and failure receipt for recovery. Otherwise
+   # a retry sees no PID and can report success with a stranded boundary.
+   if [[ "${cleanup_receipt_ok}" != 1 ]]; then
+      echo "virtual datacenter cleanup incomplete, retained workspace ${workspace}" >&2
+      return 1
+   fi
    rm -rf -- "${workspace}" || cleanup_receipt_ok=0
    [[ ! -e "${control_socket_path}" && ! -L "${control_socket_path}" &&
       ! -e "${control_socket_path%/*}" && ! -L "${control_socket_path%/*}" &&
@@ -3118,8 +3124,7 @@ vdc_owned_resources_absent()
       iptables -t nat -C POSTROUTING -s 172.31.0.2/32 ! -o "${host_edge}" -j MASQUERADE >/dev/null 2>&1 && return 1
       ip6tables -C FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT >/dev/null 2>&1 && return 1
       ip6tables -C FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 && return 1
-      ip6tables -t nat -C POSTROUTING -s 2602:fac0:0:12ab:34cd::/88 -j MASQUERADE >/dev/null 2>&1 && return 1
-      ip6tables -t nat -C POSTROUTING -s fd00:31::2/128 -j MASQUERADE >/dev/null 2>&1 && return 1
+      vdc_ipv6_masquerade_absent || return 1
       ip -o route show exact 198.18.0.0/16 2>/dev/null | grep -F "via 172.31.0.2 dev ${host_edge}" >/dev/null && return 1
       ip -o -6 route show exact 2602:fac0:0:12ab:34cd::/88 2>/dev/null | grep -F "via fd00:31::2 dev ${host_edge}" >/dev/null && return 1
       ip -6 rule show priority 32700 2>/dev/null | grep -F "to 2602:fac0:0:12ab:34cd::/88 lookup main" >/dev/null && return 1
@@ -3135,6 +3140,20 @@ vdc_owned_resources_absent()
          [[ "${current}" == "${host_ipv6_forward}" ]] || return 1
       fi
    fi
+}
+
+vdc_ipv6_masquerade_absent()
+{
+   local source
+   for source in 2602:fac0:0:12ab:34cd::/88 fd00:31::2/128
+   do
+      if ip6tables -t nat -C POSTROUTING -s "${source}" -j MASQUERADE >/dev/null 2>&1
+      then
+         return 1
+      else
+         [[ "$?" == 1 ]] || return 1
+      fi
+   done
 }
 
 cleanup()
@@ -3271,6 +3290,13 @@ if [[ "${fake_boundary}" == 1 ]]; then
       echo "public test boundary is already owned or unavailable ($(vdc_boundary_owner_summary "${boundary_lock}"))" >&2
       failed 1 "$LINENO"
    }
+   # These two shared rules have no interface identity. Never add a duplicate
+   # or let the EXIT handler remove a previous deployment's rule.
+   if ! vdc_ipv6_masquerade_absent; then
+      rmdir -- "${boundary_lock}"
+      echo "public test boundary IPv6 masquerade rules remain or could not be checked" >&2
+      failed 1 "$LINENO"
+   fi
    boundary_owned=1
    printf 'runtimeIdentity=%s\nworkspace=%s\n' "${runtime_identity}" "${workspace}" > "${boundary_lock}/owner"
 fi

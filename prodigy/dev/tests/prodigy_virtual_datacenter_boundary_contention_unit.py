@@ -78,10 +78,67 @@ atomic_write() { echo "$2" > "$1"; }
         assert code == 0 and not lock.exists(), (code, events)
         print("Competing cleanup preserved the serving lock and rules; owner released it after verified cleanup.")
         owner_summary(provider, root)
+        failed_removal(provider, root)
+        stale_masquerade(provider, root)
 
 
 def function(provider, name):
     return re.search(r"^" + name + r"\(\)\n\{.*?^\}", provider, re.M | re.S).group()
+
+
+def failed_removal(provider, root):
+    """The stopped provider's failure evidence must survive its caller's cleanup."""
+    # Exercise the body following the provider's root-only entry check. All
+    # paths lie in the temporary directory and there is no live provider.
+    stop = function(provider, "stop_datacenter_locked")
+    script = 'stop_datacenter_locked() {\n' + stop[stop.index('   local workspace='):] + r"""
+set -eu
+valid_workspace_control_pair() { [[ "$1" == "$PWD/retired" && "$2" == "$PWD/control/socket" ]]; }
+pair_workspace_reset_flagged() { return 1; }
+runtime_identity_for_workspace() { echo 123; }
+provider_process() { return 1; }
+valid_retained_cgroup_root() { [[ "$1" == "$PWD/missing" ]]; }
+vdc_cleanup_receipt_exact() { [[ $(<"$1") == complete ]]; }
+vdc_resolve_owned_boundary() { return 1; }
+restore_cgroup_scope_if_idle() { :; }
+ip() { exit 2; }
+stop_datacenter_locked "$PWD/retired" "$PWD/control/socket"
+"""
+    workspace = root / "retired"
+    workspace.mkdir()
+    (workspace / "virtual-datacenter.pid").write_text("123\n")
+    (workspace / "virtual-datacenter.cgroup").write_text(f"{root}/missing\n")
+    receipt = workspace / "virtual-datacenter.cleanup"
+    receipt.write_text("failed\n")
+    result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True)
+    assert result.returncode == 1 and receipt.is_file() and receipt.read_text() == "failed\n", result.stderr
+    receipt.write_text("complete\n")
+    subprocess.run(["bash", "-c", script], cwd=root, check=True)
+    assert not workspace.exists()
+
+
+def stale_masquerade(provider, root):
+    """A released lock does not imply the previous owner's shared NAT rules are gone."""
+    begin = provider.index('   mkdir -- "${boundary_lock}"')
+    acquire = provider[begin:provider.index("\nfi\n", begin)]
+    helpers = provider[provider.index("vdc_owned_resources_absent()\n"):provider.index("\ncleanup()\n")]
+    script = helpers + r"""
+set -eu
+boundary_lock="$PWD/new.lock"
+runtime_identity=124 workspace="$PWD/new"
+failed() { exit "$1"; }
+stale=$1
+ip6tables() {
+    [[ "$*" == "-t nat -C POSTROUTING -s "*' -j MASQUERADE' ]] || exit 2
+    [[ "$stale" != "error" ]] || return 4
+    [[ "$6" == "$stale" ]]
+}
+""" + acquire
+    for stale in ("fd00:31::2/128", "2602:fac0:0:12ab:34cd::/88", "error"):
+        result = subprocess.run(["bash", "-c", script, "test", stale], cwd=root, capture_output=True)
+        assert result.returncode == 1 and not (root / "new.lock").exists(), (stale, result.stderr)
+    subprocess.run(["bash", "-c", script, "test", "none"], cwd=root, check=True)
+    assert (root / "new.lock" / "owner").is_file()
 
 
 def owner_summary(provider, root):
