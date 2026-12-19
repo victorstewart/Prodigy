@@ -1414,7 +1414,17 @@ add_custom_command(OUTPUT container.ingress.router.ebpf.o
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c
                    DEPFILE container.ingress.router.ebpf.o.d)
 
-add_custom_target(container_ingress_router ALL DEPENDS container.ingress.router.ebpf.o)
+# A relative dependency can match the earlier test-fixtures/ output by
+# suffix, leaving Ninja without a rule for the object shipped in the bundle.
+set(CONTAINER_INGRESS_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/container.ingress.router.ebpf.o")
+add_custom_target(container_ingress_router ALL DEPENDS "${CONTAINER_INGRESS_OBJECT}")
+
+if(PROJECT_ENABLE_TESTS)
+   # Exercise both same-named outputs without loading either program.
+   add_test(NAME prodigy_ingress_build_unit
+            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target container_ingress_router runtime_bpf_next_ingress)
+   set_tests_properties(prodigy_ingress_build_unit PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 add_custom_command(OUTPUT container.ingress.router.wormhole-full.ebpf.o
                    COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DWORMHOLE_FLOW_MAX_ENTRIES=1 -DWORMHOLE_PENDING_FLOW_MAX_ENTRIES=8 -MMD -MF container.ingress.router.wormhole-full.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c -o container.ingress.router.wormhole-full.ebpf.o
@@ -1735,7 +1745,7 @@ add_custom_command(
            host.ingress.router.ebpf.o
            host.ingress.router.dev.ebpf.o
            host.egress.router.ebpf.o
-           container.ingress.router.ebpf.o
+           "${CONTAINER_INGRESS_OBJECT}"
            container.ingress.router.declared.ebpf.o
            container.egress.router.ebpf.o
            container.egress.router.declared.ebpf.o
