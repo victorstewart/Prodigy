@@ -1000,11 +1000,12 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
   suite.require(brain.authorityElectionRequired() == frontierElection,
                 "recovery_retirement_receipt_selects_election_mode");
 
-  // The recovered head is observable without scheduling: a pass that reaches
-  // the deployment loop records its unapplied DNS lease as a DNS wait.
+  // Both peers already have the plan. The DNS wait then observes the
+  // retirement authority gate independently of artifact replication.
   constexpr uint16_t applicationID = 63114;
   auto *head = new ApplicationDeployment();
   head->plan = makeDeploymentPlan(applicationID, 1);
+  for (const BrainView& peer : peers) head->brainBlobEchoPeerKeys.insert(peer.uuid);
   head->state = DeploymentState::none;
   const uint64_t deploymentID = head->plan.config.deploymentID();
   brain.deployments.insert_or_assign(deploymentID, head);
@@ -1194,11 +1195,12 @@ static void testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(TestSuite& sui
   }
   suite.require(fixtureReady, "recovery_owed_redrive_authenticates_brain_peers");
 
-  // The recovered head is observable without scheduling: a pass that reaches
-  // the deployment loop records its unapplied DNS lease as a DNS wait.
+  // Start with an already replicated plan so only the owed recovery pass
+  // can reach the DNS wait, without a new artifact receipt waking it.
   constexpr uint16_t applicationID = 63115;
   auto *head = new ApplicationDeployment();
   head->plan = makeDeploymentPlan(applicationID, 1);
+  for (const BrainView& peer : peers) head->brainBlobEchoPeerKeys.insert(peer.uuid);
   head->state = DeploymentState::none;
   const uint64_t deploymentID = head->plan.config.deploymentID();
   brain.deployments.insert_or_assign(deploymentID, head);
