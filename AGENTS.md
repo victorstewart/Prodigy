@@ -1,5 +1,20 @@
 # Prodigy Host Safety Rules
 
+## Network isolation by deployment environment
+
+- Always isolate non-production deployments, including public dev clusters
+  and tests. Enter a dedicated network namespace before starting Prodigy
+  networking, BGP or any eBPF loader, including startup helpers. Verify and
+  record that the namespace differs from the host's. Stop before loading
+  programs if isolation cannot be proven.
+- In these environments, never load eBPF in the host network namespace or
+  attach XDP, TCX or other eBPF programs to host interfaces. Attach only to
+  Prodigy-owned virtual interfaces inside the isolated environment. Public
+  ingress does not change this rule. Runtime tests must also meet the
+  containment requirements below.
+- In production, deploy Prodigy's host networking and eBPF programs in the
+  Linux host network namespace on the explicitly authorized interfaces.
+
 ## Switchboard packet delivery and BGP ownership
 
 - Services exchange globally unique private IPv6 container addresses. For
