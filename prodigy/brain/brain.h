@@ -26483,6 +26483,7 @@ public:
     if (updateSelfState == UpdateSelfState::waitingForFollowerReboots)
     {
       rearmUnacknowledgedUpdateSelfFollowerTransitions();
+      driveBrainMachineCarrierResets();
       expireBrainMachineCarrierDeadlines();
       driveUpdateSelfFollowerTransitions();
       maybeRelinquishMasterForUpdateSelf();
@@ -45088,6 +45089,19 @@ public:
                String::toHex(machine->uuid).c_str());
     driveUpdateSelfFollowerTransitions();
     return true;
+  }
+
+  // Registration can defer the retaining reset until the follower is on
+  // the target bundle and the current authority is durable. Neither change
+  // necessarily delivers another inventory. Retry only an owed sync on
+  // the same control generation.
+  void driveBrainMachineCarrierResets(void)
+  {
+    for (const auto& [uuid, carrier] : brainMachineBundleCarriers)
+    {
+      if (carrier.phase == BrainMachineBundleCarrier::Phase::stored)
+        driveDeferredNeuronSwitchboardStateSync(findMachineByUUID(uuid));
+    }
   }
 
   // Heartbeat: bound every wait on a follower's Neuron. A follower whose

@@ -43799,6 +43799,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   peer.ioGeneration = 2;
   peer.transportEpoch = 3;
   peer.registrationFresh = true;
+  peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   peer.existingMasterUUID = self.uuid;
   Machine peerMachine = {};
   peerMachine.uuid = peer.uuid;
@@ -43814,6 +43815,7 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   secondPeer.ioGeneration = 4;
   secondPeer.transportEpoch = 5;
   secondPeer.registrationFresh = true;
+  secondPeer.lateLaunchHealthGraceCapabilityAcknowledged = true;
   secondPeer.existingMasterUUID = self.uuid;
   Machine secondPeerMachine = {};
   secondPeerMachine.uuid = secondPeer.uuid;
@@ -43824,6 +43826,9 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   brain.persistedMachineInventoryUploaded.insert(secondPeerMachine.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(peer.uuid);
   brain.updateSelfFollowerRebootedPeerKeys.insert(secondPeer.uuid);
+  suite.require(brain.peerCanReceiveMasterAuthorityState(&peer) &&
+                    brain.peerCanReceiveMasterAuthorityState(&secondPeer),
+                "update_self_recovery_witness_both_peers_can_receive_authority");
   auto serializeState = [&](const ProdigyMasterAuthorityRuntimeState& authority, String& digest) {
     String serialized = {};
     serializeMasterAuthorityTransition(serialized, authority, brain.brainConfig);
@@ -44789,10 +44794,16 @@ static void testFollowerBrainMachineCarrierLifecycle(TestSuite& suite)
                "follower_with_an_unretired_carrier_has_not_recovered");
   String proof = {};
   bool applied = false, suppressed = false;
-  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed) &&
-                   !applied && !suppressed &&
+  follower.switchboardStateSyncPending = true;
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration - 1;
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(transitionMarkers().empty(), "heartbeat_ignores_stale_follower_sync_generation");
+  follower.switchboardStateSyncIOGeneration = follower.neuron.ioGeneration;
+  brain.driveBrainMachineCarrierResets();
+  brain.driveBrainMachineCarrierResets();
+  suite.expect(follower.switchboardStateSyncPending &&
                    transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::solicitWorkerBundleResetReceipt},
-               "follower_reset_is_solicited_never_suppressed");
+               "heartbeat_solicits_the_follower_reset_once");
   suite.expect(deliverToFollower() == 1 && returnReceipts() == 1 &&
                    follower.neuron.workerBundleResetReadyOperation == operationID,
                "follower_neuron_answers_for_its_carrier");
